@@ -243,6 +243,12 @@ function find(tree, predicate) {
   }
   return null;
 }
+function findAll(tree, predicate, out = []) {
+  if (!tree || typeof tree !== 'object') return out;
+  if (predicate(tree)) out.push(tree);
+  for (const child of tree.children ?? []) findAll(child, predicate, out);
+  return out;
+}
 function textOf(tree) {
   if (typeof tree === 'string' || typeof tree === 'number') return String(tree);
   return (tree?.children ?? []).map(textOf).join(' ');
@@ -615,12 +621,25 @@ for (const language of ['zh', 'en']) {
         ? /配置 Weave 的摘要模型、触发阈值、闲置压缩与保留检查策略。/
         : /Configure summary model, compaction thresholds, idle compaction, and retention checks\./,
     );
-    assert.equal(tree.props.style.padding, '12px 16px');
-    assert.equal(tree.props.style.gap, 10);
-    const twoColGrid = find(tree, node => node.props?.style?.display === 'grid' && node.props?.style?.gridTemplateColumns === 'repeat(2, minmax(0, 1fr))');
-    assert.ok(twoColGrid, 'Settings section must use compact 2-column grid rows');
-    const details = find(tree, node => node.type === 'details');
-    assert.ok(details && details.props.open === undefined, 'Vendor cache reference details must start collapsed');
+    // Type follows the DSH content font size; widths are font-relative.
+    assert.equal(tree.props.style.fontSize, 'var(--dsh-content-font-size, 14px)');
+    assert.equal(tree.props.style.maxWidth, '52em');
+    // Settings are grouped; the everyday groups start open, the rest collapsed.
+    const groups = findAll(tree, node => node.type === 'details' && node.props?.['data-settings-group']);
+    assert.deepEqual(groups.map(g => g.props['data-settings-group']), ['model', 'when', 'audit', 'storage', 'speed', 'advanced', 'diagnostics']);
+    assert.deepEqual(groups.filter(g => g.props.open).map(g => g.props['data-settings-group']), ['model', 'when']);
+    assert.ok(find(tree, node => node.props?.['data-settings-overview'] === 'true'), 'an at-a-glance overview leads the page');
+    const refs = find(tree, node => node.type === 'details' && !node.props?.['data-settings-group'] && textOf(node).includes('OpenAI'));
+    assert.ok(refs && !refs.props.open, 'Vendor cache reference details must start collapsed');
+    const actions = find(tree, node => node.props?.['data-settings-actions'] === 'true');
+    assert.equal(actions.props.style.position, 'sticky', 'save and clear stay in view');
+    // Long descriptions show a written one-line lead; the full text sits behind Details.
+    const dict = h.dictionaries[language];
+    const leadNode = find(tree, node => node.type === 'p' && textOf(node) === dict.sessionMemoryHintLead);
+    assert.ok(leadNode, 'the lead is shown');
+    const more = find(tree, node => node.type === 'details' && !node.props?.['data-settings-group'] && textOf(node).includes(dict.sessionMemoryHint));
+    assert.ok(more && !more.props.open, 'the full text is folded away');
+    assert.equal(textOf(find(more, node => node.type === 'summary')).trim(), dict.hintMore);
 
     const saveBtn = h.button(h.dictionaries[language].save);
     assert.equal(saveBtn.props.style.background, 'var(--dsw-alias-button-info-fill, var(--dsw-alias-state-business-primary, #2f6fed))');
