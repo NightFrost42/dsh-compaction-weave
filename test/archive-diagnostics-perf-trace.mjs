@@ -87,6 +87,50 @@ await test('perf-trace-records-archive-stages-and-main-thread-stalls', async () 
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+await test('perf-trace-samples-stalls-of-background-work-after-entry-returns', async () => {
+  const root = await mkdtemp(join(TEST_BASE, 'weave-perf-bg-'));
+  const tracePath = join(root, 'stage-trace.jsonl');
+  try {
+    let background;
+    // Like an async migration: the entry returns once the run has started.
+    await withStageTraceContext({ enabled: true, filePath: tracePath, sessionId: 's-bg' }, async () => {
+      background = (async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        traceStageSync('bg.block', null, () => { const until = Date.now() + 450; while (Date.now() < until) {} });
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      })();
+    });
+    await background;
+    const records = (await readFile(tracePath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+    const lag = records.find((r) => r.stage === 'eventloop.lag');
+    assert.ok(lag, 'stall after the entry returned is sampled');
+    assert.equal(lag.lastStage, 'bg.block');
+    assert.equal(lag.sessionHash, records.find((r) => r.stage === 'bg.block').sessionHash);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+await test('write-span-keeps-the-event-loop-responsive', async () => {
+  const root = await mkdtemp(join(TEST_BASE, 'weave-archive-slice-'));
+  try {
+    const archive = new CompactionArchive({ root });
+    const entries = [];
+    for (let i = 0; i < 3000; i += 1) entries.push(entry(i, `line ${i} token=abc `.repeat(400)));
+    let maxGap = 0;
+    let last = performance.now();
+    const timer = setInterval(() => { const now = performance.now(); maxGap = Math.max(maxGap, now - last); last = now; }, 5);
+    const started = performance.now();
+    const out = await archive.writeSpan({ sessionId: 's-slice', compactionId: 'c-slice', entries });
+    const total = performance.now() - started;
+    clearInterval(timer);
+    assert.ok(out, 'span written');
+    assert.ok(total > 200, `work is large enough to matter: ${Math.round(total)} ms`);
+    assert.ok(maxGap < 150, `longest event-loop gap ${Math.round(maxGap)} ms of ${Math.round(total)} ms`);
+    const verified = await archive.readSpan('s-slice', 'c-slice');
+    assert.equal(verified.ok, true);
+    assert.equal(verified.entries.length, entries.length);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 await test('perf-trace-off-writes-nothing', async () => {
   const root = await mkdtemp(join(TEST_BASE, 'weave-perf-off-'));
   const tracePath = join(root, 'stage-trace.jsonl');

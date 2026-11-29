@@ -139,6 +139,27 @@ await test('entry-bytes-match-written-body-and-bound-the-range', () => {
   assert.ok(result.seq > 0);
 });
 
+await test('estimate-skips-redaction-and-stays-within-margin', () => {
+  const f = fixture();
+  f.addUser('Token for the bot: ghp_' + 'a'.repeat(36) + ' and OPENAI key sk-' + 'b'.repeat(48));
+  const seq = f.session.surface.nodes.at(-1);
+  const estimate = archiveEntryBytes(f.session, seq);
+  const exact = archiveEntriesBytes(spanEntries(f.session, [seq]));
+  assert.ok(Math.abs(exact - estimate) < 1024, `estimate ${estimate} vs exact ${exact}`);
+});
+
+await test('pre-request-check-uses-exact-size-near-the-limit', () => {
+  const f = fixture();
+  f.addToolPair('c1', 'payload '.repeat(5000));
+  const entries = spanEntries(f.session, f.session.surface.nodes);
+  const exact = archiveEntriesBytes(entries);
+  // A too-small estimate cannot pass when it is within the margin of the limit.
+  let error;
+  try { assertArchiveEntriesFit(entries, exact + 64 * 1024 - 1, { upperBound: 1 }); } catch (e) { error = e; }
+  assert.equal(error?.code, 'ARCHIVE_FAILED', 'exact size decides near the limit');
+  assert.equal(assertArchiveEntriesFit(entries, 64 * 1048576, { upperBound: exact }), exact, 'far below the limit the estimate is enough');
+});
+
 await test('entry-bytes-are-cached-per-event', () => {
   const f = fixture();
   f.addToolPair('c1', 'payload '.repeat(500));
