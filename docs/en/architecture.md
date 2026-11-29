@@ -81,4 +81,4 @@ The `lib/` runtime comprises `92` modules (`91` non-client ESM modules enforced 
 | `transaction*.js`, `journal.js`, `state.js`, `session-backup.js`, `bili-conflict.js` | Transactions, worker-safe locks, full backups, and `billion-context` migration |
 | `failure-diagnostics.js`, `audit-reject.js`, `audit-fallback.js` | Redacted diagnostics, rejection snapshots, and controlled fallback |
 | `settings-schema.js`, `summary-config.js`, `client.js` | Settings SSOT, hot storage, and localized UI |
-| `test/` | Offline regression suites (`105`) and DSH host integration suites (`9`) |
+| `test/` | Offline regression suites (`106`) and DSH host integration suites (`9`) |
