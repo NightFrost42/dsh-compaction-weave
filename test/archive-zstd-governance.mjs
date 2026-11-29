@@ -753,24 +753,20 @@ await test('archiveWarnBytes-config-and-runtime-rpcs-soft-warning-never-auto-del
     const stAfterOff = await callRpc('status', { sessionId: 'sess-live' });
     assert.equal(stAfterOff.body.value.archiveWarning ?? null, null);
 
-    // Deleted-session cleanup: off by default; when on, a session missing on two
-    // walks at least 10 minutes apart moves to trash, a live one never does.
+    // Deleted-session cleanup runs once after startup (sweepDeletedSessions),
+    // never as a side effect of storage walks, and only when switched on.
+    const runtime = provided.get('compactionWeaveRuntime');
     await engine.archive.writeSpan({ sessionId: 'sess-deleted', compactionId: 'd1', entries: [{ seq: 1, text: 'gone soon' }] });
     const deletedDir = engine.archive.dirFor('sess-deleted');
-    await callRpc('archive-stats');
-    await callRpc('archive-stats');
+    assert.deepEqual(await runtime.sweepDeletedSessions(), { enabled: false, retired: 0 });
     assert.ok((await stat(deletedDir)).isDirectory(), 'nothing moves while the switch is off');
     await callRpc('set', { cleanupDeletedSessions: true });
-    const realNow = Date.now;
-    try {
-      await callRpc('archive-stats');
-      assert.ok((await stat(deletedDir)).isDirectory(), 'first sighting only records the session');
-      Date.now = () => realNow() + 5 * 60 * 1000;
-      await callRpc('archive-stats');
-      assert.ok((await stat(deletedDir)).isDirectory(), 'second sighting within 10 minutes waits');
-      Date.now = () => realNow() + 11 * 60 * 1000;
-      await callRpc('archive-stats');
-    } finally { Date.now = realNow; }
+    await callRpc('archive-stats');
+    await callRpc('archive-stats');
+    assert.ok((await stat(deletedDir)).isDirectory(), 'storage walks never move sessions');
+    const swept = await runtime.sweepDeletedSessions();
+    assert.equal(swept.enabled, true);
+    assert.equal(swept.retired, 1);
     await assert.rejects(stat(deletedDir), /ENOENT/);
     assert.ok((await stat(engine.archive.dirFor('sess-live'))).isDirectory(), 'a live session keeps its archive');
     const trashEntries = await (await import('node:fs/promises')).readdir(engine.archive.trashRoot());
