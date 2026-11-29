@@ -1982,6 +1982,81 @@ await test('p2-4-progress-card-messageParams-node-fallback-and-stream-timing', a
   h.unmount();
 });
 
+await test('dock-resume-locked-while-session-loading-and-until-run-visible', async () => {
+  const resumable = {
+    jobId: 'job-load-1', trigger: 'migration', status: 'interrupted', interruptReason: 'error',
+    overallPercent: 54, completedChunks: 13, remainingNodes: 11754, remainingTokens: 5000000,
+    initialTotalTokens: 11000000, completedTokens: 6000000, updatedAt: 1763741200000,
+    canAutoResume: true, lastErrorCode: null, lastErrorMessage: null,
+  };
+  let loaded = false;
+  let active = false;
+  const h = mountProgressCard({
+    language: 'zh',
+    handler: payload => {
+      if (payload.method === 'resume-compaction') return { accepted: true, runId: 'run-load-2' };
+      return {
+        active, phase: active ? 'migrating' : 'idle', runId: active ? 'run-load-2' : null,
+        bili: { detected: false }, backup: { count: 0, items: [] },
+        resumable: active ? null : resumable, sessionLoaded: loaded,
+      };
+    },
+  });
+  h.render({ sessionId: 'sess-load' });
+  let tree = await h.settle();
+  // The saved job shows before the session loads, but resume needs the session.
+  assert.equal(h.byAction(tree, 'resume-compaction').props.disabled, true);
+  assert.match(textOf(find(tree, n => n.props?.['data-compaction-resumable'] === 'job-load-1')), /会话加载中/);
+
+  loaded = true;
+  tree = await h.fireNextTimer();
+  assert.equal(h.byAction(tree, 'resume-compaction').props.disabled, false);
+  h.byAction(tree, 'resume-compaction').props.onClick();
+  tree = await h.settle();
+  // Accepted, but status polls still report the stale paused job: the action
+  // stays locked instead of offering the same resume again.
+  const staleBtn = h.byAction(tree, 'resume-compaction');
+  assert.ok(staleBtn === null || staleBtn.props.disabled === true, 'resume must not be offered again while the start is pending');
+  assert.equal(h.requests.filter(r => r.method === 'resume-compaction').length, 1);
+
+  active = true;
+  tree = await h.fireTimerWithDelay(1000);
+  assert.equal(tree.props['data-compaction-progress'], 'migrating');
+  assert.equal(h.requests.filter(r => r.method === 'resume-compaction').length, 1);
+  h.unmount();
+});
+
+for (const language of ['zh', 'en']) {
+  await test(`${language}-settings-save-flags-switches-the-server-dropped`, async () => {
+    // An older server ignores keys it does not know and still reports success.
+    const h = await mountSettingsSection({
+      language,
+      initialConfig: { auditBlockOnLoss: true },
+      rpcHandler: payload => {
+        if (payload.method !== 'set') return null;
+        const { perfTrace, ...kept } = payload.params ?? {};
+        return { status: 200, text: async () => JSON.stringify({ ok: true, value: { config: kept, cleared: false, restartRequired: false } }) };
+      },
+    });
+    const box = h.field('weave-perf-trace');
+    assert.ok(box, 'perfTrace switch renders');
+    box.props.onChange({ target: { checked: true } });
+    h.render();
+    await h.click('save');
+    assert.equal(h.requests.filter(r => r.method === 'set').at(-1).params.perfTrace, true);
+    assert.match(h.statusText(), /perfTrace/);
+    assert.match(h.statusText(), language === 'zh' ? /重启 DSH/ : /restart DSH/);
+  });
+
+  await test(`${language}-settings-save-reports-ok-when-switches-are-kept`, async () => {
+    const h = await mountSettingsSection({ language, initialConfig: { auditBlockOnLoss: true } });
+    h.field('weave-perf-trace').props.onChange({ target: { checked: true } });
+    h.render();
+    await h.click('save');
+    assert.equal(h.statusText(), h.dictionaries[language].saved);
+  });
+}
+
 console.log(JSON.stringify({
   passed: results.filter(r => r.pass).length,
   failed: results.filter(r => !r.pass).length,
