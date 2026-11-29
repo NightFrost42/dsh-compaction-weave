@@ -774,6 +774,20 @@ await test('archiveWarnBytes-config-and-runtime-rpcs-soft-warning-never-auto-del
     const retired = JSON.parse(await readFile(join(engine.archive.trashRoot(), trashEntries[0], 'retired.json'), 'utf8'));
     assert.equal(retired.sessionId, 'sess-deleted');
     assert.ok(retired.moved.includes('archive'));
+
+    // Trash statistics reach the settings page; emptying needs confirmation.
+    const withTrash = (await callRpc('archive-stats')).body.value.storage;
+    assert.equal(withTrash.trashSessionCount, 1);
+    assert.ok(withTrash.trashBytes > 0);
+    assert.ok(withTrash.trashExpiresAt > Date.now());
+    const refused = await callRpc('archive-empty-trash', {});
+    assert.equal(refused.body.ok, false);
+    assert.equal(refused.body.error.code, 'CONFIRMATION_REQUIRED');
+    assert.equal((await (await import('node:fs/promises')).readdir(engine.archive.trashRoot())).length, 1, 'a refused request deletes nothing');
+    const emptied = await callRpc('archive-empty-trash', { confirmDelete: true });
+    assert.equal(emptied.body.value.removed, 1);
+    assert.equal(emptied.body.value.storage.trashSessionCount, 0);
+    assert.deepEqual(await (await import('node:fs/promises')).readdir(engine.archive.trashRoot()), []);
   } finally {
     if (prevDshHome === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = prevDshHome;

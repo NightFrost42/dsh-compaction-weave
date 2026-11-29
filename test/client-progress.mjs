@@ -2080,6 +2080,41 @@ await test('settings-fetches-archive-stats-only-when-the-summary-is-stale', asyn
   }
 });
 
+await test('settings-shows-trash-and-empties-it-only-after-confirmation', async () => {
+  let trashCount = 2;
+  const storage = () => ({ totalBytes: 10 * 1048576, warnBytes: 512 * 1048576, sessionCount: 3, spanCount: 9, legacyPlainSpanCount: 0, orphanProbeAvailable: true, orphanSessionCount: 0,
+    trashSessionCount: trashCount, trashBytes: trashCount ? 30 * 1048576 : 0, trashSharedBytes: trashCount ? 5 * 1048576 : 0, trashExpiresAt: trashCount ? Date.now() + 86400000 : null });
+  const h = await mountSettingsSection({
+    language: 'zh',
+    initialConfig: { auditBlockOnLoss: true },
+    rpcHandler: payload => {
+      const ok = value => ({ status: 200, text: async () => JSON.stringify({ ok: true, value }) });
+      if (payload.method === 'get') return ok({ config: { auditBlockOnLoss: true }, cleared: false, restartRequired: false, archiveStorageFresh: true, archiveStorage: storage() });
+      if (payload.method === 'archive-empty-trash') {
+        assert.equal(payload.params?.confirmDelete, true);
+        const removed = trashCount; trashCount = 0;
+        return ok({ removed, freedBytes: 30 * 1048576, storage: storage() });
+      }
+      return null;
+    },
+  });
+  let tree = await h.settle();
+  assert.match(textOf(find(tree, n => n.props?.['data-trash-stats'] === 'true')), /2 个已删除会话.*30/);
+  assert.ok(find(tree, n => n.props?.['data-trash-shared'] === 'true'), 'shared images are called out');
+  const emptyBtn = find(tree, n => n.props?.['data-action'] === 'trash-empty');
+  assert.ok(emptyBtn);
+  emptyBtn.props.onClick();
+  tree = await h.settle();
+  assert.equal(h.requests.filter(r => r.method === 'archive-empty-trash').length, 0, 'the first click only asks for confirmation');
+  assert.match(textOf(find(tree, n => n.props?.['data-confirm'] === 'trash-empty')), /永久删除 2 个会话/);
+  find(tree, n => n.props?.['data-action'] === 'trash-empty-confirm').props.onClick();
+  tree = await h.settle();
+  assert.equal(h.requests.filter(r => r.method === 'archive-empty-trash').length, 1);
+  assert.match(textOf(find(tree, n => n.props?.['data-trash-stats'] === 'true')), /回收区为空/);
+  assert.equal(find(tree, n => n.props?.['data-action'] === 'trash-empty'), null, 'no button when the trash is empty');
+  assert.match(textOf(find(tree, n => n.props?.['data-archive-feedback'] === 'success')), /删除 2 项/);
+});
+
 console.log(JSON.stringify({
   passed: results.filter(r => r.pass).length,
   failed: results.filter(r => !r.pass).length,
