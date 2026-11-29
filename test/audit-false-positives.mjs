@@ -222,6 +222,39 @@ test('distinct-unit-multi-number-bullets-pass-while-same-family-conflicts-fail',
   }
 });
 
+test('separator-clock-and-aligned-output-lines-are-not-numeric-requirements', () => {
+  // Pasted terminal output: section separators, clock times, and diffstat rows.
+  for (const [src, summary] of [
+    ['Write-Host "=== 1. 解析（看拿到哪些 IP）==="\n=== 1. 解析（看拿到哪些 IP）===', '检查项：`expected=1`、`tolerance=0.5`。'],
+    ['=== 2. 逐个 IP 测 TCP 443 ===', '网卡：`ens18=103.77.211.179/29`。'],
+    ['21:30', '计划 22:45 复查。'],
+    [' src/ui_locate/adb.py         | 284 ++++++++++', '`src/ui_locate/adb.py` 新增 290 行。'],
+  ]) {
+    const r = auditCompaction({ userMessages: [{ seq: 1, text: src }], summaryText: summary });
+    assert.deepEqual(r.lost.filter((item) => item.reason !== 'coverage'), [], `unexpected conflict for ${JSON.stringify(src)}: ${JSON.stringify(r.lost)}`);
+  }
+  assert.equal(scalarRequirement('=== 1.'), null);
+  assert.equal(scalarRequirement('21:30'), null);
+});
+
+test('named-assignments-keep-value-conflicts-after-separator-guard', () => {
+  // The same shapes with a named left-hand side, or extra spaces, stay strict.
+  for (const [src, bad] of [
+    ['retries=3', 'retries=5'],
+    ['port: 8080', 'port: 9090'],
+    ['端口: 8080', '端口: 9090'],
+    ['并发数=4', '并发数=8'],
+    ['超时：30 秒', '超时：60 秒'],
+    ['保留  3  份备份', '保留 5 份备份'],
+    ['timeout  =  30s', 'timeout = 60s'],
+  ]) {
+    const r = auditCompaction({ userMessages: [{ seq: 1, text: src }], summaryText: bad });
+    assert.ok(r.lost.some((item) => item.reason === 'value'), `expected value conflict for ${JSON.stringify(src)} vs ${JSON.stringify(bad)}, got ${JSON.stringify(r.lost)}`);
+  }
+  assert.equal(scalarRequirement('x = 3')?.subject, 'x');
+  assert.equal(scalarRequirement('并发数=4')?.subject, '并发数');
+});
+
 const passed = results.filter((r) => r.pass).length;
 const failed = results.filter((r) => !r.pass).length;
 console.log(JSON.stringify({ passed, failed, results }, null, 2));
