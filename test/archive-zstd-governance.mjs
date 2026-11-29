@@ -752,6 +752,32 @@ await test('archiveWarnBytes-config-and-runtime-rpcs-soft-warning-never-auto-del
     await callRpc('set', { archiveWarnBytes: 0 });
     const stAfterOff = await callRpc('status', { sessionId: 'sess-live' });
     assert.equal(stAfterOff.body.value.archiveWarning ?? null, null);
+
+    // Deleted-session cleanup: off by default; when on, a session missing on two
+    // walks at least 10 minutes apart moves to trash, a live one never does.
+    await engine.archive.writeSpan({ sessionId: 'sess-deleted', compactionId: 'd1', entries: [{ seq: 1, text: 'gone soon' }] });
+    const deletedDir = engine.archive.dirFor('sess-deleted');
+    await callRpc('archive-stats');
+    await callRpc('archive-stats');
+    assert.ok((await stat(deletedDir)).isDirectory(), 'nothing moves while the switch is off');
+    await callRpc('set', { cleanupDeletedSessions: true });
+    const realNow = Date.now;
+    try {
+      await callRpc('archive-stats');
+      assert.ok((await stat(deletedDir)).isDirectory(), 'first sighting only records the session');
+      Date.now = () => realNow() + 5 * 60 * 1000;
+      await callRpc('archive-stats');
+      assert.ok((await stat(deletedDir)).isDirectory(), 'second sighting within 10 minutes waits');
+      Date.now = () => realNow() + 11 * 60 * 1000;
+      await callRpc('archive-stats');
+    } finally { Date.now = realNow; }
+    await assert.rejects(stat(deletedDir), /ENOENT/);
+    assert.ok((await stat(engine.archive.dirFor('sess-live'))).isDirectory(), 'a live session keeps its archive');
+    const trashEntries = await (await import('node:fs/promises')).readdir(engine.archive.trashRoot());
+    assert.equal(trashEntries.length, 1);
+    const retired = JSON.parse(await readFile(join(engine.archive.trashRoot(), trashEntries[0], 'retired.json'), 'utf8'));
+    assert.equal(retired.sessionId, 'sess-deleted');
+    assert.ok(retired.moved.includes('archive'));
   } finally {
     if (prevDshHome === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = prevDshHome;
@@ -959,6 +985,85 @@ await test('storage-writes-are-counted-and-preserved-attachments-are-not-reread'
     assert.equal(reads, 1, 'the blob is fetched once and reused by later spans');
     const span = await archive.readSpan('s-m', 'c3');
     assert.equal(span.ok, true);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+await test('attachments-hard-link-to-a-verified-host-object-and-fall-back-to-copy', async () => {
+  const { linkArchivedAttachmentsToHostStore } = await import('../lib/attachments.js');
+  const root = await mkdtemp(join(tmpdir(), 'weave-hostlink-'));
+  try {
+    const objects = join(root, 'host', 'objects');
+    const putHost = async (bytes, name = createHash('sha256').update(bytes).digest('hex')) => {
+      await mkdir(join(objects, name.slice(0, 2)), { recursive: true });
+      await writeFile(join(objects, name.slice(0, 2), name), bytes);
+      return name;
+    };
+    const imageEntry = (seq, bytes) => ({ seq, role: 'user', text: 'img', blocks: [{ type: 'image', attachment: { attachmentId: 'sha256:' + createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length, mediaType: 'image/png' } }] });
+    const shared = Buffer.from('shared-image-'.repeat(500));
+    const sharedSha = await putHost(shared);
+    const archive = new CompactionArchive({ root: join(root, 'sessions'), hostObjectsRoot: objects });
+    let reads = 0;
+    archive.attachments = { async readImage(ref) { reads += 1; return { data: ref.attachmentId.endsWith(sharedSha) ? shared : forged }; } };
+    assert.ok(await archive.writeSpan({ sessionId: 's-h', compactionId: 'c1', entries: [imageEntry(1, shared)] }));
+    assert.equal(reads, 0, 'the host object is linked, not fetched');
+    const blob = join(archive.dirFor('s-h'), 'attachments', sharedSha + '.blob');
+    assert.equal((await stat(blob)).nlink, 2);
+    assert.equal((await archive.readSpan('s-h', 'c1')).ok, true);
+
+    // A host object whose bytes do not match its name is never linked.
+    const forged = Buffer.from('real-image-'.repeat(500));
+    const forgedSha = createHash('sha256').update(forged).digest('hex');
+    await putHost(Buffer.alloc(forged.length, 7), forgedSha);
+    assert.ok(await archive.writeSpan({ sessionId: 's-h', compactionId: 'c2', entries: [imageEntry(2, forged)] }));
+    assert.equal(reads, 1, 'a mismatching host object falls back to a verified copy');
+    const forgedBlob = join(archive.dirFor('s-h'), 'attachments', forgedSha + '.blob');
+    assert.equal((await stat(forgedBlob)).nlink, 1);
+    assert.deepEqual(await readFile(forgedBlob), forged);
+
+    const stats = await archive.getStorageStats({ stateRoot: join(root, 'state') });
+    assert.equal(stats.sharedAttachmentBytes, shared.length, 'linked blobs are reported as shared');
+    assert.ok(stats.totalBytes >= forged.length && stats.totalBytes < forged.length + shared.length, 'and excluded from the total');
+
+    // Converting existing copies: a duplicate becomes a link, others stay.
+    const copyArchive = new CompactionArchive({ root: join(root, 'sessions2') });
+    copyArchive.attachments = { async readImage() { return { data: shared }; } };
+    assert.ok(await copyArchive.writeSpan({ sessionId: 's-c', compactionId: 'c1', entries: [imageEntry(1, shared)] }));
+    const copied = join(copyArchive.dirFor('s-c'), 'attachments', sharedSha + '.blob');
+    assert.equal((await stat(copied)).nlink, 1);
+    const dry = await linkArchivedAttachmentsToHostStore(join(root, 'sessions2'), objects, { dryRun: true });
+    assert.equal(dry.linked, 1); assert.equal((await stat(copied)).nlink, 1, 'dry run changes nothing');
+    const converted = await linkArchivedAttachmentsToHostStore(join(root, 'sessions2'), objects);
+    assert.deepEqual({ linked: converted.linked, bytesSaved: converted.bytesSaved }, { linked: 1, bytesSaved: shared.length });
+    assert.ok((await stat(copied)).nlink > 1, 'the copy now shares the host object');
+    assert.deepEqual(await readFile(copied), shared);
+    const again = await linkArchivedAttachmentsToHostStore(join(root, 'sessions2'), objects);
+    assert.equal(again.alreadyShared, 1); assert.equal(again.linked, 0);
+    const unrelated = await linkArchivedAttachmentsToHostStore(join(root, 'sessions'), join(root, 'empty-host'));
+    assert.equal(unrelated.linked, 0);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+await test('retired-session-storage-moves-to-trash-and-is-purged-after-retention', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'weave-retire-'));
+  try {
+    const archive = new CompactionArchive({ root: join(root, 'sessions') });
+    await archive.writeSpan({ sessionId: 's-r', compactionId: 'c1', entries: [{ seq: 1, text: 'x' }] });
+    const hash = createHash('sha256').update('s-r').digest('hex');
+    await mkdir(join(root, 'backups', 's-' + hash), { recursive: true });
+    await writeFile(join(root, 'backups', 's-' + hash, 'manifest.json'), '{}');
+    await mkdir(join(root, 'state'), { recursive: true });
+    await writeFile(join(root, 'state', hash + '.json'), '{}');
+    await writeFile(join(root, 'state', 'other.json'), '{}');
+    const moved = await archive.retireSessionStorage('s-r', { backupRoot: join(root, 'backups'), stateRoot: join(root, 'state') });
+    assert.deepEqual(moved.sort(), ['archive', 'backups', 'state']);
+    await assert.rejects(stat(archive.dirFor('s-r')), /ENOENT/);
+    await assert.rejects(stat(join(root, 'state', hash + '.json')), /ENOENT/);
+    assert.ok((await stat(join(root, 'state', 'other.json'))).isFile(), 'other sessions are untouched');
+    assert.equal(await archive.retireSessionStorage('s-r', { backupRoot: join(root, 'backups') }), null);
+    const day = 24 * 60 * 60 * 1000;
+    assert.equal(await archive.purgeTrash(7 * day, Date.now() + 6 * day), 0, 'kept within retention');
+    assert.equal(await archive.purgeTrash(7 * day, Date.now() + 8 * day), 1);
+    assert.deepEqual(await (await import('node:fs/promises')).readdir(archive.trashRoot()), []);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
