@@ -255,6 +255,39 @@ test('named-assignments-keep-value-conflicts-after-separator-guard', () => {
   assert.equal(scalarRequirement('并发数=4')?.subject, '并发数');
 });
 
+test('same-message-records-kept-verbatim-are-not-value-conflicts', () => {
+  // A pasted listing states coexisting records; a summary that keeps every
+  // record verbatim (optionally as blockquotes) alters none of them.
+  for (const summary of [
+    'tyej.example.vip AAAA 2606:4700:20::681a:246\ntyej.example.vip AAAA 2606:4700:20::681a:346',
+    '解析结果：\n> tyej.example.vip AAAA 2606:4700:20::681a:246\n> tyej.example.vip AAAA 2606:4700:20::681a:346',
+  ]) {
+    const r = auditCompaction({
+      userMessages: [{ seq: 1, text: 'tyej.example.vip AAAA 2606:4700:20::681a:246\ntyej.example.vip AAAA 2606:4700:20::681a:346' }],
+      summaryText: summary,
+    });
+    assert.deepEqual(r.lost.filter((item) => item.reason !== 'coverage'), [], JSON.stringify(r.lost));
+  }
+  const timings = auditCompaction({
+    userMessages: [{ seq: 1, text: 'http=200 ip=104.26.2.70 conn=0.206734s\nhttp=200 ip=104.26.2.70 conn=0.077178s' }],
+    summaryText: '两次测试：\nhttp=200 ip=104.26.2.70 conn=0.206734s\nhttp=200 ip=104.26.2.70 conn=0.077178s',
+  });
+  assert.deepEqual(timings.lost.filter((item) => item.reason !== 'coverage'), []);
+});
+
+test('sibling-and-supersession-value-changes-still-conflict', () => {
+  for (const [name, userMessages, summary] of [
+    ['same-message correction keeps only the old value', [{ seq: 1, text: 'timeout: 30s\nCorrection: timeout: 60s' }], 'timeout: 30s'],
+    ['same-message sibling altered', [{ seq: 1, text: 'conn=0.2s\nconn=0.07s' }], 'conn=0.2s\nconn=0.09s'],
+    ['cross-message update with both kept', [{ seq: 1, text: 'port: 8080' }, { seq: 2, text: 'port: 9090' }], 'port: 8080\nport: 9090'],
+    ['cross-message update keeps the old value', [{ seq: 1, text: 'retries=3' }, { seq: 2, text: 'retries=5' }], 'retries=3'],
+    ['single value altered', [{ seq: 1, text: '超时：30 秒' }], '超时：60 秒'],
+  ]) {
+    const r = auditCompaction({ userMessages, summaryText: summary });
+    assert.ok(r.lost.some((item) => item.reason === 'value'), `${name}: ${JSON.stringify(r.lost)}`);
+  }
+});
+
 const passed = results.filter((r) => r.pass).length;
 const failed = results.filter((r) => !r.pass).length;
 console.log(JSON.stringify({ passed, failed, results }, null, 2));
