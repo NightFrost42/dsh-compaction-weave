@@ -499,7 +499,9 @@ await test('W4-P1-4-observationMaskingEnabled-UI-standalone-maxTokens-and-clear-
         const task = (async () => {
           const value = payload.method === 'models'
             ? { providers: [{ provider: 'p', name: 'P', models: [{ id: 'm' }] }] }
-            : await handleSummaryConfigRpc(payload, file);
+            : await handleSummaryConfigRpc(payload, file).catch((error) => ({ __error: error }));
+          // The real transport answers unknown methods with ok:false instead of throwing.
+          if (value?.__error) return { status: 400, text: async () => JSON.stringify({ ok: false, error: { code: value.__error.code ?? 'ERROR', message: value.__error.message } }) };
           return { status: 200, text: async () => JSON.stringify({ ok: true, value }) };
         })();
         pendingFetches.add(task);

@@ -2057,6 +2057,27 @@ for (const language of ['zh', 'en']) {
   });
 }
 
+await test('settings-fetches-archive-stats-only-when-the-summary-is-stale', async () => {
+  const storage = { totalBytes: 700 * 1048576, warnBytes: 512 * 1048576, sessionCount: 3, spanCount: 9, legacyPlainSpanCount: 0, orphanProbeAvailable: true, orphanSessionCount: 0 };
+  for (const [label, getExtra, expectStats] of [['stale', { archiveStorageFresh: false }, true], ['fresh', { archiveStorageFresh: true, archiveStorage: storage }, false]]) {
+    const h = await mountSettingsSection({
+      language: 'zh',
+      initialConfig: { auditBlockOnLoss: true },
+      rpcHandler: payload => {
+        const ok = value => ({ status: 200, text: async () => JSON.stringify({ ok: true, value }) });
+        if (payload.method === 'get') return ok({ config: { auditBlockOnLoss: true }, cleared: false, restartRequired: false, ...getExtra });
+        if (payload.method === 'archive-stats') return ok({ storage });
+        return null;
+      },
+    });
+    const tree = await h.settle();
+    const statsRequests = h.requests.filter(r => r.method === 'archive-stats').length;
+    assert.equal(statsRequests, expectStats ? 1 : 0, label);
+    assert.ok(find(tree, n => n.props?.['data-settings-archive-storage'] === 'true'), `${label}: storage panel renders`);
+    assert.match(textOf(tree), /700/, `${label}: panel shows the statistics`);
+  }
+});
+
 console.log(JSON.stringify({
   passed: results.filter(r => r.pass).length,
   failed: results.filter(r => !r.pass).length,

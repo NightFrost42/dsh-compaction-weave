@@ -692,13 +692,28 @@ await test('archiveWarnBytes-config-and-runtime-rpcs-soft-warning-never-auto-del
       return { statusCode, body: JSON.parse(bodyText) };
     };
 
+    // The settings form must not wait for archive statistics: a cold get returns
+    // no summary, flags it stale, and does not walk the archive.
+    const originalStats = engine.archive.getStorageStats;
+    let statsCalls = 0;
+    engine.archive.getStorageStats = function (...args) { statsCalls += 1; return originalStats.apply(this, args); };
+    const coldGet = await callRpc('get');
+    assert.equal(coldGet.body.ok, true);
+    assert.equal(coldGet.body.value.archiveStorage ?? null, null);
+    assert.equal(coldGet.body.value.archiveStorageFresh, false);
+    assert.equal(statsCalls, 0, 'get does not compute archive statistics');
+
     const statsRpc = await callRpc('archive-stats');
     assert.equal(statsRpc.body.ok, true);
+    assert.equal(statsCalls, 1);
     assert.equal(statsRpc.body.value.storage.legacyPlainSpanCount, 1);
     assert.equal(statsRpc.body.value.storage.orphanSessionCount, 1);
     assert.equal(statsRpc.body.value.storage.warnExceeded, true);
 
     const getRpc = await callRpc('get');
+    assert.equal(getRpc.body.value.archiveStorageFresh, true, 'a just-computed summary is served from cache');
+    assert.equal(statsCalls, 1, 'warm get reuses the cached summary');
+    engine.archive.getStorageStats = originalStats;
     assert.equal(getRpc.body.value.archiveStorage.warnBytes, 1);
     assert.equal(getRpc.body.value.archiveStorage.warnExceeded, true);
 
