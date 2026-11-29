@@ -75,20 +75,20 @@ async function mount({ agentPresets }) {
 const sessionOf = (id, headerPreset) => ({ id, header: { agentPreset: headerPreset }, surface: { nodes: [] }, seq: 0, eventAt: () => null });
 
 await test('switched-session-binds-engine-of-current-preset', async () => {
-  const current = new Map([['s-switched', 'skadi-ptc']]);
+  const current = new Map([['s-switched', 'custom-ptc']]);
   const gate = await mount({ agentPresets: { presetForSession: (s) => current.get(s.id) ?? null } });
   try {
-    const ptc = gate.engineFor('skadi-ptc');
-    const plain = gate.engineFor('skadi');
+    const ptc = gate.engineFor('custom-ptc');
+    const plain = gate.engineFor('custom');
     gate.runtime.registerEngine(plain);
     gate.runtime.registerEngine(ptc);
-    const session = sessionOf('s-switched', 'skadi-route');
+    const session = sessionOf('s-switched', 'custom-route');
     gate.sessions.set(session.id, session);
     assert.equal(gate.runtime.getEngineForSession(session), ptc);
     const res = await gate.status(session.id);
     assert.equal(res.status, 200, JSON.stringify(res.json));
     assert.equal(res.json.value?.engineActive, true);
-    current.set('s-switched', 'skadi');
+    current.set('s-switched', 'custom');
     assert.equal(gate.runtime.getEngineForSession(session), plain);
   } finally { await gate.cleanup(); }
 });
@@ -96,8 +96,8 @@ await test('switched-session-binds-engine-of-current-preset', async () => {
 await test('current-preset-without-engine-still-reports-inactive', async () => {
   const gate = await mount({ agentPresets: { presetForSession: () => 'other-preset' } });
   try {
-    gate.runtime.registerEngine(gate.engineFor('skadi'));
-    const session = sessionOf('s-other', 'skadi');
+    gate.runtime.registerEngine(gate.engineFor('custom'));
+    const session = sessionOf('s-other', 'custom');
     gate.sessions.set(session.id, session);
     assert.equal(gate.runtime.getEngineForSession(session), null, 'header must not override the current preset');
     const res = await gate.status(session.id);
@@ -109,11 +109,11 @@ await test('missing-or-failing-projection-falls-back-to-header', async () => {
   for (const agentPresets of [null, { presetForSession() { throw new Error('projection unavailable'); } }, { presetForSession: () => null }]) {
     const gate = await mount({ agentPresets });
     try {
-      const ptc = gate.engineFor('skadi-ptc');
-      gate.runtime.registerEngine(gate.engineFor('skadi'));
+      const ptc = gate.engineFor('custom-ptc');
+      gate.runtime.registerEngine(gate.engineFor('custom'));
       gate.runtime.registerEngine(ptc);
-      assert.equal(gate.runtime.getEngineForSession(sessionOf('s-legacy', 'skadi-ptc')), ptc);
-      assert.equal(gate.runtime.getEngineForSession(sessionOf('s-gone', 'skadi-route')), null);
+      assert.equal(gate.runtime.getEngineForSession(sessionOf('s-legacy', 'custom-ptc')), ptc);
+      assert.equal(gate.runtime.getEngineForSession(sessionOf('s-gone', 'custom-route')), null);
     } finally { await gate.cleanup(); }
   }
 });
