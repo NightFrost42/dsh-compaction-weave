@@ -300,6 +300,41 @@ await test('command-compact-parses-strict-6-subcommands-and-focus-including-memo
   assert.equal(parseCompactSubcommand(longText).focusInstruction.length, MAX_FOCUS_INSTRUCTION_CHARS);
 });
 
+await test('command-compact-parses-dsh-commands-raw-input-without-command-name', async () => {
+  // dsh-commands passes the text after `/compact` as rawInput; older hosts
+  // passed the whole line. Both shapes must parse identically.
+  for (const args of ['', 'migrate', 'backups', 'restore', 'restore bkp-1', 'resume', 'cancel', 'discard', 'reset',
+    'reset details', '-- migrate plan', '--', 'memory leak traces', 'keep migration scripts']) {
+    const legacy = parseCompactSubcommand({ rawInput: `/compact ${args}` });
+    assert.deepEqual(parseCompactSubcommand({ rawInput: ` ${args}` }), legacy, `new shape for ${JSON.stringify(args)}`);
+    assert.deepEqual(parseCompactSubcommand({ rawInput: args }), legacy, `bare shape for ${JSON.stringify(args)}`);
+  }
+  assert.deepEqual(parseCompactSubcommand({ rawInput: ' migrate' }), { kind: 'migrate' });
+
+  // The host default handler rejects any argument text, so a subcommand that
+  // falls through to it shows the host usage text instead of running.
+  let hostCalls = 0;
+  const cmd = decorateCompactCommand(
+    {
+      name: 'compact',
+      async handler(invocation) {
+        hostCalls += 1;
+        return invocation.rawInput.trim().length > 0
+          ? { kind: 'error', text: 'Usage: /compact (no arguments)' }
+          : { kind: 'success', text: 'host-default' };
+      },
+    },
+    { backupStore: { list: () => [], summarize: () => null, readPendingRestore: () => null } },
+  );
+  const agent = { session: { id: 'sess-raw-input' } };
+  const backups = await cmd.handler({ commandId: 'c1', agent, rawInput: ' backups', attachments: [], signal: new AbortController().signal });
+  assert.equal(hostCalls, 0, 'subcommand must not reach the host handler');
+  assert.match(backups.text, /Weave 完整会话备份/);
+  const plain = await cmd.handler({ commandId: 'c2', agent, rawInput: '', attachments: [], signal: new AbortController().signal });
+  assert.deepEqual(plain, { kind: 'success', text: 'host-default' });
+  assert.equal(hostCalls, 1);
+});
+
 await test('command-compact-executes-focus-with-heartbeat-and-preserves-empty-passthrough', async () => {
   let hostCalls = 0;
   const hostResult = { kind: 'success', text: 'host-default' };
