@@ -1,0 +1,115 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { CompactionArchive, archiveFailedError, describeArchiveFailure } from '../lib/history.js';
+import { failureExplanation } from '../lib/failure-diagnostics.js';
+import { isStageTraceEnabled, traceStageSync, withStageTraceContext } from '../lib/stage-trace.js';
+import { resolveConfig } from '../lib/config.js';
+
+const results = [];
+async function test(name, fn) {
+  const started = Date.now();
+  try {
+    await fn();
+    results.push({ name, pass: true, ms: Date.now() - started });
+  } catch (error) {
+    results.push({ name, pass: false, ms: Date.now() - started, error: error?.message ?? String(error), stack: error?.stack });
+  }
+}
+
+const TEST_BASE = process.env.WEAVE_TEST_ROOT ?? tmpdir();
+const entry = (seq, text) => ({ seq, role: 'user', text });
+
+await test('write-span-records-size-cap-failure', async () => {
+  const root = await mkdtemp(join(TEST_BASE, 'weave-archive-size-'));
+  try {
+    const archive = new CompactionArchive({ root, maxDecompressedBytes: 64 });
+    const out = await archive.writeSpan({ sessionId: 's-size', compactionId: 'c-1', entries: [entry(1, 'x'.repeat(200))] });
+    assert.equal(out, null);
+    const info = archive.takeWriteFailure('s-size', 'c-1');
+    assert.equal(info.stage, 'size');
+    assert.equal(info.limit, 64);
+    assert.ok(info.bytes > 64);
+    assert.equal(archive.takeWriteFailure('s-size', 'c-1'), null, 'a failure is reported once');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+await test('write-span-records-filesystem-failure-without-paths', async () => {
+  const base = await mkdtemp(join(TEST_BASE, 'weave-archive-fs-'));
+  try {
+    const blocker = join(base, 'not-a-directory');
+    await writeFile(blocker, 'x');
+    const archive = new CompactionArchive({ root: join(blocker, 'archive') });
+    const out = await archive.writeSpan({ sessionId: 's-fs', compactionId: 'c-2', entries: [entry(1, 'hello')] });
+    assert.equal(out, null);
+    const info = archive.takeWriteFailure('s-fs', 'c-2');
+    assert.equal(info.stage, 'mkdir');
+    assert.match(info.code, /^E[A-Z]+$/);
+    assert.ok(!JSON.stringify(info).includes(base), 'failure info carries no path');
+    const error = archiveFailedError('compaction: archiving the shadowed span failed', info);
+    assert.equal(error.code, 'ARCHIVE_FAILED');
+    assert.match(error.message, /stage=mkdir, code=E[A-Z]+/);
+    assert.match(failureExplanation(error), /归档失败环节：创建归档目录，错误码 E[A-Z]+/);
+  } finally { await rm(base, { recursive: true, force: true }); }
+});
+
+await test('archive-failure-explanation-reports-size-and-keeps-generic-text', () => {
+  const sized = archiveFailedError('x', { stage: 'size', bytes: 40 * 1048576, limit: 32 * 1048576 });
+  assert.match(failureExplanation(sized), /归档段超过大小上限，段大小 40\.0 MiB，上限 32\.0 MiB/);
+  const plain = Object.assign(new Error('x'), { code: 'ARCHIVE_FAILED' });
+  assert.doesNotMatch(failureExplanation(plain), /归档失败环节/);
+  assert.equal(describeArchiveFailure(null), '');
+});
+
+await test('perf-trace-records-archive-stages-and-main-thread-stalls', async () => {
+  const root = await mkdtemp(join(TEST_BASE, 'weave-perf-'));
+  const tracePath = join(root, 'stage-trace.jsonl');
+  try {
+    const archive = new CompactionArchive({ root: join(root, 'archive') });
+    await withStageTraceContext({ enabled: true, filePath: tracePath, sessionId: 's-perf' }, async () => {
+      await archive.writeSpan({ sessionId: 's-perf', compactionId: 'c-3', entries: [entry(1, 'hello'), entry(2, 'world')] });
+      traceStageSync('test.block', null, () => { const until = Date.now() + 450; while (Date.now() < until) {} });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    });
+    const records = (await readFile(tracePath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+    const stages = new Set(records.filter((r) => r.phase === 'end').map((r) => r.stage));
+    for (const stage of ['archive.serialize', 'archive.attachments', 'archive.compress', 'archive.write', 'archive.index', 'test.block']) {
+      assert.ok(stages.has(stage), `missing ${stage}: ${[...stages]}`);
+    }
+    const lag = records.find((r) => r.stage === 'eventloop.lag');
+    assert.ok(lag, 'a main-thread stall is reported');
+    assert.ok(lag.lagMs >= 200, JSON.stringify(lag));
+    assert.equal(lag.lastStage, 'test.block');
+    const raw = await readFile(tracePath, 'utf8');
+    assert.ok(!raw.includes(root) && !raw.includes('hello'), 'trace carries no paths or content');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+await test('perf-trace-off-writes-nothing', async () => {
+  const root = await mkdtemp(join(TEST_BASE, 'weave-perf-off-'));
+  const tracePath = join(root, 'stage-trace.jsonl');
+  try {
+    const archive = new CompactionArchive({ root: join(root, 'archive') });
+    await withStageTraceContext({ enabled: false, filePath: tracePath, sessionId: 's-off' }, async () => {
+      await archive.writeSpan({ sessionId: 's-off', compactionId: 'c-4', entries: [entry(1, 'hello')] });
+    });
+    await assert.rejects(readFile(tracePath, 'utf8'), { code: 'ENOENT' });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+await test('perf-trace-setting-is-a-boolean-switch', () => {
+  assert.equal(resolveConfig({}).config.perfTrace, false);
+  assert.equal(resolveConfig({ perfTrace: true }).config.perfTrace, true);
+  assert.throws(() => resolveConfig({ perfTrace: 'yes' }));
+  assert.equal(isStageTraceEnabled({ perfTrace: true }), true);
+  assert.equal(isStageTraceEnabled({ perfTrace: false }), false);
+});
+
+console.log(JSON.stringify({
+  passed: results.filter((r) => r.pass).length,
+  failed: results.filter((r) => !r.pass).length,
+  results,
+}, null, 2));
+if (results.some((r) => !r.pass)) process.exitCode = 1;

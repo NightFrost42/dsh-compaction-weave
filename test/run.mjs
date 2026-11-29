@@ -1171,12 +1171,15 @@ await atest('V3-F07: 归档失败必须中止压缩，不能带着 archivePath=n
     await readFile(new URL('../lib/engine.js', import.meta.url), 'utf8'),
     await readFile(new URL('../lib/engine/span-commit.js', import.meta.url), 'utf8'),
   ].join('\n');
-  assert.match(source, /error\.code = 'ARCHIVE_FAILED'/, '归档失败必须抛 ARCHIVE_FAILED');
+  assert.match(source, /error\.code = 'ARCHIVE_FAILED'|throw archiveFailedError\(/, '归档失败必须抛 ARCHIVE_FAILED');
   assert.match(
     source,
-    /if \(!archivePath\) \{[\s\S]{0,400}?throw error;/,
+    /if \(!archivePath\) \{[\s\S]{0,400}?(?:throw error;|throw archiveFailedError\()/,
     '写失败后必须在提交段之前抛出',
   );
+  // The helper the guard uses must keep producing ARCHIVE_FAILED.
+  const { archiveFailedError } = await import('../lib/history.js');
+  assert.equal(archiveFailedError('x').code, 'ARCHIVE_FAILED');
   // 该码要能映射到官方六码
   assert.equal(toManualCode('ARCHIVE_FAILED'), 'summary');
 });
