@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 import { CompactionArchive, archiveFailedError, describeArchiveFailure } from '../lib/history.js';
 import { failureExplanation } from '../lib/failure-diagnostics.js';
-import { isStageTraceEnabled, traceStageSync, withStageTraceContext } from '../lib/stage-trace.js';
+import { isStageTraceEnabled, traceStageAsync, traceStageSync, withStageTraceContext } from '../lib/stage-trace.js';
 import { resolveConfig } from '../lib/config.js';
 
 const results = [];
@@ -128,6 +128,31 @@ await test('write-span-keeps-the-event-loop-responsive', async () => {
     const verified = await archive.readSpan('s-slice', 'c-slice');
     assert.equal(verified.ok, true);
     assert.equal(verified.entries.length, entries.length);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+await test('perf-trace-splits-stalls-into-traced-and-untraced-time', async () => {
+  const root = await mkdtemp(join(TEST_BASE, 'weave-perf-split-'));
+  const tracePath = join(root, 'stage-trace.jsonl');
+  const spin = (ms) => { const until = Date.now() + ms; while (Date.now() < until) {} };
+  try {
+    await withStageTraceContext({ enabled: true, filePath: tracePath, sessionId: 's-split' }, async () => {
+      await traceStageAsync('outer.async', null, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        traceStageSync('traced.block', null, () => spin(500));
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        spin(500); // untraced
+        await new Promise((resolve) => setTimeout(resolve, 600));
+      });
+    });
+    const lags = (await readFile(tracePath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line)).filter((r) => r.stage === 'eventloop.lag');
+    assert.equal(lags.length, 2, JSON.stringify(lags));
+    const [traced, untraced] = lags;
+    assert.equal(traced.topStage, 'traced.block');
+    assert.ok(traced.tracedMs >= 450, JSON.stringify(traced));
+    assert.equal(untraced.topStage, 'none');
+    assert.ok(untraced.tracedMs < 50, JSON.stringify(untraced));
+    for (const lag of lags) assert.equal(lag.asyncStage, 'outer.async');
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
