@@ -33,7 +33,7 @@ import { approxTokens, SummaryAssembler, summaryText, blocksToText, compactUsage
 import { buildCompactionInstruction, detectLanguage, CHECKPOINT_PREAMBLE } from '../lib/prompt.js';
 import { auditCompaction, extractConstraintLines } from '../lib/audit.js';
 import { lockWindow, contextWindowOf, defaultMaxTokensOf, peekLockedWindow, resetWindowCache } from '../lib/window.js';
-import { countEngineRows, renameOfficialRows, injectBesideOfficial } from '../lib/index.js';
+import { countEngineRows, renameOfficialRows, injectBesideOfficial, hasReplaceableEngine } from '../lib/index.js';
 import { compactCheckpointSource, isCompactCheckpointSource, WeaveCompactionEngine } from '../lib/engine.js';
 import { MANUAL_CODES, toManualCode, asManualError, asHostManualError } from '../lib/manual-error.js';
 import { resolveSummaryTargets } from '../lib/summary.js';
@@ -621,6 +621,31 @@ test('injectBesideOfficial 关闭官方行并在同一层追加引擎行', () =>
   assert.equal(result.plugins.length, 2);
   assert.equal(result.plugins[0].disabled, true);
   assert.equal(result.plugins[1].name, 'dsh-compaction-weave/engine');
+});
+
+// A preset that ships its own compaction engine keeps the official /compact
+// command: the Weave command needs the Weave engine and degrades on another.
+test('presets with their own engine keep the official compact command', () => {
+  const ownEngine = [
+    { id: 'compaction', name: 'cordis:group', group: true, isolate: { compaction: true }, config: [
+      { id: 'compaction-basic', name: 'dsh-claude-preset/compaction' },
+      { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
+    ] },
+  ];
+  assert.equal(hasReplaceableEngine(ownEngine), false);
+  assert.equal(renameOfficialRows(ownEngine, {}), null, 'replace mode leaves the preset untouched');
+  assert.equal(injectBesideOfficial(ownEngine, {}), null, 'disable-and-inject mode leaves it untouched too');
+  // An official engine anywhere in the tree still lets the command move.
+  const official = [
+    { id: 'engine', name: '@deepseek-ai/dsh-compaction-basic' },
+    { id: 'group', name: 'cordis:group', config: [{ id: 'cmd', name: '@deepseek-ai/dsh-command-compact' }] },
+  ];
+  assert.equal(hasReplaceableEngine(official), true);
+  const moved = renameOfficialRows(official, {});
+  assert.equal(moved.plugins[1].config[0].name, 'dsh-compaction-weave/command-compact');
+  // A tree already on the Weave engine with a stale official command still converts it.
+  const partly = [{ id: 'e', name: 'dsh-compaction-weave/engine' }, { id: 'cmd', name: '@deepseek-ai/dsh-command-compact' }];
+  assert.equal(renameOfficialRows(partly, {}).plugins[1].name, 'dsh-compaction-weave/command-compact');
 });
 
 // 真实宿主结构（@deepseek-ai/dsh-agent-preset）：行数组挂在 config.plugins 里，

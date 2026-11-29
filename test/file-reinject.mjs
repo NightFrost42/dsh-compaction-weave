@@ -11,7 +11,8 @@ import {
   resolvePathInsideWorkspace,
   resolveSessionRootRecords,
 } from '../lib/disk-liveness.js';
-import { collectActiveWorkspaceFiles, renderActiveWorkspaceFiles } from '../lib/file-reinject.js';
+import { collectActiveWorkspaceFiles, renderActiveWorkspaceFiles, compileExcludeGlobs } from '../lib/file-reinject.js';
+import { resolveConfig } from '../lib/config.js';
 import { blocksToText } from '../lib/meter.js';
 import { CHECKPOINT_PREAMBLE } from '../lib/prompt.js';
 import { buildCheckpointBlocks } from '../lib/region.js';
@@ -438,6 +439,47 @@ await test('excludes-host-resident-agents-md-and-claude-md-exact-basename', asyn
   } finally {
     await rm(base, { recursive: true, force: true });
   }
+});
+
+// Exclude globs keep app-written files (diaries, caches) out of re-injection.
+await test('exclude-globs-skip-matching-workspace-files', async () => {
+  const base = await mkdtemp(join(TEST_BASE, 'weave-reinject-exclude-'));
+  try {
+    const ws = join(base, 'ws');
+    await mkdir(join(ws, '.dsh', 'surfcore', 'bili'), { recursive: true });
+    await mkdir(join(ws, 'src'), { recursive: true });
+    await mkdir(join(ws, 'logs'), { recursive: true });
+    await writeFile(join(ws, '.dsh', 'surfcore', 'bili', 'whale-diary.md'), 'diary entry\n');
+    await writeFile(join(ws, 'logs', 'run.log'), 'log line\n');
+    await writeFile(join(ws, 'src', 'app.js'), 'export const app = 1;\n');
+    const events = [
+      { seq: 0, type: 'tool/call', data: { callId: 'x0', name: 'write_file', arguments: JSON.stringify({ path: '.dsh/surfcore/bili/whale-diary.md' }) } },
+      { seq: 1, type: 'tool/call', data: { callId: 'x1', name: 'read_file', arguments: JSON.stringify({ path: 'logs/run.log' }) } },
+      { seq: 2, type: 'tool/call', data: { callId: 'x2', name: 'write_file', arguments: JSON.stringify({ path: 'src/app.js' }) } },
+    ];
+    const session = createMockSession({ cwd: ws, events });
+    const all = collectActiveWorkspaceFiles({ session, shadowedSeqs: [0, 1, 2] });
+    assert.equal(all.files.length, 3, 'without globs every file is eligible');
+    const res = collectActiveWorkspaceFiles({ session, shadowedSeqs: [0, 1, 2], excludeGlobs: ['.dsh/**/whale-diary*.md', '*.log'] });
+    assert.deepEqual(res.files.map((f) => f.path), ['src/app.js']);
+    assert.ok(!res.text.includes('diary entry'));
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+await test('exclude-glob-compiler-and-config-validation', () => {
+  const [deep, name, single] = compileExcludeGlobs(['**/node_modules/**', 'secret?.txt', 'docs/*.md']);
+  assert.ok(deep.test('a/node_modules/x/y.js'));
+  assert.ok(deep.test('node_modules/y.js'));
+  assert.ok(name.test('deep/dir/secret1.txt'));
+  assert.ok(!name.test('deep/dir/secret12.txt'));
+  assert.ok(single.test('DOCS/readme.md'), 'case-insensitive');
+  assert.ok(!single.test('docs/sub/readme.md'), 'single star stays in one segment');
+  assert.deepEqual([...resolveConfig({}).config.postCompactReinjectExcludeGlobs], []);
+  assert.deepEqual([...resolveConfig({ postCompactReinjectExcludeGlobs: [' a/** ', 'a/**'] }).config.postCompactReinjectExcludeGlobs], ['a/**']);
+  assert.throws(() => resolveConfig({ postCompactReinjectExcludeGlobs: 'a/**' }), /must be an array/);
+  assert.throws(() => resolveConfig({ postCompactReinjectExcludeGlobs: [''] }), /1 to 256/);
 });
 
 // ── 7. Per-file UTF-8/surrogate safe truncation & total maxBytes cap ──────────

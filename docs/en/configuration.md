@@ -248,6 +248,7 @@ These options are intended for host window overrides, overflow retry stepping, o
 | `postCompactReinjectMaxFiles` | `5` | Maximum number of recent workspace files re-injected per compaction (`1–20` positive integer) |
 | `postCompactReinjectMaxBytes` | `24576` | Total UTF-8 byte budget for post-compact file re-injection (`1024–262144` integer; when kept at default `24576`, tighter windows such as `64k` adaptively tighten the effective cap to `retainTokens × 2.0`, e.g. `13533 B` at `64k`, while explicit non-default values override directly) |
 | `postCompactReinjectMaxFileBytes` | `6144` | Per-file UTF-8 byte cap for post-compact file re-injection (`512–65536` integer) |
+| `postCompactReinjectExcludeGlobs` | `[]` | Workspace-relative globs never re-injected (up to 64): `**` spans directories, `*` and `?` stay within one segment, case-insensitive; a pattern without `/` matches the file name at any depth, e.g. `["**/node_modules/**", "*.log"]` |
 
 Weave also emits two in-process Cordis plugin event hooks via a top-level bridged `hookBus` (safe under strict `ReflectService` proxies) for sibling DSH plugins (no external shell commands are spawned):
 

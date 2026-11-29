@@ -248,6 +248,7 @@ Weave 按缓存友好与零额外计费优先的顺序分层缩减上下文：
 | `postCompactReinjectMaxFiles` | `5` | 压缩后重注入的本地工作区文件数量上限（`1–20` 正整数） |
 | `postCompactReinjectMaxBytes` | `24576` | 压缩后重注入文件总字节上限（`1024–262144` 整数，UTF-8 字节；保持默认 `24576` 且窗口较紧如 `64k` 时按 `retainTokens × 2.0` 自适应收紧，例如 `64k` 约 `13533 B`，显式设置其他值则直接生效） |
 | `postCompactReinjectMaxFileBytes` | `6144` | 单个重注入文件的最大 UTF-8 读取字节数（`512–65536` 整数） |
+| `postCompactReinjectExcludeGlobs` | `[]` | 永不重注入的工作区相对路径 glob（最多 64 条）：`**` 跨目录，`*`、`?` 不跨 `/`，不分大小写；不含 `/` 的模式按文件名匹配任意层级，例如 `["**/node_modules/**", "*.log"]` |
 
 Weave 还在插件事件总线（通过顶层安全桥接 `hookBus` 访问 Cordis 事件总线，兼容严格 `ReflectService` Proxy）派发两个同进程 Cordis 插件生命周期钩子，供同一宿主内的其他 DSH 插件监听扩展（不执行本地外部 Shell 命令）：
 
