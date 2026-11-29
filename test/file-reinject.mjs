@@ -657,6 +657,39 @@ await test('audit-strips-active-workspace-files-and-prevents-tag-breakout', () =
   assert.equal(zhReport.lost[0].reason, 'coverage');
 });
 
+await test('cached-resolution-matches-uncached-including-junction-escape-and-missing', async () => {
+  const root = await mkdtemp(join(TEST_BASE, 'weave-reinject-cache-'));
+  const outside = await mkdtemp(join(TEST_BASE, 'weave-reinject-outside-'));
+  try {
+    await mkdir(join(root, 'src', 'deep'), { recursive: true });
+    await writeFile(join(root, 'src', 'a.js'), 'a');
+    await writeFile(join(root, 'src', 'b.js'), 'b');
+    await writeFile(join(root, 'src', 'deep', 'c.js'), 'c');
+    await writeFile(join(outside, 'plain.txt'), 'external');
+    let linked = false;
+    try { await symlink(outside, join(root, 'escape'), process.platform === 'win32' ? 'junction' : 'dir'); linked = true; }
+    catch (error) { if (error?.code !== 'EPERM' && error?.code !== 'EACCES') throw error; }
+    await symlink(join(root, 'src'), join(root, 'alias'), process.platform === 'win32' ? 'junction' : 'dir').catch(() => {});
+    const roots = resolveSessionRootRecords(null, [root]);
+    const paths = ['src/a.js', 'src/b.js', 'src/deep/c.js', 'src/missing.js', 'src/nodir/missing.js', 'alias/a.js', 'alias/none.js',
+      join(root, 'src', 'a.js'), join(outside, 'plain.txt'), ...(linked ? ['escape/plain.txt', 'escape/none.txt'] : [])];
+    const cache = new Map();
+    for (const p of [...paths, ...paths]) {
+      assert.deepEqual(resolvePathInsideWorkspace(p, roots, cache), resolvePathInsideWorkspace(p, roots), p);
+    }
+    // Some sandboxes hide junction targets from realpath; check exclusion only
+    // where the link actually resolves.
+    const { realpathSync } = await import('node:fs');
+    if (linked && realpathSync(join(root, 'escape')) !== join(root, 'escape')) {
+      assert.equal(resolvePathInsideWorkspace('escape/plain.txt', roots, cache), null, 'junction out of the workspace stays excluded');
+    }
+    assert.ok(cache.size > 0 && cache.size < paths.length * 2, `directories are shared: ${cache.size}`);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
 console.log(
   JSON.stringify(
     {
