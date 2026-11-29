@@ -703,8 +703,10 @@ await test('archiveWarnBytes-config-and-runtime-rpcs-soft-warning-never-auto-del
     assert.equal(coldGet.body.value.archiveStorageFresh, false);
     assert.equal(statsCalls, 0, 'get does not compute archive statistics');
 
-    const statsRpc = await callRpc('archive-stats');
+    // Two panels opened together share one walk.
+    const [statsRpc, statsRpc2] = await Promise.all([callRpc('archive-stats'), callRpc('archive-stats')]);
     assert.equal(statsRpc.body.ok, true);
+    assert.deepEqual(statsRpc2.body.value.storage, statsRpc.body.value.storage);
     assert.equal(statsCalls, 1);
     assert.equal(statsRpc.body.value.storage.legacyPlainSpanCount, 1);
     assert.equal(statsRpc.body.value.storage.orphanSessionCount, 1);
@@ -901,6 +903,34 @@ for (const language of ['zh', 'en']) {
     }
   });
 }
+
+await test('storage-stats-probes-existence-with-findLog-concurrently-in-directory-order', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'weave-stats-probe-'));
+  try {
+    const archive = new CompactionArchive({ root: join(root, 'sessions') });
+    const ids = Array.from({ length: 9 }, (_, i) => `sess-probe-${i}`);
+    for (const id of ids) await archive.writeSpan({ sessionId: id, compactionId: 'c1', entries: [{ seq: 1, text: `span of ${id}` }] });
+    let statCalls = 0, inFlight = 0, maxInFlight = 0;
+    const live = new Set(ids.filter((_, i) => i % 3 !== 0));
+    const backend = {
+      async findLog(id) {
+        inFlight += 1; maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        inFlight -= 1;
+        return live.has(id) ? { sourcePath: `/logs/${id}` } : undefined;
+      },
+      async stat() { statCalls += 1; throw new Error('stat must not be needed'); },
+    };
+    const stats = await archive.getStorageStats({ stateRoot: join(root, 'state'), backend, sessionPersistence: backend });
+    assert.equal(statCalls, 0, 'existence comes from findLog');
+    assert.ok(maxInFlight > 1, `probes overlap: ${maxInFlight}`);
+    assert.equal(stats.orphanSessionCount, 3);
+    assert.deepEqual(stats.orphanPreview.map((o) => o.sessionId).sort(), ['sess-probe-0', 'sess-probe-3', 'sess-probe-6']);
+    assert.equal(stats.sessions.length, 9);
+    const order = (await (await import('node:fs/promises')).readdir(join(root, 'sessions'), { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => e.name);
+    assert.deepEqual(stats.sessions.map((x) => x.dirName), order, 'summaries keep directory order');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
 
 console.log(JSON.stringify({
   passed: results.filter((r) => r.pass).length,

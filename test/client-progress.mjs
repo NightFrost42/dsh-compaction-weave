@@ -2075,6 +2075,8 @@ await test('settings-fetches-archive-stats-only-when-the-summary-is-stale', asyn
     assert.equal(statsRequests, expectStats ? 1 : 0, label);
     assert.ok(find(tree, n => n.props?.['data-settings-archive-storage'] === 'true'), `${label}: storage panel renders`);
     assert.match(textOf(tree), /700/, `${label}: panel shows the statistics`);
+    assert.ok(find(tree, n => n.props?.['data-archive-nothing-to-compress'] === 'true'), `${label}: says why compress is disabled`);
+    assert.ok(find(tree, n => n.props?.['data-archive-no-orphans'] === 'true'), `${label}: says why cleanup is disabled`);
   }
 });
 
