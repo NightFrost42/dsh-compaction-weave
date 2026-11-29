@@ -719,6 +719,13 @@ await test('archiveWarnBytes-config-and-runtime-rpcs-soft-warning-never-auto-del
     assert.equal(getRpc.body.value.archiveStorage.warnBytes, 1);
     assert.equal(getRpc.body.value.archiveStorage.warnExceeded, true);
 
+    // Dock polls do not walk the archive again while nothing changed.
+    engine.archive.getStorageStats = function (...args) { statsCalls += 1; return originalStats.apply(this, args); };
+    const callsBeforePolls = statsCalls;
+    for (let i = 0; i < 5; i += 1) await callRpc('status', { sessionId: 'sess-live' });
+    assert.equal(statsCalls, callsBeforePolls, 'status polls reuse the summary until storage changes');
+    engine.archive.getStorageStats = originalStats;
+
     // Status exposes archiveWarning and does NOT delete anything
     const st = await callRpc('status', { sessionId: 'sess-live' });
     assert.equal(st.body.value.archiveWarning.warnExceeded, true);
@@ -929,6 +936,29 @@ await test('storage-stats-probes-existence-with-findLog-concurrently-in-director
     assert.equal(stats.sessions.length, 9);
     const order = (await (await import('node:fs/promises')).readdir(join(root, 'sessions'), { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => e.name);
     assert.deepEqual(stats.sessions.map((x) => x.dirName), order, 'summaries keep directory order');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+await test('storage-writes-are-counted-and-preserved-attachments-are-not-reread', async () => {
+  const { storageMutationCount } = await import('../lib/storage-path.js');
+  const root = await mkdtemp(join(tmpdir(), 'weave-mutations-'));
+  try {
+    const archive = new CompactionArchive({ root: join(root, 'sessions') });
+    const before = storageMutationCount();
+    await archive.writeSpan({ sessionId: 's-m', compactionId: 'c1', entries: [{ seq: 1, text: 'one' }] });
+    assert.equal(storageMutationCount(), before + 1, 'a written span counts');
+    await archive.deleteSpan('s-m', 'c1');
+    assert.equal(storageMutationCount(), before + 2, 'a deleted span counts');
+    const bytes = Buffer.from('image-bytes-'.repeat(1000));
+    const sha = createHash('sha256').update(bytes).digest('hex');
+    let reads = 0;
+    archive.attachments = { async readImage() { reads += 1; return { data: bytes }; } };
+    const entry = (seq) => ({ seq, role: 'user', text: 'img', blocks: [{ type: 'image', attachment: { attachmentId: `sha256:${sha}`, bytes: bytes.length, mediaType: 'image/png' } }] });
+    assert.ok(await archive.writeSpan({ sessionId: 's-m', compactionId: 'c2', entries: [entry(2)] }));
+    assert.ok(await archive.writeSpan({ sessionId: 's-m', compactionId: 'c3', entries: [entry(3)] }));
+    assert.equal(reads, 1, 'the blob is fetched once and reused by later spans');
+    const span = await archive.readSpan('s-m', 'c3');
+    assert.equal(span.ok, true);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
