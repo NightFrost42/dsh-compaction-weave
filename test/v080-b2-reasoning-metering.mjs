@@ -8,6 +8,7 @@ import { resolveConfig } from '../lib/config.js';
 import { selectContextCollapseSpan } from '../lib/context-collapse.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
 import {
+  guardRequestBudget,
   inspectSurfaceReasoningBreakdown,
   resolveEffectiveCapacityMeasurement,
 } from '../lib/engine/routing-budget.js';
@@ -630,6 +631,241 @@ await test('case-5-b2-2-strict-conservatism-zero-deduction-cases', async () => {
     } finally {
       await h.cleanup();
     }
+  }
+});
+
+async function createStaleAnchorHarness({
+  provider = 'wb',
+  model = 'cn:minimax-m4',
+  windowTokens = 321000,
+  maxTokens = 128000,
+  anchorUsageTotal = 523243,
+  anchorSurfaceTokens = 290000,
+} = {}) {
+  const root = await mkdtemp(join(TEST_BASE, 'weave-v082-stale-anchor-'));
+  const events = [];
+  const surface = { nodes: [], replaceGeneration: 0, contentGeneration: 0 };
+  let latestAnchorUsage = null;
+  let latestAnchorSurfaceTokens = 0;
+
+  const session = {
+    id: `sess-stale-${randomUUID()}`,
+    surface,
+    get seq() {
+      return events.length;
+    },
+    eventAt: (seq) => events[seq],
+    snapshotEvents: () => [...events],
+    requestHeader: () => ({
+      config: { provider, model, maxTokens },
+      tools: [{ name: 'history_read', description: 'Read archived history span.' }],
+    }),
+    toolHistory: () => [],
+    deriveEventMessage(event) {
+      if (!event) return undefined;
+      if (event.type === 'system/message' || event.type === 'assistant/message') return event.data?.message;
+      if (event.type === 'user/message') return { role: 'user', content: event.data.content, source: event.data.source };
+      return undefined;
+    },
+    append(type, data, options = {}) {
+      const ev = { seq: events.length, time: Date.now(), type, data };
+      events.push(ev);
+      if (options.surfaceOp?.op === 'replace') {
+        const s = surface.nodes.indexOf(options.surfaceOp.startSeq);
+        const e = surface.nodes.indexOf(options.surfaceOp.endSeq);
+        assert.ok(s >= 0 && e >= s, 'invalid surfaceOp replace');
+        surface.nodes.splice(s, e - s + 1, ev.seq);
+        surface.replaceGeneration += 1;
+      } else if (options.surfaceOp === 'append') {
+        surface.nodes.push(ev.seq);
+        surface.contentGeneration += 1;
+      }
+      if (type === 'assistant/message' && data?.usage) {
+        latestAnchorUsage = data.usage;
+        latestAnchorSurfaceTokens = data._simAnchorSurfaceTokens ?? anchorSurfaceTokens;
+      }
+      return ev;
+    },
+  };
+
+  const tokenMeter = {
+    measure() {
+      const nodes = surface.nodes.map((seq) => {
+        const msg = session.deriveEventMessage(events[seq]);
+        const tokens = estimateHostHeuristicMessage(msg);
+        return { seq, tokens, heuristicTokens: tokens };
+      });
+      const surfaceTokens = nodes.reduce((sum, n) => sum + n.tokens, 0);
+      if (latestAnchorUsage) {
+        const baselineTokens = latestAnchorUsage.totalTokens;
+        const surfaceDeltaTokens = surfaceTokens - latestAnchorSurfaceTokens;
+        return {
+          baseline: { kind: 'usage', tokens: baselineTokens, usage: latestAnchorUsage },
+          surfaceDeltaTokens,
+          surfaceTokens,
+          totalTokens: Math.max(0, baselineTokens + surfaceDeltaTokens),
+          nodes,
+        };
+      }
+      return {
+        baseline: { kind: 'estimated', tokens: surfaceTokens },
+        surfaceDeltaTokens: 0,
+        surfaceTokens,
+        totalTokens: surfaceTokens,
+        nodes,
+      };
+    },
+  };
+
+  const ctx = {
+    tokenMeter,
+    llm: {
+      resolveModelInfo: async () => ({ contextWindow: windowTokens, maxTokens }),
+    },
+    on() {},
+    provide() {},
+    logger: { info() {}, warn() {}, error() {}, debug() {} },
+  };
+  const config = resolveConfig({
+    archiveDir: join(root, 'archive'),
+    windowProviderMap: { [`${provider}/${model}`]: windowTokens },
+  });
+  const engine = new WeaveCompactionEngine(ctx, config);
+  const agent = {
+    session,
+    options: { provider, model, maxTokens },
+  };
+
+  session.append(
+    'system/message',
+    { message: { role: 'system', content: [{ type: 'text', text: 'S'.repeat(20000) }] } },
+    { surfaceOp: 'append' },
+  );
+  const firstUser = session.append(
+    'user/message',
+    { content: [{ type: 'text', text: 'Inspect 52 screenshots and summarize.' }] },
+    { surfaceOp: 'append' },
+  );
+  const anchoredAssistant = session.append(
+    'assistant/message',
+    {
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Reviewed all screenshots.' }] },
+      usage: { inputTokens: anchorUsageTotal - 1000, outputTokens: 1000, totalTokens: anchorUsageTotal },
+      _simAnchorSurfaceTokens: anchorSurfaceTokens,
+    },
+    { surfaceOp: 'append' },
+  );
+
+  return {
+    root,
+    session,
+    engine,
+    agent,
+    firstUser,
+    anchoredAssistant,
+    cleanup: () => rm(root, { recursive: true, force: true }),
+  };
+}
+
+await test('case-6-shadowed-usage-anchor-rebases-and-unblocks-guardRequestBudget', async () => {
+  const h = await createStaleAnchorHarness();
+  try {
+    h.session.append(
+      'user/message',
+      {
+        content: [{ type: 'text', text: 'Compact summary of prior work.'.repeat(40) }],
+        source: { kind: 'compact-checkpoint' },
+      },
+      { surfaceOp: { op: 'replace', startSeq: h.firstUser.seq, endSeq: h.anchoredAssistant.seq } },
+    );
+
+    const raw = await h.engine._measure(h.session);
+    assert.ok(raw.totalTokens > 230000, `expected stale gross total > 230000, got ${raw.totalTokens}`);
+
+    const cap = resolveEffectiveCapacityMeasurement(h.engine, h.session, raw, h.agent);
+    assert.equal(cap.effectiveCapacityMode, 'stale-usage-anchor-rebased');
+    assert.ok(cap.staleAnchorRebasedTokens > 200000, `expected >200k rebased, got ${cap.staleAnchorRebasedTokens}`);
+    assert.ok(cap.effectiveTotalTokens < 20000, `expected live rebased total < 20k, got ${cap.effectiveTotalTokens}`);
+    assert.equal(cap.grossTotalTokens, raw.totalTokens);
+
+    await guardRequestBudget(h.engine, h.agent, undefined, true);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+await test('case-7-live-unshadowed-anchor-never-falsely-rebases', async () => {
+  const h = await createStaleAnchorHarness();
+  try {
+    const raw = await h.engine._measure(h.session);
+    assert.ok(raw.totalTokens > 230000);
+
+    const cap = resolveEffectiveCapacityMeasurement(h.engine, h.session, raw, h.agent);
+    assert.equal(cap.staleAnchorRebasedTokens, 0);
+    assert.equal(cap.effectiveCapacityMode, 'gross');
+    assert.equal(cap.effectiveTotalTokens, raw.totalTokens);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+await test('case-8-fresh-assistant-message-restores-gross-mode', async () => {
+  const h = await createStaleAnchorHarness();
+  try {
+    h.session.append(
+      'user/message',
+      {
+        content: [{ type: 'text', text: 'Compact summary.' }],
+        source: { kind: 'compact-checkpoint' },
+      },
+      { surfaceOp: { op: 'replace', startSeq: h.firstUser.seq, endSeq: h.anchoredAssistant.seq } },
+    );
+    h.session.append(
+      'user/message',
+      { content: [{ type: 'text', text: 'Proceed with the plan.' }] },
+      { surfaceOp: 'append' },
+    );
+    h.session.append(
+      'assistant/message',
+      {
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] },
+        usage: { inputTokens: 8000, outputTokens: 200, totalTokens: 8200 },
+        _simAnchorSurfaceTokens: 5500,
+      },
+      { surfaceOp: 'append' },
+    );
+
+    const raw = await h.engine._measure(h.session);
+    const cap = resolveEffectiveCapacityMeasurement(h.engine, h.session, raw, h.agent);
+    assert.equal(cap.staleAnchorRebasedTokens, 0);
+    assert.equal(cap.effectiveCapacityMode, 'gross');
+    assert.equal(cap.effectiveTotalTokens, raw.totalTokens);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+await test('case-9-non-negative-surface-delta-never-rebases', async () => {
+  const h = await createStaleAnchorHarness();
+  try {
+    h.session.append(
+      'user/message',
+      {
+        content: [{ type: 'text', text: 'Compact summary.' }],
+        source: { kind: 'compact-checkpoint' },
+      },
+      { surfaceOp: { op: 'replace', startSeq: h.firstUser.seq, endSeq: h.anchoredAssistant.seq } },
+    );
+    const raw = await h.engine._measure(h.session);
+    const nonShrunk = {
+      ...raw,
+      raw: { ...raw.raw, surfaceDeltaTokens: 0 },
+    };
+    const cap = resolveEffectiveCapacityMeasurement(h.engine, h.session, nonShrunk, h.agent);
+    assert.equal(cap.staleAnchorRebasedTokens, 0);
+    assert.equal(cap.effectiveTotalTokens, nonShrunk.totalTokens);
+  } finally {
+    await h.cleanup();
   }
 });
 
