@@ -8,6 +8,7 @@ import { resolveConfig } from '../lib/config.js';
 import { selectContextCollapseSpan } from '../lib/context-collapse.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
 import {
+  guardRequestBudget,
   inspectSurfaceReasoningBreakdown,
   resolveEffectiveCapacityMeasurement,
 } from '../lib/engine/routing-budget.js';
@@ -630,6 +631,401 @@ await test('case-5-b2-2-strict-conservatism-zero-deduction-cases', async () => {
     } finally {
       await h.cleanup();
     }
+  }
+});
+
+async function createStaleAnchorHarness({
+  provider = 'mock-provider',
+  model = 'mock-model',
+  windowTokens = 321000,
+  maxTokens = 128000,
+  anchorUsageTotal = 523243,
+  anchorSurfaceTokens = 290000,
+  extraConfig = {},
+  streamHandler = null,
+} = {}) {
+  const root = await mkdtemp(join(TEST_BASE, 'weave-v082-stale-anchor-'));
+  const events = [];
+  const surface = { nodes: [], replaceGeneration: 0, contentGeneration: 0 };
+  const hooks = new Map();
+  let latestAnchorUsage = null;
+  let latestAnchorSurfaceTokens = 0;
+
+  const session = {
+    id: `sess-stale-${randomUUID()}`,
+    surface,
+    get seq() {
+      return events.length;
+    },
+    eventAt: (seq) => events[seq],
+    snapshotEvents: () => [...events],
+    requestHeader: () => ({
+      config: { provider, model, maxTokens },
+      tools: [{ name: 'history_read', description: 'Read archived history span.' }],
+    }),
+    toolHistory: () => [],
+    deriveEventMessage(event) {
+      if (!event) return undefined;
+      if (event.type === 'system/message' || event.type === 'assistant/message') return event.data?.message;
+      if (event.type === 'user/message') return { role: 'user', content: event.data.content, source: event.data.source };
+      return undefined;
+    },
+    append(type, data, options = {}) {
+      const ev = {
+        seq: events.length,
+        time: Date.now(),
+        type,
+        data,
+        ...(Array.isArray(options.sourceEventSeqs) ? { sourceEventSeqs: [...options.sourceEventSeqs] } : {}),
+      };
+      events.push(ev);
+      if (options.surfaceOp?.op === 'replace') {
+        const s = surface.nodes.indexOf(options.surfaceOp.startSeq);
+        const e = surface.nodes.indexOf(options.surfaceOp.endSeq);
+        assert.ok(s >= 0 && e >= s, 'invalid surfaceOp replace');
+        surface.nodes.splice(s, e - s + 1, ev.seq);
+        surface.replaceGeneration += 1;
+      } else if (options.surfaceOp === 'append') {
+        surface.nodes.push(ev.seq);
+        surface.contentGeneration += 1;
+      }
+      if (type === 'assistant/message' && data?.usage) {
+        latestAnchorUsage = data.usage;
+        latestAnchorSurfaceTokens = data._simAnchorSurfaceTokens ?? anchorSurfaceTokens;
+      }
+      return ev;
+    },
+  };
+
+  const tokenMeter = {
+    measure() {
+      const nodes = surface.nodes.map((seq) => {
+        const msg = session.deriveEventMessage(events[seq]);
+        const tokens = estimateHostHeuristicMessage(msg);
+        return { seq, tokens, heuristicTokens: tokens };
+      });
+      const surfaceTokens = nodes.reduce((sum, n) => sum + n.tokens, 0);
+      if (latestAnchorUsage) {
+        const baselineTokens = latestAnchorUsage.totalTokens;
+        const surfaceDeltaTokens = surfaceTokens - latestAnchorSurfaceTokens;
+        return {
+          baseline: { kind: 'usage', tokens: baselineTokens, usage: latestAnchorUsage },
+          surfaceDeltaTokens,
+          surfaceTokens,
+          totalTokens: Math.max(0, baselineTokens + surfaceDeltaTokens),
+          nodes,
+        };
+      }
+      return {
+        baseline: { kind: 'estimated', tokens: surfaceTokens },
+        surfaceDeltaTokens: 0,
+        surfaceTokens,
+        totalTokens: surfaceTokens,
+        nodes,
+      };
+    },
+  };
+
+  const ctx = {
+    tokenMeter,
+    sessions: { async flush() {} },
+    llm: {
+      resolveModelInfo: async () => ({ contextWindow: windowTokens, maxTokens }),
+      async *stream(opts) {
+        const out = typeof streamHandler === 'function' ? await streamHandler(opts) : makeV2Summary();
+        yield { type: 'text-delta', text: out };
+        yield { type: 'finish', kind: 'stop' };
+      },
+    },
+    on(eventName, handler) {
+      const list = hooks.get(eventName) ?? [];
+      list.push(handler);
+      hooks.set(eventName, list);
+    },
+    provide() {},
+    logger: { info() {}, warn() {}, error() {}, debug() {} },
+  };
+  const config = resolveConfig({
+    archiveDir: join(root, 'archive'),
+    language: 'en',
+    windowProviderMap: { [`${provider}/${model}`]: windowTokens },
+    ...extraConfig,
+  }).config;
+  const engine = new WeaveCompactionEngine(ctx, config);
+  engine.historyToolsAvailable = true;
+  const agent = {
+    session,
+    options: { provider, model, maxTokens },
+    runMaintenance: (fn) => fn(new AbortController().signal),
+  };
+
+  session.append(
+    'system/message',
+    { message: { role: 'system', content: [{ type: 'text', text: 'S'.repeat(20000) }] } },
+    { surfaceOp: 'append' },
+  );
+  const firstUser = session.append(
+    'user/message',
+    { content: [{ type: 'text', text: 'Inspect 52 screenshots and summarize.' }] },
+    { surfaceOp: 'append' },
+  );
+  const anchoredAssistant = session.append(
+    'assistant/message',
+    {
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Reviewed all screenshots.' }] },
+      usage: { inputTokens: anchorUsageTotal - 1000, outputTokens: 1000, totalTokens: anchorUsageTotal },
+      _simAnchorSurfaceTokens: anchorSurfaceTokens,
+    },
+    { surfaceOp: 'append' },
+  );
+
+  return {
+    root,
+    session,
+    engine,
+    agent,
+    hooks,
+    firstUser,
+    anchoredAssistant,
+    cleanup: async () => {
+      engine.dispose();
+      await rm(root, { recursive: true, force: true });
+    },
+  };
+}
+
+await test('case-6-shadowed-usage-anchor-rebases-and-unblocks-guardRequestBudget', async () => {
+  const h = await createStaleAnchorHarness();
+  try {
+    h.session.append(
+      'user/message',
+      {
+        content: [{ type: 'text', text: 'Compact summary of prior work.'.repeat(40) }],
+        source: { kind: 'compact-checkpoint' },
+      },
+      { surfaceOp: { op: 'replace', startSeq: h.firstUser.seq, endSeq: h.anchoredAssistant.seq } },
+    );
+
+    const raw = await h.engine._measure(h.session);
+    assert.ok(raw.totalTokens > 230000, `expected stale gross total > 230000, got ${raw.totalTokens}`);
+
+    const cap = resolveEffectiveCapacityMeasurement(h.engine, h.session, raw, h.agent);
+    assert.equal(cap.effectiveCapacityMode, 'stale-usage-anchor-rebased');
+    assert.ok(cap.staleAnchorRebasedTokens > 200000, `expected >200k rebased, got ${cap.staleAnchorRebasedTokens}`);
+    assert.ok(cap.effectiveTotalTokens < 20000, `expected live rebased total < 20k, got ${cap.effectiveTotalTokens}`);
+    assert.equal(cap.grossTotalTokens, raw.totalTokens);
+
+    await guardRequestBudget(h.engine, h.agent, undefined, true);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+await test('case-7-live-unshadowed-anchor-never-falsely-rebases', async () => {
+  const h = await createStaleAnchorHarness();
+  try {
+    const raw = await h.engine._measure(h.session);
+    assert.ok(raw.totalTokens > 230000);
+
+    const cap = resolveEffectiveCapacityMeasurement(h.engine, h.session, raw, h.agent);
+    assert.equal(cap.staleAnchorRebasedTokens, 0);
+    assert.equal(cap.effectiveCapacityMode, 'gross');
+    assert.equal(cap.effectiveTotalTokens, raw.totalTokens);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+await test('case-8-fresh-assistant-message-restores-gross-mode', async () => {
+  const h = await createStaleAnchorHarness();
+  try {
+    h.session.append(
+      'user/message',
+      {
+        content: [{ type: 'text', text: 'Compact summary.' }],
+        source: { kind: 'compact-checkpoint' },
+      },
+      { surfaceOp: { op: 'replace', startSeq: h.firstUser.seq, endSeq: h.anchoredAssistant.seq } },
+    );
+    h.session.append(
+      'user/message',
+      { content: [{ type: 'text', text: 'Proceed with the plan.' }] },
+      { surfaceOp: 'append' },
+    );
+    h.session.append(
+      'assistant/message',
+      {
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] },
+        usage: { inputTokens: 8000, outputTokens: 200, totalTokens: 8200 },
+        _simAnchorSurfaceTokens: 5500,
+      },
+      { surfaceOp: 'append' },
+    );
+
+    const raw = await h.engine._measure(h.session);
+    const cap = resolveEffectiveCapacityMeasurement(h.engine, h.session, raw, h.agent);
+    assert.equal(cap.staleAnchorRebasedTokens, 0);
+    assert.equal(cap.effectiveCapacityMode, 'gross');
+    assert.equal(cap.effectiveTotalTokens, raw.totalTokens);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+await test('case-9-non-negative-surface-delta-never-rebases', async () => {
+  const h = await createStaleAnchorHarness();
+  try {
+    h.session.append(
+      'user/message',
+      {
+        content: [{ type: 'text', text: 'Compact summary.' }],
+        source: { kind: 'compact-checkpoint' },
+      },
+      { surfaceOp: { op: 'replace', startSeq: h.firstUser.seq, endSeq: h.anchoredAssistant.seq } },
+    );
+    const raw = await h.engine._measure(h.session);
+    const nonShrunk = {
+      ...raw,
+      raw: { ...raw.raw, surfaceDeltaTokens: 0 },
+    };
+    const cap = resolveEffectiveCapacityMeasurement(h.engine, h.session, nonShrunk, h.agent);
+    assert.equal(cap.staleAnchorRebasedTokens, 0);
+    assert.equal(cap.effectiveTotalTokens, nonShrunk.totalTokens);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+await test('case-10-undefined-surface-delta-never-rebases', async () => {
+  const h = await createStaleAnchorHarness();
+  try {
+    h.session.append(
+      'user/message',
+      {
+        content: [{ type: 'text', text: 'Compact summary.' }],
+        source: { kind: 'compact-checkpoint' },
+      },
+      { surfaceOp: { op: 'replace', startSeq: h.firstUser.seq, endSeq: h.anchoredAssistant.seq } },
+    );
+    const raw = await h.engine._measure(h.session);
+    const withoutDelta = {
+      ...raw,
+      surfaceDeltaTokens: undefined,
+      raw: raw.raw ? { ...raw.raw, surfaceDeltaTokens: undefined } : undefined,
+    };
+    const cap = resolveEffectiveCapacityMeasurement(h.engine, h.session, withoutDelta, h.agent);
+    assert.equal(cap.staleAnchorRebasedTokens, 0);
+    assert.equal(cap.effectiveCapacityMode, 'gross');
+    assert.equal(cap.effectiveTotalTokens, withoutDelta.totalTokens);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+await test('case-11-stage-trace-preserves-staleAnchorRebasedTokens', async () => {
+  const h = await createStaleAnchorHarness();
+  try {
+    h.session.append(
+      'user/message',
+      {
+        content: [{ type: 'text', text: 'Compact summary of prior work.'.repeat(20) }],
+        source: { kind: 'compact-checkpoint' },
+      },
+      { surfaceOp: { op: 'replace', startSeq: h.firstUser.seq, endSeq: h.anchoredAssistant.seq } },
+    );
+    const raw = await h.engine._measure(h.session);
+    const traceEvents = [];
+    const cap = withStageTraceContext(
+      {
+        enabled: true,
+        memoryOnly: true,
+        sessionId: h.session.id,
+        onEvent: (rec) => traceEvents.push(rec),
+      },
+      () => resolveEffectiveCapacityMeasurement(h.engine, h.session, raw, h.agent),
+    );
+    const effEvent = traceEvents.find((ev) => ev?.stage === 'effectiveCapacity');
+    assert.ok(effEvent, 'expected effectiveCapacity stage-trace event');
+    assert.ok(effEvent.staleAnchorRebasedTokens > 0, `expected staleAnchorRebasedTokens > 0 in trace, got ${effEvent.staleAnchorRebasedTokens}`);
+    assert.equal(effEvent.staleAnchorRebasedTokens, cap.staleAnchorRebasedTokens);
+    assert.equal(effEvent.effectiveCapacityMode, 'stale-usage-anchor-rebased');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+await test('case-12-context-overflow-rebases-and-returns-retry', async () => {
+  const h = await createStaleAnchorHarness({
+    windowTokens: 200000,
+    maxTokens: 32000,
+    anchorUsageTotal: 290000,
+    anchorSurfaceTokens: 110000,
+    extraConfig: {
+      auto: true,
+      retainRatio: 0.05,
+      preserveRecentMessages: 1,
+      preserveRecentUserTokens: 20,
+    },
+  });
+  try {
+    h.session.append(
+      'user/message',
+      {
+        content: [{ type: 'text', text: 'Consolidated earlier multimodal summary.'.repeat(10) }],
+        source: { kind: 'user' },
+      },
+      { surfaceOp: { op: 'replace', startSeq: h.firstUser.seq, endSeq: h.anchoredAssistant.seq } },
+    );
+    h.session.append(
+      'user/message',
+      { content: [{ type: 'text', text: 'Analyze the archived details carefully. '.repeat(2500) }] },
+      { surfaceOp: 'append' },
+    );
+    h.session.append(
+      'assistant/message',
+      { message: { role: 'assistant', content: [{ type: 'text', text: 'Analyzed intermediate details. '.repeat(1500) }] } },
+      { surfaceOp: 'append' },
+    );
+    h.session.append('turn/start', { turn: 2 });
+    h.session.append(
+      'user/message',
+      { content: [{ type: 'text', text: 'Latest turn.' }] },
+      { surfaceOp: 'append' },
+    );
+
+    const genBefore = h.session.surface.replaceGeneration;
+    const requestErrorHandlers = h.hooks.get('agent/request-error') ?? [];
+    assert.ok(requestErrorHandlers.length > 0, 'expected agent/request-error hook registered');
+    let nextCalled = false;
+    const failure = Object.assign(
+      new Error('This model maximum context length is 200000 tokens.'),
+      { status: 413 },
+    );
+    const outcome = await requestErrorHandlers[0](
+      { agent: h.agent, failure, signal: new AbortController().signal },
+      () => {
+        nextCalled = true;
+        return { kind: 'next' };
+      },
+    );
+
+    assert.equal(nextCalled, false, 'overflow handler should not give up via next() after rebasing');
+    assert.deepEqual(outcome, { kind: 'retry' });
+    assert.ok((h.session.surface.replaceGeneration ?? 0) > genBefore, 'context-overflow compaction should commit');
+
+    const rawAfter = await h.engine._measure(h.session);
+    const effAfter = h.engine._effectiveMeasurement(h.session, rawAfter, h.agent);
+    const specAfter = await h.engine._resolveSpec(h.agent, effAfter, undefined, { preferRequestHeader: true });
+    assert.ok(
+      rawAfter.totalTokens >= specAfter.messageBudgetTokens,
+      `expected raw gross total (${rawAfter.totalTokens}) to remain >= budget (${specAfter.messageBudgetTokens})`,
+    );
+    assert.ok(
+      effAfter.totalTokens < specAfter.messageBudgetTokens,
+      `expected effective total (${effAfter.totalTokens}) to fall < budget (${specAfter.messageBudgetTokens})`,
+    );
+  } finally {
+    await h.cleanup();
   }
 });
 
