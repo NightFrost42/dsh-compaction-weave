@@ -107,16 +107,16 @@ Completed full same-harness dual-regime evaluation on [**agent-compaction-bench*
 
 ---
 
-## 0.8.2 Engineering Test Baseline (2026-12-06)
+## 0.8.3 Engineering Test Baseline (2026-12-07)
 
-Under Windows / Node.js `v24.19.0` (`v0.8.2`):
+Under Windows / Node.js `v24.19.0` (`v0.8.3`):
 
 | Verification gate | Scope & conditions | Result | Reference |
 | --- | --- | --- | --- |
-| **Static & DAG topology (`npm run check`)** | `404` release files, package `0.8.2`, relative links/images, personal-path gate, bundle SHA-256 sync | **93 non-client ESM modules, 0 cycles passed** | [../../scripts/check.mjs](../../scripts/check.mjs) |
-| **Offline unit suites (`npm test`)** | Separate child processes + isolated temp `DSH_HOME` (legacy prose regex specs archived in [`test/archived-regex/`](../../test/archived-regex/README.md)) | **131 suites, 1,772 checks passed, 0 failures** | [../test-results.json](../test-results.json), [../../test/v082-slots-and-issues-46-48.mjs](../../test/v082-slots-and-issues-46-48.mjs) |
-| **Real DSH host integration (`npm run test:host`)** | `--host-modules` against DSH host runtime (`0.2.2-rc.1`) | **9 host suites + 131 offline = 140 suites, 1,907 checks passed, 0 failures** | [../test-results.json](../test-results.json), [../../.github/workflows/ci.yml](../../.github/workflows/ci.yml) |
-| **Release bundle verification (`npm run pack:release`)** | `0.8.2` tarball, `dsh-compaction-weave.tgz`, source tarball, `SHA256SUMS.txt` | **Passed (`215` runtime files / `404` source files, 0 leaks)** | [../../scripts/release.mjs](../../scripts/release.mjs) |
+| **Static & DAG topology (`npm run check`)** | `404` release files, package `0.8.3`, relative links/images, personal-path gate, bundle SHA-256 sync | **93 non-client ESM modules, 0 cycles passed** | [../../scripts/check.mjs](../../scripts/check.mjs) |
+| **Offline unit suites (`npm test`)** | Separate child processes + isolated temp `DSH_HOME` (legacy prose regex specs archived in [`test/archived-regex/`](../../test/archived-regex/README.md)) | **131 suites, 1,779 checks passed, 0 failures** | [../test-results.json](../test-results.json), [../../test/v080-b2-reasoning-metering.mjs](../../test/v080-b2-reasoning-metering.mjs) |
+| **Real DSH host integration (`npm run test:host`)** | `--host-modules` against DSH host runtime (`0.2.2-rc.1`) | **9 host suites + 131 offline = 140 suites, 1,914 checks passed, 0 failures** | [../test-results.json](../test-results.json), [../../.github/workflows/ci.yml](../../.github/workflows/ci.yml) |
+| **Automated release packaging (`release.yml`)** | Triggered on `v0.8.3` tag (`npm run pack:release`, OS/host matrix, OIDC publish) | **Verified & published by GitHub Actions** | [../../.github/workflows/release.yml](../../.github/workflows/release.yml) |
 
 ---
 

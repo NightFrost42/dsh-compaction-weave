@@ -1,5 +1,13 @@
 # 更新记录
 
+## [0.8.3] - 2026-12-07
+
+- **修复压缩遮蔽宿主 `usage` 锚点后导致的预算/超限重试 Catch-22 死锁（[PR #50](https://github.com/NightFrost42/dsh-compaction-weave/pull/50)，感谢 `@a1286743184`；[routing-budget.js](lib/engine/routing-budget.js)、[engine.js](lib/engine.js)、[resumable.js](lib/engine/resumable.js)、[stage-trace.js](lib/stage-trace.js)）**：
+  - 在 [`resolveEffectiveCapacityMeasurement`](lib/engine/routing-budget.js) 补入严格保守重锚：仅当 `baseline.kind === 'usage'`、`surfaceDeltaTokens < 0`（严格负值缩容）、锚点 `usageAnchorSeq` 已不在 `surfaceNodes` 且 `rebasedBaseTotal < grossTotalTokens` 时，才按实时 `surfaceTokens` + `estimateHeaderSystemTokens`（无 `system/message` 节点时兜底）+ `estimateToolDefinitionsTokens` 重新基线化 `effectiveTotalTokens`（仍保留活跃 BPE 漂移校准与前序推理扣减）；原始 `gross` 账本保持不变，新 `assistant/message` 落地后自动回归 `gross` 模式；
+  - 在 [`WeaveCompactionEngine`](lib/engine.js) 的 `_effectiveMeasurement`（覆盖 `preMeasure`、`pressure-wall` 与 `context-overflow` 的 `tryOverflowSnip`/`afterMeasure` 重试判定）及 [`allowPausedBelowThreshold`](lib/engine/resumable.js) 统一接入有效容量视图，并在 [`stage-trace.js`](lib/stage-trace.js) `SAFE_COUNT_KEYS` 白名单补入 `staleAnchorRebasedTokens`（含 [v080-b2-reasoning-metering.mjs](test/v080-b2-reasoning-metering.mjs) `case-6`–`case-12` 回归用例）。
+- **工程验证与发布收口（`npm run check` / `npm test` / `npm run test:host`）**：
+  - `npm run check`（`404` 源文件 / `93` 非客户端 ESM 模块 `0` 环 DAG / bundle SHA-256 同步）、`npm test`（**`131` 套、`1,779` 项通过，0 失败**）与 `npm run test:host`（实测 DSH `0.2.2-rc.1` 宿主运行时，**`140` 套、`1,914` 项通过，0 失败**）全部通过；打包与 npm / GitHub Release 分发由 [release.yml](.github/workflows/release.yml) 在 `v0.8.3` 标签自动执行校验与发布。
+
 ## [0.8.2] - 2026-12-06
 
 - **v2 单次调用 ASCII 槽位填块协议（根治 `#48` / `#45` 弱模型标题漂移，[prompt.js](lib/prompt.js)、[validate.js](lib/validate.js)、[summary.js](lib/summary.js)；感谢 `@soberkeen` 与 `@MemoryComposer79461` 反馈与样本）**：
