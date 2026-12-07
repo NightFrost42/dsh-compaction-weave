@@ -1,5 +1,19 @@
 # 更新记录
 
+## [0.8.4] - 2026-12-07
+
+- **UI 备份提示条持久化关闭与完成态 Token 展示优化（[client.js](lib/client.js)、[span-commit.js](lib/engine/span-commit.js)）**：
+  - 按 `sessionId` 将已点击 `×` 关闭的「恢复备份」提示条 key 持久化写入 `localStorage`（key `dsh-compaction-weave:dismissed-backup-keys:v1`，上限 `128` 条且附带 `try/catch` 安全降级），重进同一会话不再重复弹出，新备份生成导致 key 变化后自动重新显示（不删除磁盘备份）；
+  - 优化完成态 `tokenDelta` 展示：压缩前后数值相等时直接显示单值，发生微小降幅被整 `k` 四舍五入吞掉时自动提升显示精度（避免 `804k → 804k` 错觉）；
+  - 在 [`finalizeCommittedSpan`](lib/engine/span-commit.js) 将 `_lastTotal` 与进度条 `currentTokens` 对齐 `_effectiveMeasurement` 有效容量视图（同时保留诊断原始 `gross` 与 `result.afterTokens`）。
+- **DSH `0.2.2-rc.*` 与 `0.2.3-alpha.4` 全量双兼容适配（[transaction-host.js](lib/transaction-host.js)、[transaction.js](lib/transaction.js)、[index.js](lib/index.js)、[reference-policy.js](lib/reference-policy.js)）**：
+  - 事务引擎（`StockTransactionAdapter`）同时支持 `0.2.2-rc.*`（`@deepseek-ai/dsh-session` / `Session.create`）与 `0.2.3-alpha.4` 拆分架构（`@deepseek-ai/dsh-session-store` / `Session.fromData` + `session.data`），并将 `HOST_FINGERPRINTS.session.commit` 与 `HOST_NORMALIZED_FINGERPRINTS.session.commit` 升级为双版本指纹数组，覆盖 `strictHostFingerprints: false/true`；
+  - 兼容 Cordis `4.2.0-alpha.3` 可选 `['connection', 'connection.authentication']` 注入与收紧后的 `dsh-host-webserver` 鉴权：通过 `resolveSummaryRpcAuthPolicy` 拒绝 `cross-site`/`cross-origin` 请求，仅当有效 `x-weave-rpc-token` 与回环 `remoteAddress` 同时成立时才放行进入内层守卫；
+  - 在 [`REFERENCE_CONTEXT_KINDS`](lib/reference-policy.js) 增补 `0.2.3-alpha.4` 已核验的一方非用户 `source.kind`（`'action-cards'`、`'plugin-reference'`、`'todo-reminder'`），同时严格保留真实人类 `'im'`、`'retry'` 与 `'user-question-reply'` 为用户消息；
+  - 新增双版本测试垫片 [dsh-session-compat.mjs](test/helpers/dsh-session-compat.mjs) 并完成全部集成与回归测试双版本适配（含 [v070-compat-31-28-alpha2.mjs](test/v070-compat-31-28-alpha2.mjs) 新增 `dsh-0.2.3-alpha4-*` 回归用例）。
+- **工程验证与三版本宿主基线（`npm run check` / `npm test` / `npm run test:host`）**：
+  - `npm run check`（`405` 源文件 / `93` 非客户端 ESM 模块 `0` 环 DAG / bundle SHA-256 同步）、`npm test`（**`131` 套、`1,787` 项通过，0 失败**）与真实 DSH **`0.2.2-rc.1`、`0.2.2-rc.5`、`0.2.3-alpha.4`** 三套宿主运行时 `npm run test:host`（均达成 **`140` 套、`1,922` 项通过，0 失败**）全部通过；打包与 npm / GitHub Release 分发由 [release.yml](.github/workflows/release.yml) 在 `v0.8.4` 标签自动执行校验与发布。
+
 ## [0.8.3] - 2026-12-07
 
 - **修复压缩遮蔽宿主 `usage` 锚点后导致的预算/超限重试 Catch-22 死锁（[PR #50](https://github.com/NightFrost42/dsh-compaction-weave/pull/50)，感谢 `@a1286743184`；[routing-budget.js](lib/engine/routing-budget.js)、[engine.js](lib/engine.js)、[resumable.js](lib/engine/resumable.js)、[stage-trace.js](lib/stage-trace.js)）**：
