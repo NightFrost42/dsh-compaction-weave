@@ -12,6 +12,7 @@ import {
   resolveTargetPolicy,
 } from '../lib/config.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
+import { hasContinuation, selectContinuationRange } from '../lib/continuation.js';
 import { decorateCompactCommand, parseCompactSubcommand } from '../lib/command-compact.js';
 import { CompactionArchive } from '../lib/history.js';
 import { approxTokens, blocksToText } from '../lib/meter.js';
@@ -546,6 +547,269 @@ await test('history-index-jsonl-records-surface-bounds-and-preserves-legacy-comp
     assert.equal(idxNonMono.firstSurfaceSeq, 0);
     assert.equal(idxNonMono.lastSurfaceSeq, 5);
     assert.equal(idxNonMono.nonMonotonicSeqs, true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+const ISSUE38_CONT_NOTES = [
+  '## Goal\nKeep existing session constraints.',
+  '## State\nArchived earlier turns cleanly.',
+  '## Next\nContinue remaining work with retained tail.',
+  '## Uncertain\nNone.',
+].join('\n\n');
+
+function isContinuationStreamReq(req) {
+  const sys = blocksToText(req?.messages?.[0]?.content);
+  return sys.includes('## Goal, ## State, ## Next, ## Uncertain');
+}
+
+await test('issue38-selectContinuationRange-endSeq-bound-and-tool-pairing', async () => {
+  const root = await mkdtemp(join(testBaseRoot, 'weave-i38-range-'));
+  try {
+    const f = makeManualFixture(root);
+    try {
+      const sys = f.addSystem('System.');
+      const u1 = f.addUser('Turn 1.');
+      f.addAssistant([{ type: 'tool-call', id: 'tc-1', toolCallId: 'tc-1', name: 'read_file', toolName: 'read_file', input: {} }]);
+      const tr1 = f.addToolResult('tc-1', 'read_file', 'ok');
+      const tailU = f.addUser('Protected tail user.');
+      const tailA = f.addAssistant([{ type: 'text', text: 'Protected tail assistant.' }]);
+
+      assert.deepEqual(selectContinuationRange(f.session), { start: u1.seq, end: tailA.seq });
+      assert.deepEqual(selectContinuationRange(f.session, { endSeq: tr1.seq }), { start: u1.seq, end: tr1.seq });
+      assert.equal(selectContinuationRange(f.session, { endSeq: sys.seq }), null);
+      assert.equal(selectContinuationRange(f.session, { endSeq: 999999 }), null);
+
+      const openCall = f.addAssistant([{ type: 'tool-call', id: 'tc-open', toolCallId: 'tc-open', name: 'bash', toolName: 'bash', input: {} }]);
+      assert.throws(
+        () => selectContinuationRange(f.session, { endSeq: openCall.seq }),
+        (err) => err?.code === 'CONTINUATION_TOOL_GROUP_OPEN',
+      );
+      // Bounded earlier balanced endSeq still succeeds even if trailing surface has an open tool call
+      assert.deepEqual(selectContinuationRange(f.session, { endSeq: tailU.seq }), { start: u1.seq, end: tailU.seq });
+    } finally {
+      await f.cleanup();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+await test('issue38-plain-manual-SUMMARY_BATCH_LIMIT-continuation-preserves-tail-and-second-compact-and-all', async () => {
+  const root = await mkdtemp(join(testBaseRoot, 'weave-i38-batch-'));
+  try {
+    const f = makeManualFixture(root, {
+      windowTokens: 200000,
+      extraConfig: {
+        cachePreservePrefix: false,
+        continuationEnabled: true,
+        maxSummaryChunks: 2,
+        summaryInputMaxBytes: 36000,
+        continuationMemoryBytes: 4096,
+        manualRetainTokens: 1500,
+      },
+      streamHandler: async (req) => (isContinuationStreamReq(req) ? ISSUE38_CONT_NOTES : validV2Summary()),
+    });
+    try {
+      f.addSystem('System baseline.');
+      for (let i = 0; i < 6; i += 1) {
+        f.addUser(`Old turn ${i}: ` + `history_${i} `.repeat(1100));
+        f.addAssistant([{ type: 'text', text: `Old reply ${i}: ` + `reply_${i} `.repeat(1100) }]);
+      }
+      const tail1U = f.addUser('Recent tail 1 user turn. ' + 'tail1_u '.repeat(300));
+      const tail1A = f.addAssistant([{ type: 'text', text: 'Recent tail 1 assistant reply. ' + 'tail1_a '.repeat(300) }]);
+
+      // 1) First plain /compact hits maxSummaryChunks=2 -> SUMMARY_BATCH_LIMIT -> continuation fallback, must retain tail1
+      const r1 = await f.engine.compactNow(f.agent, new AbortController().signal);
+      assert.ok(r1?.continuation, 'expected continuation fallback result on SUMMARY_BATCH_LIMIT');
+      assert.equal(hasContinuation(f.session), true);
+      assert.equal(f.surface.nodes.includes(tail1U.seq), true, 'tail1U must remain on surface after first /compact');
+      assert.equal(f.surface.nodes.includes(tail1A.seq), true, 'tail1A must remain on surface after first /compact');
+      assert.equal(r1.shadowedSeqs.includes(tail1U.seq), false);
+      assert.equal(r1.shadowedSeqs.includes(tail1A.seq), false);
+
+      // 2) Continue chatting, then run a SECOND plain /compact (with hasContinuation(session) === true and cachePreservePrefix: false)
+      for (let j = 0; j < 4; j += 1) {
+        f.addUser(`Follow-up turn ${j}: ` + `next_${j} `.repeat(1100));
+        f.addAssistant([{ type: 'text', text: `Follow-up reply ${j}: ` + `ans_${j} `.repeat(1100) }]);
+      }
+      const tail2U = f.addUser('Newest tail 2 user turn. ' + 'tail2_u '.repeat(300));
+      const tail2A = f.addAssistant([{ type: 'text', text: 'Newest tail 2 assistant reply. ' + 'tail2_a '.repeat(300) }]);
+
+      const r2 = await f.engine.compactNow(f.agent, new AbortController().signal);
+      assert.ok(r2, 'expected second plain /compact to succeed');
+      assert.equal(f.surface.nodes.includes(tail2U.seq), true, 'tail2U must remain on surface after second plain /compact');
+      assert.equal(f.surface.nodes.includes(tail2A.seq), true, 'tail2A must remain on surface after second plain /compact');
+      assert.equal(r2.shadowedSeqs.includes(tail2U.seq), false);
+      assert.equal(r2.shadowedSeqs.includes(tail2A.seq), false);
+
+      // 3) Explicit /compact --all (fullFold: true) still folds the full surface including tail2
+      const rAll = await f.engine.compactNow(f.agent, new AbortController().signal, undefined, false, { fullFold: true });
+      assert.ok(rAll);
+      assert.equal(f.surface.nodes.includes(tail2U.seq), false, '/compact --all must fold tail2U');
+      assert.equal(f.surface.nodes.includes(tail2A.seq), false, '/compact --all must fold tail2A');
+      assert.equal(f.surface.nodes.length, 2, '/compact --all leaves [system, checkpoint]');
+    } finally {
+      await f.cleanup();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+await test('issue38-SUMMARY_NOT_SMALLER-and-SUMMARY_GROUP_TOO_LARGE-fallback-preserve-tail', async () => {
+  const root = await mkdtemp(join(testBaseRoot, 'weave-i38-err-'));
+  try {
+    // A) SUMMARY_NOT_SMALLER (non-shrinking v2 summary before tail -> falls back to bounded continuation)
+    const fNotSmaller = makeManualFixture(root, {
+      windowTokens: 200000,
+      extraConfig: {
+        cachePreservePrefix: false,
+        continuationEnabled: true,
+        summaryInputMaxBytes: 60000,
+        continuationMemoryBytes: 4096,
+        manualRetainTokens: 4000,
+      },
+      streamHandler: async (req) =>
+        isContinuationStreamReq(req)
+          ? ISSUE38_CONT_NOTES
+          : validV2Summary('Verbose v2 prose that does not shrink source span. '.repeat(400)),
+    });
+    try {
+      fNotSmaller.addSystem('System.');
+      fNotSmaller.addUser('Keep audit guard. ' + 'blob '.repeat(500));
+      fNotSmaller.addAssistant([{ type: 'text', text: 'Earlier notes. ' + 'note '.repeat(500) }]);
+      const tailU = fNotSmaller.addUser('Retained tail user. ' + 'tail_item '.repeat(900));
+      const tailA = fNotSmaller.addAssistant([{ type: 'text', text: 'Retained tail reply. ' + 'reply_item '.repeat(900) }]);
+      const rA = await fNotSmaller.engine.compactNow(fNotSmaller.agent, new AbortController().signal);
+      assert.ok(rA?.continuation, 'expected continuation fallback on SUMMARY_NOT_SMALLER');
+      assert.equal(fNotSmaller.surface.nodes.includes(tailU.seq), true, 'tailU must remain on surface after SUMMARY_NOT_SMALLER');
+      assert.equal(fNotSmaller.surface.nodes.includes(tailA.seq), true, 'tailA must remain on surface after SUMMARY_NOT_SMALLER');
+      assert.equal(rA.shadowedSeqs.includes(tailU.seq), false);
+      assert.equal(rA.shadowedSeqs.includes(tailA.seq), false);
+    } finally {
+      await fNotSmaller.cleanup();
+    }
+
+    // B) SUMMARY_GROUP_TOO_LARGE (single span exceeds summaryInputMaxBytes before tail)
+    const fTooLarge = makeManualFixture(root, {
+      windowTokens: 200000,
+      extraConfig: {
+        cachePreservePrefix: false,
+        continuationEnabled: true,
+        summaryInputMaxBytes: 36000,
+        continuationMemoryBytes: 4096,
+        manualRetainTokens: 4000,
+      },
+      streamHandler: async (req) => (isContinuationStreamReq(req) ? ISSUE38_CONT_NOTES : validV2Summary()),
+    });
+    try {
+      fTooLarge.addSystem('System.');
+      fTooLarge.addUser('Keep API schema. ' + 'huge_group '.repeat(4500));
+      const tailU = fTooLarge.addUser('Retained tail user. ' + 'tail_item '.repeat(900));
+      const tailA = fTooLarge.addAssistant([{ type: 'text', text: 'Retained tail reply. ' + 'reply_item '.repeat(900) }]);
+      const rB = await fTooLarge.engine.compactNow(fTooLarge.agent, new AbortController().signal);
+      assert.ok(rB?.continuation, 'expected continuation fallback on SUMMARY_GROUP_TOO_LARGE');
+      assert.equal(fTooLarge.surface.nodes.includes(tailU.seq), true, 'tailU must remain on surface after SUMMARY_GROUP_TOO_LARGE');
+      assert.equal(fTooLarge.surface.nodes.includes(tailA.seq), true, 'tailA must remain on surface after SUMMARY_GROUP_TOO_LARGE');
+      assert.equal(rB.shadowedSeqs.includes(tailU.seq), false);
+      assert.equal(rB.shadowedSeqs.includes(tailA.seq), false);
+    } finally {
+      await fTooLarge.cleanup();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+await test('issue38-multi-wave-continuation-stops-at-endSeq-and-resume-bounds', async () => {
+  const root = await mkdtemp(join(testBaseRoot, 'weave-i38-multi-'));
+  try {
+    // A) Multi-wave continuation triggered from plain /compact stops cleanly at endSeq without touching tail
+    const fMulti = makeManualFixture(root, {
+      windowTokens: 200000,
+      extraConfig: {
+        cachePreservePrefix: false,
+        continuationEnabled: true,
+        maxSummaryChunks: 2,
+        summaryInputMaxBytes: 36000,
+        continuationMemoryBytes: 4096,
+        manualRetainTokens: 1500,
+      },
+      streamHandler: async (req) => (isContinuationStreamReq(req) ? ISSUE38_CONT_NOTES : validV2Summary()),
+    });
+    try {
+      fMulti.addSystem('System.');
+      for (let i = 0; i < 6; i += 1) {
+        fMulti.addUser(`Wave user ${i}: ` + `wdata_${i} `.repeat(2500));
+      }
+      const tailU = fMulti.addUser('Protected multi-wave tail U. ' + 'mtail '.repeat(600));
+      const tailA = fMulti.addAssistant([{ type: 'text', text: 'Protected multi-wave tail A. ' + 'mtail_a '.repeat(600) }]);
+
+      const waveSeqCounts = [];
+      const origWaveSelect = fMulti.engine._selectContinuationWaveForSession.bind(fMulti.engine);
+      fMulti.engine._selectContinuationWaveForSession = async (session, agent, policy, maxTokens, signal, capacityContext, opts = {}) => {
+        const wave = await origWaveSelect(session, agent, policy, maxTokens, signal, capacityContext, opts);
+        waveSeqCounts.push({ end: wave?.end, limited: wave?.limited, optEndSeq: opts?.endSeq });
+        return wave;
+      };
+
+      const rMulti = await fMulti.engine.compactNow(fMulti.agent, new AbortController().signal);
+      assert.ok(rMulti?.continuation);
+      assert.ok(waveSeqCounts.length >= 2, `expected >= 2 continuation waves, got ${JSON.stringify(waveSeqCounts)}`);
+      assert.ok(waveSeqCounts.every((w) => Number.isSafeInteger(w.optEndSeq)), 'every wave must receive explicit bounded endSeq');
+      assert.equal(fMulti.surface.nodes.includes(tailU.seq), true, 'multi-wave must not fold tailU');
+      assert.equal(fMulti.surface.nodes.includes(tailA.seq), true, 'multi-wave must not fold tailA');
+    } finally {
+      await fMulti.cleanup();
+    }
+
+    // B) /compact resume (resumeCompactionFor) hitting continuation fallback also stays within remainingSeqs.at(-1)
+    let failChunk2 = true;
+    const fResume = makeManualFixture(root, {
+      windowTokens: 200000,
+      extraConfig: {
+        cachePreservePrefix: false,
+        continuationEnabled: true,
+        maxSummaryChunks: 2,
+        summaryInputMaxBytes: 36000,
+        continuationMemoryBytes: 4096,
+        manualRetainTokens: 1500,
+      },
+      streamHandler: async (req, callIdx) => {
+        if (isContinuationStreamReq(req)) return ISSUE38_CONT_NOTES;
+        if (failChunk2 && callIdx === 2) {
+          throw Object.assign(new Error('transient transport reset'), { code: 'ECONNRESET' });
+        }
+        return validV2Summary();
+      },
+    });
+    try {
+      fResume.addSystem('System.');
+      for (let i = 0; i < 6; i += 1) {
+        fResume.addUser(`Resume turn ${i}: ` + `rdata_${i} `.repeat(1100));
+        fResume.addAssistant([{ type: 'text', text: `Resume reply ${i}: ` + `rans_${i} `.repeat(1100) }]);
+      }
+      const origTailU = fResume.addUser('Original retained tail. ' + 'rtail '.repeat(300));
+      const origTailA = fResume.addAssistant([{ type: 'text', text: 'Original retained reply. ' + 'rtail_a '.repeat(300) }]);
+
+      await assert.rejects(() => fResume.engine.compactNow(fResume.agent, new AbortController().signal));
+      // Append new user/assistant turns while paused, then resume with maxSummaryChunks=1 so resume hits SUMMARY_BATCH_LIMIT
+      const postPauseU = fResume.addUser('New post-pause message.');
+      const postPauseA = fResume.addAssistant([{ type: 'text', text: 'New post-pause reply.' }]);
+      failChunk2 = false;
+      fResume.engine.config = { ...fResume.engine.config, maxSummaryChunks: 1 };
+
+      const resumed = await fResume.engine.resumeCompactionFor(fResume.session, { manualRetry: true });
+      assert.ok(resumed?.continuation, 'expected resumed job hitting SUMMARY_BATCH_LIMIT to finish via bounded continuation');
+      for (const keepSeq of [origTailU.seq, origTailA.seq, postPauseU.seq, postPauseA.seq]) {
+        assert.equal(fResume.surface.nodes.includes(keepSeq), true, `seq ${keepSeq} must stay protected on surface`);
+        assert.equal(resumed.shadowedSeqs.includes(keepSeq), false);
+      }
+    } finally {
+      await fResume.cleanup();
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
