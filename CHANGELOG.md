@@ -1,5 +1,14 @@
 # 更新记录
 
+## [0.8.5] - 2026-12-07
+
+- **修复普通 `/compact` 触发续传波次兜底时越界吞并保护尾部及二次普通 `/compact` 滚转问题（[#38](https://github.com/NightFrost42/dsh-compaction-weave/issues/38)，感谢 `@MianBAIXP` 补充完整 `surfaceOp` 重放链；[continuation.js](lib/continuation.js)、[parallel-fold.js](lib/engine/parallel-fold.js)）**：
+  - 在 [`selectContinuationRange`](lib/continuation.js) 支持可选 `options.endSeq` 上界截断与 `toolPairingBalancedAfter` 校验，并将 `endSeq` 经 [`runContinuationWaves`](lib/engine/parallel-fold.js) 与 [`selectContinuationWaveForSession`](lib/engine/parallel-fold.js) 透传至 `selectContinuationWave` 与异常兜底的 `selectContinuationRange`；多波次循环在 `endSeq` 已被折叠后立即终止，绝不回退 `nodes.at(-1)`；
+  - 在 [`handleManualBatchError`](lib/engine/parallel-fold.js) 为带保留尾部的有界批次（普通 `/compact`、`explicitRange` / `resumableJob`、或 `baseRetain > 0`）限定仅当 `state.pending` 仍有活跃节点时才发起以 `endSeq = state.pending.at(-1)` 封顶的续传波次，同时保持 `/compact --all`（`fullFold: true`）的全表面续传语义不变；
+  - 在 [`prepareManualCompactionSetup`](lib/engine/parallel-fold.js) 为普通手动 `/compact`（`isPlainManual && !fullFold`）排除自动 `hasContinuation(session)` 滚转分支，保证前次有界续传提交 `continuation: true` 检查点后再次执行普通 `/compact` 依然严格保留 `manualRetain` 尾部，且 `/compact resume` 续传兜底同步受 `remainingSeqs.at(-1)` 边界保护（含 [v081-w2b-manual-retain-and-index-order.mjs](test/v081-w2b-manual-retain-and-index-order.mjs) 新增 4 组 `#38` 回归用例）。
+- **工程验证与三版本宿主基线（`npm run check` / `npm test` / `npm run test:host`）**：
+  - `npm run check`（`405` 源文件 / `93` 非客户端 ESM 模块 `0` 环 DAG / bundle SHA-256 同步）、`npm test`（**`131` 套、`1,791` 项通过，0 失败**）与真实 DSH **`0.2.2-rc.1`、`0.2.2-rc.5`、`0.2.3-alpha.4`** 三套宿主运行时 `npm run test:host`（均达成 **`140` 套、`1,926` 项通过，0 失败**）全部通过；打包与 npm / GitHub Release 分发由 [release.yml](.github/workflows/release.yml) 在 `v0.8.5` 标签自动执行校验与发布。
+
 ## [0.8.4] - 2026-12-07
 
 - **UI 备份提示条持久化关闭与完成态 Token 展示优化（[client.js](lib/client.js)、[span-commit.js](lib/engine/span-commit.js)）**：
