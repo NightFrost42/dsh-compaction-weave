@@ -65,7 +65,7 @@ function depsChanged(prev, next) {
  * Dependency-aware minimal React hook harness supporting ONLY
  * `{ createElement, useState, useEffect }` to match DSH client guardrails.
  */
-function mountProgressCard({ language = 'zh', handler, initialVisibility = 'visible', clipboard } = {}) {
+function mountProgressCard({ language = 'zh', handler, initialVisibility = 'visible', clipboard, localStorage } = {}) {
   let mod;
   let dictionaries;
   const registeredSlots = new Map();
@@ -131,6 +131,7 @@ function mountProgressCard({ language = 'zh', handler, initialVisibility = 'visi
     },
     document: doc,
     ...(clipboard !== undefined ? { navigator: { clipboard } } : {}),
+    ...(localStorage !== undefined ? { localStorage } : {}),
     console,
     AbortController,
     setTimeout: (fn, delay) => {
@@ -1980,6 +1981,187 @@ await test('p2-4-progress-card-messageParams-node-fallback-and-stream-timing', a
   assert.match(txt, /首字 1\.2s/);
   assert.match(txt, /静默 5\.5s/);
   h.unmount();
+});
+
+await test('w002-backup-dismiss-persists-across-session-switch-remount-and-reopens-on-new-backup', async () => {
+  const storeMap = new Map();
+  const fakeStorage = {
+    getItem: key => (storeMap.has(key) ? storeMap.get(key) : null),
+    setItem: (key, val) => { storeMap.set(key, String(val)); },
+    removeItem: key => { storeMap.delete(key); },
+  };
+  let backupState = {
+    count: 2,
+    originalBackupId: 'bkp-1',
+    latestBackupId: 'bkp-2',
+    backupPath: '/tmp/bkp-1.json',
+    items: [
+      { backupId: 'bkp-1', createdAt: '2026-12-07T10:00:00Z', bytes: 1000, eventCount: 10, surfaceNodeCount: 8, reason: 'bili-migration', isBaseline: true, backupPath: '/tmp/bkp-1.json' },
+      { backupId: 'bkp-2', createdAt: '2026-12-07T10:05:00Z', bytes: 1200, eventCount: 12, surfaceNodeCount: 10, reason: 'bili-migration', isBaseline: false, backupPath: '/tmp/bkp-2.json' },
+    ],
+  };
+  const handler = payload => {
+    const sid = payload.params?.sessionId;
+    if (sid === 's-1') {
+      return {
+        active: false,
+        phase: 'idle',
+        bili: { detected: false },
+        backup: backupState,
+      };
+    }
+    return { active: false, phase: 'idle', bili: { detected: false }, backup: null };
+  };
+
+  let h = mountProgressCard({ language: 'zh', handler, localStorage: fakeStorage });
+  h.render({ sessionId: 's-1' });
+  let tree = await h.settle();
+  assert.ok(find(tree, n => n.props?.['data-backup-receipt'] === 'bkp-1'), 'backup banner should initially appear');
+
+  h.byAction(tree, 'dismiss-backup').props.onClick();
+  tree = h.render({ sessionId: 's-1' });
+  assert.equal(find(tree, n => n.props?.['data-backup-receipt'] !== undefined), null, 'dismissing should hide backup banner');
+  const rawStored = JSON.parse(storeMap.get('dsh-compaction-weave:dismissed-backup-keys:v1'));
+  assert.equal(rawStored['s-1'], '2:bkp-1:bkp-2:');
+
+  // Switch away to s-2 and back to s-1 -> still hidden
+  h.render({ sessionId: 's-2' });
+  await h.settle();
+  h.render({ sessionId: 's-1' });
+  tree = await h.settle();
+  assert.equal(find(tree, n => n.props?.['data-backup-receipt'] !== undefined), null, 'backup banner must stay hidden after session switch');
+  h.unmount();
+
+  // Remount fresh component sharing localStorage -> still hidden
+  h = mountProgressCard({ language: 'zh', handler, localStorage: fakeStorage });
+  h.render({ sessionId: 's-1' });
+  tree = await h.settle();
+  assert.equal(find(tree, n => n.props?.['data-backup-receipt'] !== undefined), null, 'backup banner must stay hidden after remount');
+
+  // New backup arrives (backupReceiptKey changes) -> banner automatically reappears
+  backupState = {
+    ...backupState,
+    count: 3,
+    latestBackupId: 'bkp-3',
+    items: [
+      ...backupState.items,
+      { backupId: 'bkp-3', createdAt: '2026-12-07T10:10:00Z', bytes: 1400, eventCount: 14, surfaceNodeCount: 12, reason: 'bili-migration', isBaseline: false, backupPath: '/tmp/bkp-3.json' },
+    ],
+  };
+  tree = await h.fireNextTimer();
+  assert.ok(find(tree, n => n.props?.['data-backup-receipt'] === 'bkp-1'), 'new backup must reopen backup banner');
+  h.unmount();
+});
+
+await test('w002-backup-dismiss-storage-fallback-and-128-cap', async () => {
+  // A. Throwing localStorage must gracefully degrade to in-memory dismiss without crashing
+  const throwingStorage = {
+    getItem() { throw new Error('SecurityError'); },
+    setItem() { throw new Error('QuotaExceededError'); },
+  };
+  const hErr = mountProgressCard({
+    language: 'zh',
+    localStorage: throwingStorage,
+    handler: () => ({
+      active: false,
+      phase: 'idle',
+      bili: { detected: false },
+      backup: {
+        count: 2,
+        originalBackupId: 'bkp-err-1',
+        latestBackupId: 'bkp-err-2',
+        backupPath: '/tmp/bkp-err.json',
+        items: [
+          { backupId: 'bkp-err-1', createdAt: '2026-12-07T10:00:00Z', backupPath: '/tmp/bkp-err.json' },
+          { backupId: 'bkp-err-2', createdAt: '2026-12-07T10:05:00Z', backupPath: '/tmp/bkp-err2.json' },
+        ],
+      },
+    }),
+  });
+  hErr.render({ sessionId: 's-err' });
+  let tree = await hErr.settle();
+  assert.ok(find(tree, n => n.props?.['data-backup-receipt'] === 'bkp-err-1'));
+  hErr.byAction(tree, 'dismiss-backup').props.onClick();
+  tree = hErr.render({ sessionId: 's-err' });
+  assert.equal(find(tree, n => n.props?.['data-backup-receipt'] !== undefined), null);
+  hErr.unmount();
+
+  // B. Corrupted JSON / non-plain-object must be silently discarded, and 128-entry cap must trim oldest entries
+  const capMap = new Map([['dsh-compaction-weave:dismissed-backup-keys:v1', '[invalid-array-not-map']]);
+  const capStorage = {
+    getItem: key => (capMap.has(key) ? capMap.get(key) : null),
+    setItem: (key, val) => { capMap.set(key, String(val)); },
+  };
+  const hCap = mountProgressCard({
+    language: 'zh',
+    localStorage: capStorage,
+    handler: payload => {
+      const sid = payload.params?.sessionId ?? 'unknown';
+      return {
+        active: false,
+        phase: 'idle',
+        bili: { detected: false },
+        backup: {
+          count: 2,
+          originalBackupId: `orig-${sid}`,
+          latestBackupId: `latest-${sid}`,
+          backupPath: `/tmp/${sid}.json`,
+          items: [
+            { backupId: `orig-${sid}`, createdAt: '2026-12-07T10:00:00Z', backupPath: `/tmp/${sid}.json` },
+            { backupId: `latest-${sid}`, createdAt: '2026-12-07T10:05:00Z', backupPath: `/tmp/${sid}-2.json` },
+          ],
+        },
+      };
+    },
+  });
+  for (let i = 0; i < 130; i += 1) {
+    const sid = `sess-cap-${i}`;
+    hCap.render({ sessionId: sid });
+    const t = await hCap.settle();
+    hCap.byAction(t, 'dismiss-backup').props.onClick();
+  }
+  const persisted = JSON.parse(capMap.get('dsh-compaction-weave:dismissed-backup-keys:v1'));
+  const keys = Object.keys(persisted);
+  assert.equal(keys.length, 128, `expected 128-entry cap, got ${keys.length}`);
+  assert.equal(Object.hasOwn(persisted, 'sess-cap-0'), false, 'oldest entry sess-cap-0 should be evicted');
+  assert.equal(Object.hasOwn(persisted, 'sess-cap-1'), false, 'second oldest entry sess-cap-1 should be evicted');
+  assert.equal(Object.hasOwn(persisted, 'sess-cap-2'), true, 'sess-cap-2 should remain');
+  assert.equal(Object.hasOwn(persisted, 'sess-cap-129'), true, 'newest entry sess-cap-129 should remain');
+  hCap.unmount();
+});
+
+await test('w002-terminal-token-delta-avoids-duplicate-rounded-k', async () => {
+  const cases = [
+    { beforeTokens: 804000, currentTokens: 804000, expectRe: /\(804k tok\)/, forbidRe: /804k → 804k/ },
+    { beforeTokens: 804400, currentTokens: 803600, expectRe: /\(804\.4k → 803\.6k tok\)/, forbidRe: /804k → 804k/ },
+    { beforeTokens: 804020, currentTokens: 804010, expectRe: /\(804020 → 804010 tok\)/, forbidRe: /804k → 804k/ },
+    { beforeTokens: 120000, currentTokens: 38000, expectRe: /\(120k → 38k tok\)/ },
+    { beforeTokens: 1204000, currentTokens: 1201000, expectRe: /\(1\.204M → 1\.201M tok\)/, forbidRe: /1\.2M → 1\.2M/ },
+  ];
+  for (let i = 0; i < cases.length; i += 1) {
+    const c = cases[i];
+    const h = mountProgressCard({
+      language: 'zh',
+      handler: () => ({
+        active: false,
+        phase: 'done',
+        runId: `run-delta-${i}`,
+        seq: 1,
+        trigger: 'manual',
+        finishedAt: 1763742000000 + i,
+        elapsedMs: 1200,
+        beforeTokens: c.beforeTokens,
+        currentTokens: c.currentTokens,
+        bili: { detected: false },
+      }),
+    });
+    h.render({ sessionId: `sess-delta-${i}` });
+    const tree = await h.settle();
+    const txt = textOf(tree);
+    assert.match(txt, c.expectRe, `Case ${c.beforeTokens}->${c.currentTokens}: got "${txt}"`);
+    if (c.forbidRe) assert.doesNotMatch(txt, c.forbidRe, `Case ${c.beforeTokens}->${c.currentTokens}: unexpected "${txt}"`);
+    h.unmount();
+  }
 });
 
 console.log(JSON.stringify({

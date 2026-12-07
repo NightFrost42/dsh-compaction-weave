@@ -1029,5 +1029,68 @@ await test('case-12-context-overflow-rebases-and-returns-retry', async () => {
   }
 });
 
+await test('case-13-span-commit-updates-progress-currentTokens-with-effective-capacity', async () => {
+  const h = await createStaleAnchorHarness({
+    windowTokens: 200000,
+    maxTokens: 32000,
+    anchorUsageTotal: 290000,
+    anchorSurfaceTokens: 110000,
+    extraConfig: {
+      preserveRecentMessages: 1,
+      preserveRecentUserTokens: 20,
+    },
+  });
+  try {
+    const uBig = h.session.append(
+      'user/message',
+      { content: [{ type: 'text', text: 'Inspect high-resolution architecture screenshots and summarize findings. '.repeat(250) }] },
+      { surfaceOp: 'append' },
+    );
+    const aBig = h.session.append(
+      'assistant/message',
+      {
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Reviewed all architecture screenshots in detail.' }] },
+        usage: { inputTokens: 289000, outputTokens: 1000, totalTokens: 290000 },
+        _simAnchorSurfaceTokens: 110000,
+      },
+      { surfaceOp: 'append' },
+    );
+    h.session.append('turn/start', { turn: 2 });
+    h.session.append(
+      'user/message',
+      { content: [{ type: 'text', text: 'Latest turn kept outside region.' }] },
+      { surfaceOp: 'append' },
+    );
+
+    const trackedPatches = [];
+    const origTrackUpdate = h.engine._trackUpdate.bind(h.engine);
+    h.engine._trackUpdate = (s, patch, opts) => {
+      if (s === h.session && patch && Object.hasOwn(patch, 'currentTokens')) {
+        trackedPatches.push(patch.currentTokens);
+      }
+      return origTrackUpdate(s, patch, opts);
+    };
+
+    const res = await h.engine.compactRegion(
+      h.firstUser.seq,
+      aBig.seq,
+      h.agent,
+      new AbortController().signal,
+    );
+    assert.ok(res, 'expected compactRegion result');
+
+    const rawAfter = await h.engine._measure(h.session);
+    const effAfter = h.engine._effectiveMeasurement(h.session, rawAfter, h.agent);
+    assert.ok(rawAfter.totalTokens > 150000, `expected raw gross total > 150k, got ${rawAfter.totalTokens}`);
+    assert.ok(effAfter.totalTokens < 20000, `expected effective total < 20k, got ${effAfter.totalTokens}`);
+
+    assert.equal(h.engine._lastTotal.get(h.session), effAfter.totalTokens);
+    assert.ok(trackedPatches.length > 0, 'expected finalizeCommittedSpan to emit currentTokens update');
+    assert.equal(trackedPatches.at(-1), effAfter.totalTokens);
+  } finally {
+    await h.cleanup();
+  }
+});
+
 console.log(JSON.stringify(results, null, 2));
 if (results.some((r) => !r.pass)) process.exitCode = 1;
