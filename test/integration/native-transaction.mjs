@@ -12,11 +12,12 @@ import {planObservationMask,commitObservationMask,PERSISTED_OUTPUT_MARKER,MICROC
 import {planSnip,commitSnip} from '../../lib/snip.js';
 import {resolveConfig} from '../../lib/config.js';
 import {approxTokens,blocksToText} from '../../lib/meter.js';
+import { loadDshSessionCompat } from '../helpers/dsh-session-compat.mjs';
 
 const modules=process.env.DSH_TEST_NODE_MODULES;
 const load=file=>import(pathToFileURL(path.join(modules,file)));
 const {Context}=await load('@deepseek-ai/cordis/lib/index.js');
-const {Session,SessionStore}=await load('@deepseek-ai/dsh-session/lib/index.js');
+const { mountSessionServices, createPersistedLiveSession, restoreDetachedSession } = await loadDshSessionCompat(modules);
 const persistence=await load('@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js');
 const {evaluatePluginCompatibility}=await load('@deepseek-ai/dsh-app-boot/lib/index.js');
 const pkg=JSON.parse(fs.readFileSync(new URL('../../package.json',import.meta.url)));
@@ -32,17 +33,13 @@ async function fixture({compression='none',seedDefaultTurn=true,cwd}={}){
   const directory=fs.mkdtempSync(path.join(process.env.WEAVE_TEST_ROOT,'test-tmp','transaction-'));
   const root=new Context();
   const mounting=root.plugin({name:'weave-transaction-fixture',async apply(ctx){
-    new SessionStore(ctx);
-    await persistence.apply(ctx,{root:path.join(directory,'host-sessions'),compression});
+    await mountSessionServices(ctx,{persistencePlugin:persistence,persistenceConfig:{root:path.join(directory,'host-sessions'),compression}});
   }});
   await mounting.await();
   const backend=root.sessionPersistence,store=root.sessions;
   const sessionId='transaction-'+randomUUID();
-  const session=cwd===undefined
-    ?Session.create(sessionId)
-    :Session.create(sessionId,undefined,{...Session.create(sessionId).header,cwd});
-  const handle=await backend.create(session.header);
-  let detach=store.enter(session),expectedHandleCloseFailure=false,handleClosed=false;store.announce(session);
+  const {session,handle,detach:initialDetach}=await createPersistedLiveSession(root,{id:sessionId,cwd});
+  let detach=initialDetach,expectedHandleCloseFailure=false,handleClosed=false;
   const add=(role,text,turn=1,step=1)=>session.append(role+'/message',role==='user'
     ?{id:randomUUID(),role,content:[{type:'text',text}],source:{kind:'user'}}
     :{turn,step,...(role==='assistant'?{stream:[],usage:{inputTokens:0,outputTokens:0}}:{}),message:{id:randomUUID(),role,content:[{type:'text',text}],source:role==='system'?{kind:'system-prompt'}:{kind:'model',provider:'p',model:'m'}}},{surfaceOp:'append'});
@@ -90,7 +87,7 @@ await test('native-transaction-durable-commit-archive-reopen',async()=>{
     assert.equal((await f.engine.archive.readSpan(f.session.id,result.compactionId)).ok,true);
     const stored=await f.backend.readStoredLog(f.backend.locate(f.session.header).path,f.session.id);
     assert.deepEqual(stored.events,f.session.snapshotEvents());
-    const replay=Session.fromRestore(f.session.id,stored.events,stored.meta,stored.inheritedEventCount,'detached',f.store.messageProjections);
+    const replay=restoreDetachedSession({id:f.session.id,events:stored.events,header:stored.meta,inheritedEventCount:stored.inheritedEventCount,projections:f.store.messageProjections});
     assert.deepEqual(replay.surface.nodes,f.session.surface.nodes);
     assert.equal((await f.engine.journal.pending(f.session.id)).length,0);
     f.add('user','Continue after the committed checkpoint.');await f.store.flush(f.session);
@@ -146,7 +143,7 @@ await test('native-transaction-cold-interruption-restores-and-closes-before-reop
     try{
       const stored=await reopened.read();
       assert.equal(stored.events.filter(e=>e.type==='compaction/end'&&e.data.compactionId===id).length,1);
-      const replay=Session.fromRestore(f.session.id,stored.events,reopened.header,reopened.inheritedEventCount,'detached',f.store.messageProjections);
+      const replay=restoreDetachedSession({id:f.session.id,events:stored.events,header:reopened.header,inheritedEventCount:reopened.inheritedEventCount,projections:f.store.messageProjections});
       assert.deepEqual(replay.surface.nodes,before);
       assert.equal(f.engine.sessionState.read(f.session.id).failures,1);
       const record=(await f.engine.journal.pending(f.session.id))[0];assert.equal(record.atomic.restored,true);
@@ -194,7 +191,7 @@ await test('native-transaction-minor-host-update-gracefully-falls-back-by-defaul
       assert.equal((await f.engine.archive.readSpan(f.session.id,result.compactionId)).ok,true);
       const stored=await f.backend.readStoredLog(f.backend.locate(f.session.header).path,f.session.id);
       assert.deepEqual(stored.events,f.session.snapshotEvents());
-      const replay=Session.fromRestore(f.session.id,stored.events,stored.meta,stored.inheritedEventCount,'detached',f.store.messageProjections);
+      const replay=restoreDetachedSession({id:f.session.id,events:stored.events,header:stored.meta,inheritedEventCount:stored.inheritedEventCount,projections:f.store.messageProjections});
       assert.deepEqual(replay.surface.nodes,f.session.surface.nodes);
       assert.equal((await f.engine.journal.pending(f.session.id)).length,0);
     }finally{Object.setPrototypeOf(f.session,original);}
@@ -312,7 +309,7 @@ await test('native-transaction-bili-fold-adopt-zstd-reopen-and-backup-restore',a
     try{
       const stored=await reopened.read();
       assert.deepEqual(stored.events,expectedEvents);
-      const replay=Session.fromRestore(f.session.id,stored.events,reopened.header,reopened.inheritedEventCount,'detached',f.store.messageProjections);
+      const replay=restoreDetachedSession({id:f.session.id,events:stored.events,header:reopened.header,inheritedEventCount:reopened.inheritedEventCount,projections:f.store.messageProjections});
       assert.deepEqual(replay.surface.nodes,expectedNodes);
       assert.equal(detectBiliSession(replay).detected,false);
 
@@ -340,7 +337,7 @@ await test('native-transaction-bili-fold-adopt-zstd-reopen-and-backup-restore',a
       assert.equal(sha(fs.readFileSync(targetPath)),preMigrateSha,'cold reopen must restore pre-migration .v4.jsonl.zstd byte-for-byte');
       assert.deepEqual(nonLockEntries(path.dirname(targetPath)),[path.basename(targetPath)],'zero foreign files after backup restore');
       const restoredStored=await restoredHandle.read();
-      const restoredReplay=Session.fromRestore(f.session.id,restoredStored.events,restoredHandle.header,restoredHandle.inheritedEventCount,'detached',f.store.messageProjections);
+      const restoredReplay=restoreDetachedSession({id:f.session.id,events:restoredStored.events,header:restoredHandle.header,inheritedEventCount:restoredHandle.inheritedEventCount,projections:f.store.messageProjections});
       assert.equal(detectBiliSession(restoredReplay).detected,true);
     }finally{
       await restoredHandle.close();
@@ -421,7 +418,7 @@ await test('native-transaction-idle-proxy-raw-bili-migrate-and-mask-outside-turn
     try{
       const stored=await reopened.read();
       assert.deepEqual(stored.events,expectedEvents);
-      const replay=Session.fromRestore(f.session.id,stored.events,reopened.header,reopened.inheritedEventCount,'detached',f.store.messageProjections);
+      const replay=restoreDetachedSession({id:f.session.id,events:stored.events,header:reopened.header,inheritedEventCount:reopened.inheritedEventCount,projections:f.store.messageProjections});
       assert.deepEqual(replay.surface.nodes,expectedNodes);
       assert.equal(detectBiliSession(replay).detected,false);
     }finally{await reopened.close();}
@@ -435,7 +432,7 @@ await test('native-transaction-idle-proxy-raw-bili-migrate-and-mask-outside-turn
     const verifyHandle=await f.backend.open(f.session.id,'write');
     try{
       const restoredStored=await verifyHandle.read();
-      const restoredReplay=Session.fromRestore(f.session.id,restoredStored.events,verifyHandle.header,verifyHandle.inheritedEventCount,'detached',f.store.messageProjections);
+      const restoredReplay=restoreDetachedSession({id:f.session.id,events:restoredStored.events,header:verifyHandle.header,inheritedEventCount:verifyHandle.inheritedEventCount,projections:f.store.messageProjections});
       assert.equal(detectBiliSession(restoredReplay).detected,true);
     }finally{await verifyHandle.close();}
   }finally{await f.close();}
@@ -503,14 +500,13 @@ await test('native-transaction-started-crash-cold-recovery-closes-lock-before-en
       // Re-mount the recovered live session on SessionStore (mirroring real DSH restore:
       // Session.fromRestore appends session/end-seed, then persistence appends that marker
       // before entering & announcing the live session) and resume cleanly via resumeCompactionFor!
-      const liveSession=Session.fromRestore(
-        f.session.id,
-        storedAfterRecovery.events,
-        reopenedHandle.header,
-        reopenedHandle.inheritedEventCount,
-        'detached',
-        f.store.messageProjections,
-      );
+      const liveSession=restoreDetachedSession({
+        id:f.session.id,
+        events:storedAfterRecovery.events,
+        header:reopenedHandle.header,
+        inheritedEventCount:reopenedHandle.inheritedEventCount,
+        projections:f.store.messageProjections,
+      });
       const restoreDelta=liveSession.snapshotEvents(storedAfterRecovery.events.length);
       if(restoreDelta.length>0)await reopenedHandle.append(restoreDelta);
       detachReopened=f.store.enter(liveSession);
@@ -533,7 +529,7 @@ await test('native-transaction-started-crash-cold-recovery-closes-lock-before-en
       try{
         const finalStored=await verifyHandle.read();
         assert.deepEqual(finalStored.events,finalEvents);
-        const replay=Session.fromRestore(f.session.id,finalStored.events,verifyHandle.header,verifyHandle.inheritedEventCount,'detached',f.store.messageProjections);
+        const replay=restoreDetachedSession({id:f.session.id,events:finalStored.events,header:verifyHandle.header,inheritedEventCount:verifyHandle.inheritedEventCount,projections:f.store.messageProjections});
         assert.deepEqual(replay.surface.nodes,finalNodes);
       }finally{await verifyHandle.close();}
     }finally{
@@ -621,7 +617,7 @@ await test('native-transaction-zstd-disk-liveness-zero-empty-spins-and-reopen',a
       try{
         const stored=await reopened.read();
         assert.deepEqual(stored.events,expectedEvents);
-        const replay=Session.fromRestore(f.session.id,stored.events,reopened.header,reopened.inheritedEventCount,'detached',f.store.messageProjections);
+        const replay=restoreDetachedSession({id:f.session.id,events:stored.events,header:reopened.header,inheritedEventCount:reopened.inheritedEventCount,projections:f.store.messageProjections});
         assert.deepEqual(replay.surface.nodes,expectedNodes);
         assert.equal(replay.header.cwd,workspaceDir);
       }finally{await reopened.close();}
@@ -750,7 +746,7 @@ await test('native-transaction-zstd-phase-a-reinject-focus-and-cordis-hooks-reop
       try{
         const stored=await reopened.read();
         assert.deepEqual(stored.events,expectedEvents);
-        const replay=Session.fromRestore(f.session.id,stored.events,reopened.header,reopened.inheritedEventCount,'detached',f.store.messageProjections);
+        const replay=restoreDetachedSession({id:f.session.id,events:stored.events,header:reopened.header,inheritedEventCount:reopened.inheritedEventCount,projections:f.store.messageProjections});
         assert.deepEqual(replay.surface.nodes,expectedNodes);
         const replayedCp=replay.deriveEventMessage(replay.eventAt(cpSeq));
         assert.match(blocksToText(replayedCp.content),/<active-workspace-files\b[^>]*>/);
@@ -958,7 +954,7 @@ await test('native-transaction-zstd-phase-b-persisted-output-and-microcompact-re
     try{
       const stored=await reopened.read();
       assert.deepEqual(stored.events,expectedEvents);
-      const replay=Session.fromRestore(f.session.id,stored.events,reopened.header,reopened.inheritedEventCount,'detached',f.store.messageProjections);
+      const replay=restoreDetachedSession({id:f.session.id,events:stored.events,header:reopened.header,inheritedEventCount:reopened.inheritedEventCount,projections:f.store.messageProjections});
       assert.deepEqual(replay.surface.nodes,expectedNodes);
     }finally{await reopened.close();}
   }finally{
@@ -1113,7 +1109,7 @@ await test('native-transaction-zstd-phase-c-session-memory-reuse-prestep-and-reo
     try{
       const stored=await reopened.read();
       assert.deepEqual(stored.events,expectedEvents);
-      const replay=Session.fromRestore(f.session.id,stored.events,reopened.header,reopened.inheritedEventCount,'detached',f.store.messageProjections);
+      const replay=restoreDetachedSession({id:f.session.id,events:stored.events,header:reopened.header,inheritedEventCount:reopened.inheritedEventCount,projections:f.store.messageProjections});
       assert.deepEqual(replay.surface.nodes,expectedNodes);
     }finally{await reopened.close();}
   }finally{
@@ -1283,7 +1279,7 @@ await test('native-transaction-zstd-phase-c-expired-ttl-context-collapse-and-reo
     try{
       const stored=await reopened.read();
       assert.deepEqual(stored.events,expectedEvents);
-      const replay=Session.fromRestore(f.session.id,stored.events,reopened.header,reopened.inheritedEventCount,'detached',f.store.messageProjections);
+      const replay=restoreDetachedSession({id:f.session.id,events:stored.events,header:reopened.header,inheritedEventCount:reopened.inheritedEventCount,projections:f.store.messageProjections});
       assert.deepEqual(replay.surface.nodes,expectedNodes);
     }finally{await reopened.close();}
   }finally{
@@ -1405,7 +1401,7 @@ await test('native-transaction-phase-d-snip-v4-zstd-reopen-and-archive',async()=
     try{
       const stored=await reopened.read();
       assert.deepEqual(stored.events,expectedEvents);
-      const replay=Session.fromRestore(f.session.id,stored.events,reopened.header,reopened.inheritedEventCount,'detached',f.store.messageProjections);
+      const replay=restoreDetachedSession({id:f.session.id,events:stored.events,header:reopened.header,inheritedEventCount:reopened.inheritedEventCount,projections:f.store.messageProjections});
       assert.deepEqual(replay.surface.nodes,expectedNodes);
     }finally{await reopened.close();}
   }finally{
@@ -1458,7 +1454,7 @@ await test('native-transaction-zstd-commitSnip-compaction-end-double-failure-reo
       const closer=stored.events.find(e=>e.type==='compaction/end'&&e.data?.compactionId==='weave-snip-host-double-fail');
       assert.ok(closer,'StockTransactionAdapter must close orphan weave-snip-* on cold reopen');
       assert.equal(closer.data?.error,undefined);
-      const replay=Session.fromRestore(f.session.id,stored.events,reopened.header,reopened.inheritedEventCount,'detached',f.store.messageProjections);
+      const replay=restoreDetachedSession({id:f.session.id,events:stored.events,header:reopened.header,inheritedEventCount:reopened.inheritedEventCount,projections:f.store.messageProjections});
       assert.deepEqual(replay.surface.nodes,expectedNodes);
     }finally{await reopened.close();}
   }finally{

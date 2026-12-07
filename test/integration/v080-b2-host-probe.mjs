@@ -22,6 +22,7 @@ import {
 import { inspectCompactionEntryState } from '../../lib/region.js';
 import { SessionStateStore } from '../../lib/state.js';
 import { __test as toolsTest } from '../../lib/tools.js';
+import { loadDshSessionCompat } from '../helpers/dsh-session-compat.mjs';
 
 const { runTool } = toolsTest;
 
@@ -30,7 +31,13 @@ assert.ok(modulesDir, 'DSH_TEST_NODE_MODULES must point to DSH node_modules');
 const loadDsh = (rel) => import(pathToFileURL(path.join(modulesDir, rel)));
 
 const { Context } = await loadDsh('@deepseek-ai/cordis/lib/index.js');
-const { Session, SessionStore } = await loadDsh('@deepseek-ai/dsh-session/lib/index.js');
+const {
+  SessionStore,
+  PersistedSessionDataService,
+  createPersistedLiveSession,
+  createStoreLiveSession,
+  restoreDetachedSession,
+} = await loadDshSessionCompat(modulesDir);
 const { SessionProjectionRegistry } = await loadDsh('@deepseek-ai/dsh-session-projection/lib/index.js');
 const persistencePlugin = await loadDsh('@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js');
 const { TokenMeter } = await loadDsh('@deepseek-ai/dsh-token-meter/lib/index.js');
@@ -44,6 +51,9 @@ async function withHostContext({ persistenceDir = null, compression = 'none' } =
   const ctx = new Context();
   await ctx.plugin(SessionProjectionRegistry).await();
   await ctx.plugin(SessionStore).await();
+  if (PersistedSessionDataService) {
+    await ctx.plugin(PersistedSessionDataService).await();
+  }
   await ctx.plugin(TokenMeter).await();
   if (persistenceDir) {
     await ctx.plugin(persistencePlugin, { root: persistenceDir, compression }).await();
@@ -162,7 +172,7 @@ await runProbe('probe-1-open-turn-vs-idle-assistant-replace', async () => {
     const meter = ctx.tokenMeter;
 
     const attemptReplace = (label, setupFn, { includeSourceSeqs = true } = {}) => {
-      const sess = store.create(`probe1-${label}-${randomUUID()}`);
+      const sess = createStoreLiveSession(ctx, { id: `probe1-${label}-${randomUUID()}` });
       const targetSeq = setupFn(sess);
       const beforeEntryState = inspectCompactionEntryState(sess);
       const origEvent = sess.eventAt(targetSeq);
@@ -267,7 +277,7 @@ await runProbe('probe-2-tool-call-assistant-replace', async () => {
   return await withHostContext({}, async (ctx) => {
     const store = ctx.sessions;
     const callId = `call-${randomUUID()}`;
-    const sess = store.create(`probe2-${randomUUID()}`);
+    const sess = createStoreLiveSession(ctx, { id: `probe2-${randomUUID()}` });
     sess.append('request/header', makeRequestHeader());
     sess.append('turn/start', { turn: 1 });
     sess.append('step/start', { turn: 1, step: 1 });
@@ -442,10 +452,7 @@ await runProbe('probe-3-persistence-and-flush-recovery', async () => {
       const backend = ctx.sessionPersistence;
       const meter = ctx.tokenMeter;
       const sessId = `probe3-${randomUUID()}`;
-      const sess = store.prepare(sessId);
-      const handle = await backend.create(sess.header);
-      const detach = store.enter(sess);
-      store.announce(sess);
+      const { session: sess, handle, detach } = await createPersistedLiveSession(ctx, { id: sessId });
 
       sess.append('turn/start', { turn: 1 });
       sess.append('step/start', { turn: 1, step: 1 });
@@ -487,14 +494,13 @@ await runProbe('probe-3-persistence-and-flush-recovery', async () => {
 
       await store.flush(sess);
       const postAttemptStored = await backend.readStoredLog(backend.locate(sess.header).path, sess.id);
-      const replayed = Session.fromRestore(
-        sess.id,
-        postAttemptStored.events,
-        postAttemptStored.meta,
-        postAttemptStored.inheritedEventCount,
-        'detached',
-        store.messageProjections,
-      );
+      const replayed = restoreDetachedSession({
+        id: sess.id,
+        events: postAttemptStored.events,
+        header: postAttemptStored.meta,
+        inheritedEventCount: postAttemptStored.inheritedEventCount,
+        projections: store.messageProjections,
+      });
       const replayedMeterTokens = meter.measure(replayed).totalTokens;
 
       await detach?.();
@@ -536,7 +542,7 @@ await runProbe('probe-4-frozen-continuation-hash-check', async () => {
   try {
     return await withHostContext({}, async (ctx) => {
       const stateStore = new SessionStateStore(stateDir);
-      const sess = ctx.sessions.create(`probe4-${randomUUID()}`);
+      const sess = createStoreLiveSession(ctx, { id: `probe4-${randomUUID()}` });
       sess.append('request/header', makeRequestHeader());
       sess.append('turn/start', { turn: 1 });
       sess.append('step/start', { turn: 1, step: 1 });
@@ -614,7 +620,7 @@ await runProbe('probe-5-archive-and-old-seq-lookup', async () => {
   try {
     return await withHostContext({}, async (ctx) => {
       const archive = new CompactionArchive({ root: archDir });
-      const sess = ctx.sessions.create(`probe5-${randomUUID()}`);
+      const sess = createStoreLiveSession(ctx, { id: `probe5-${randomUUID()}` });
       sess.append('request/header', makeRequestHeader());
       sess.append('turn/start', { turn: 1 });
       sess.append('step/start', { turn: 1, step: 1 });
@@ -709,7 +715,7 @@ await runProbe('probe-6-meter-replay-and-projection-hook-discovery', async () =>
     const meter = ctx.tokenMeter;
 
     // 6a: Verify assistant/message replace blocked at Session layer, and inspect TokenMeter stepStart + compaction/prune behavior
-    const s = store.create(`probe6a-${randomUUID()}`);
+    const s = createStoreLiveSession(ctx, { id: `probe6a-${randomUUID()}` });
     const callId = `call-${randomUUID()}`;
     s.append('request/header', makeRequestHeader());
     s.append('turn/start', { turn: 1 });
@@ -815,7 +821,7 @@ await runProbe('probe-6-meter-replay-and-projection-hook-discovery', async () =>
         type: 'assistant/message',
         project: () => [],
       });
-      const sProj = store.create(`probe6b-${randomUUID()}`);
+      const sProj = createStoreLiveSession(ctx, { id: `probe6b-${randomUUID()}` });
       sProj.append('turn/start', { turn: 1 });
       sProj.append('step/start', { turn: 1, step: 1 });
       const aTest = sProj.append(

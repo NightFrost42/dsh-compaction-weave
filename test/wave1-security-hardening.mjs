@@ -1003,8 +1003,9 @@ await test('7-stock-transaction-pre-write-concurrent-change-throws-SPAN_CHANGED-
   const hostMods = findHostModules('dsh-session-persistence-jsonl');
   if (!hostMods) return; // Skipped only when no host runtime packages exist in environment
 
+  const { loadDshSessionCompat } = await import('./helpers/dsh-session-compat.mjs');
   const { Context } = await import(pathToFileURL(join(hostMods, '@deepseek-ai/cordis/lib/index.js')).href);
-  const { Session, SessionStore } = await import(pathToFileURL(join(hostMods, '@deepseek-ai/dsh-session/lib/index.js')).href);
+  const { mountSessionServices, createPersistedLiveSession } = await loadDshSessionCompat(hostMods);
   const persistence = await import(pathToFileURL(join(hostMods, '@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js')).href);
 
   const dir = await mkdtemp(join(TEST_BASE, 'weave-w1-tx-'));
@@ -1012,17 +1013,16 @@ await test('7-stock-transaction-pre-write-concurrent-change-throws-SPAN_CHANGED-
   const mounting = root.plugin({
     name: 'w1-tx-host',
     async apply(ctx) {
-      new SessionStore(ctx);
-      await persistence.apply(ctx, { root: join(dir, 'host-sessions'), compression: 'none' });
+      await mountSessionServices(ctx, {
+        persistencePlugin: persistence,
+        persistenceConfig: { root: join(dir, 'host-sessions'), compression: 'none' },
+      });
     },
   });
   await mounting.await();
   const backend = root.sessionPersistence;
   const store = root.sessions;
-  const session = Session.create(`tx-${randomUUID().slice(0, 8)}`);
-  const handle = await backend.create(session.header);
-  const detach = store.enter(session);
-  store.announce(session);
+  const { session, handle, detach } = await createPersistedLiveSession(root, { id: `tx-${randomUUID().slice(0, 8)}` });
 
   session.append('turn/start', { turn: 1 });
   session.append('step/start', { turn: 1, step: 1 });

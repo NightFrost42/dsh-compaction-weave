@@ -1,8 +1,9 @@
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {randomUUID} from 'node:crypto';import {fileURLToPath,pathToFileURL} from 'node:url';
 import {WeaveCompactionEngine} from '../../lib/engine.js';import {resolveConfig} from '../../lib/config.js';import {approxTokens,blocksToText} from '../../lib/meter.js';import {collectInstructionMessages} from '../../lib/region.js';
+import { loadDshSessionCompat } from '../helpers/dsh-session-compat.mjs';
 const root=process.env.WEAVE_TEST_ROOT;
-const {Session}=await import(pathToFileURL(path.join(process.env.DSH_TEST_NODE_MODULES,'@deepseek-ai/dsh-session/lib/index.js')));
-const session=Session.create('session-'+randomUUID());
+const { createDetachedSession } = await loadDshSessionCompat();
+const session=createDetachedSession({ id: 'session-'+randomUUID() });
 const add=(role,text)=>{const message={id:randomUUID(),role,content:[{type:'text',text}],source:role==='user'?{kind:'user'}:role==='system'?{kind:'system-prompt'}:{kind:'model',provider:'p',model:'m'}};return session.append(role+'/message',role==='user'?message:{message,...(role==='assistant'?{turn:0,step:0,stream:[],usage:{inputTokens:0,outputTokens:0}}:{})},{surfaceOp:'append'});};
 const notes='## Goal\nComplete the diagnostics.\n## State\nVerified evidence remains archived.\n## Next\nReview pending results.\n## Uncertain\nRuntime verification remains pending.';
 let summary=['Active Constraints and Parameters','Verified State and Artifacts','Decisions, Open Issues and Next','Verbatim User Anchors'].map((h,i)=>`## ${i+1}. ${h}\n${i===0?'Repair compaction.':i===3?'[filled by engine]':'(none)'}`).join('\n\n');
@@ -27,7 +28,7 @@ try{
   const after=measure().totalTokens;assert.ok(after<before*.8,'must meet reduction instead of claiming cache at expense of compaction');
   assert.ok(collectInstructionMessages(session,session.surface.nodes).some(m=>m.seq===original.seq&&m.text==='Do not delete records.'));
   const archive=await engine.archive.readSpan(session.id,result.compactionId);assert.ok(archive.ok);assert.deepEqual(archive.entries.map(e=>e.seq),result.shadowedSeqs);
-  const replay=Session.create(session.id,session.snapshotEvents(),session.header);assert.deepEqual(replay.surface.nodes,session.surface.nodes);
+  const replay=createDetachedSession({ id: session.id, seed: session.snapshotEvents(), header: session.header });assert.deepEqual(replay.surface.nodes,session.surface.nodes);
   results.push({name:'native-incremental-generation-'+(generation+1),pass:true,preservedPrefixNodes:firstChanged,beforeTokens:before,afterTokens:after,reduction:1-after/before});
  }
  assert.ok(session.surface.nodes.includes(firstCheckpoint));

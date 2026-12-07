@@ -106,11 +106,11 @@ async function hostPruner() {
   });
 }
 
-async function engineRecovery({ continuation, Session }) {
+async function engineRecovery({ continuation, createSession }) {
   const root = await mkdtemp(join(tmpdir(), 'weave-pruned-engine-'));
   let engine;
   try {
-    const active = Session ? Session.create('pruned-' + randomUUID()) : syntheticSession();
+    const active = createSession ? createSession('pruned-' + randomUUID()) : syntheticSession();
     const add = (role, value) => active.append(role + '/message', role === 'user'
       ? { id: randomUUID(), role, source: { kind: 'user' }, content: text(value) }
       : { turn: 1, step: 1, ...(role === 'assistant' ? { stream: [], usage: { inputTokens: 0, outputTokens: 0 } } : {}), message: { id: randomUUID(), role, source: role === 'system' ? { kind: 'system-prompt' } : { kind: 'model', provider: 'offline', model: 'fixed-response' }, content: text(value) } }, { surfaceOp: 'append' });
@@ -392,9 +392,10 @@ if (auditSource) for (const continuation of [false, true]) {
   await test(`rc3-original-pruner-and-production-engine-${continuation ? 'continuation' : 'ordinary'}`, () => engineRecovery({ continuation }));
 }
 if (hostModules && auditSource) {
-  const { Session } = await import(pathToFileURL(join(hostModules, '@deepseek-ai/dsh-session/lib/index.js')));
+  const { loadDshSessionCompat } = await import('./helpers/dsh-session-compat.mjs');
+  const { createDetachedSession } = await loadDshSessionCompat(hostModules);
   for (const continuation of [false, true]) {
-    await test(`rc3-native-session-pruner-and-production-engine-${continuation ? 'continuation' : 'ordinary'}`, () => engineRecovery({ continuation, Session }));
+    await test(`rc3-native-session-pruner-and-production-engine-${continuation ? 'continuation' : 'ordinary'}`, () => engineRecovery({ continuation, createSession: id => createDetachedSession({ id }) }));
   }
 }
 

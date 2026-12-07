@@ -1104,9 +1104,13 @@ await test('v060-release-gate-p0-1-and-p1-4-5-6-7-real-section6-audit-regression
 
   // Native DSH V4 Session Section-4 (v2) E2E verification when host runtime is mounted
   if (process.env.DSH_TEST_NODE_MODULES) {
-    const { Session } = await import(pathToFileURL(join(process.env.DSH_TEST_NODE_MODULES, '@deepseek-ai', 'dsh-session', 'lib', 'index.js')).href);
+    const { loadDshSessionCompat } = await import('./helpers/dsh-session-compat.mjs');
+    const { createDetachedSession } = await loadDshSessionCompat(process.env.DSH_TEST_NODE_MODULES);
     const v4Sid = `v4-sec6-${randomUUID()}`;
-    const sess = Session.create(v4Sid, undefined, { version: 4, id: v4Sid, createdAt: Date.now(), isSeeded: false });
+    const sess = createDetachedSession({
+      id: v4Sid,
+      header: { version: 4, id: v4Sid, createdAt: Date.now(), isSeeded: false },
+    });
     sess.append('user/message', { id: randomUUID(), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '禁止删除生产数据库。' }] }, { surfaceOp: 'append' });
     const derived = sess.surface.nodes.map((seq) => {
       const m = sess.deriveEventMessage(sess.eventAt(seq));

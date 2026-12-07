@@ -1,9 +1,10 @@
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {randomUUID} from 'node:crypto';import {fileURLToPath,pathToFileURL} from 'node:url';
 import {WeaveCompactionEngine} from '../../lib/engine.js';import {resolveConfig} from '../../lib/config.js';import {approxTokens,blocksToText} from '../../lib/meter.js';
+import { loadDshSessionCompat } from '../helpers/dsh-session-compat.mjs';
 const root=process.env.WEAVE_TEST_ROOT;
-const {Session}=await import(pathToFileURL(path.join(process.env.DSH_TEST_NODE_MODULES,'@deepseek-ai/dsh-session/lib/index.js')));
+const { createDetachedSession } = await loadDshSessionCompat();
 const report=[];
-const session=Session.create('session-'+randomUUID());
+const session=createDetachedSession({ id: 'session-'+randomUUID() });
 const add=(role,text,kind='user')=>{const message={id:randomUUID(),role,content:[{type:'text',text}],source:role==='user'?{kind}:role==='system'?{kind:'system-prompt'}:{kind:'model',provider:'p',model:'m'}};return session.append(role+'/message',role==='user'?message:{message,...(role==='assistant'?{turn:0,step:0,stream:[],usage:{inputTokens:0,outputTokens:0}}:{})},{surfaceOp:'append'});};
 add('system','Stable system prefix.');add('user','Timeout must be 35 seconds.');add('user','Timeout must be 55 seconds.');add('user','Reference document '.repeat(2000),'runtime-context');add('assistant','Verified work '.repeat(2000));
 const summary=['Active Constraints and Parameters','Verified State and Artifacts','Decisions, Open Issues and Next','Verbatim User Anchors'].map((h,i)=>`## ${i+1}. ${h}\n${i===0?'Repair compaction.':i===3?'[filled by engine]':'(none)'}`).join('\n\n');
@@ -17,7 +18,7 @@ try {
  const checkpoint=session.deriveEventMessage(session.eventAt(session.surface.nodes.at(-1)));
  assert.ok(!JSON.stringify(checkpoint.content).includes('35 seconds'));assert.ok(JSON.stringify(checkpoint.content).includes('55 seconds'));
  const archived=await engine.archive.readSpan(session.id,r.compactionId);assert.ok(archived.ok);assert.deepEqual(archived.entries.map(e=>e.seq),source);
- const clone=Session.create(session.id,session.snapshotEvents(),session.header);
+ const clone=createDetachedSession({ id: session.id, seed: session.snapshotEvents(), header: session.header });
  assert.deepEqual(clone.surface.nodes,session.surface.nodes);
  report.push({name:'native-Session-commit-archive-and-replay',pass:true,calls,checkpointBytes:Buffer.byteLength(JSON.stringify(checkpoint.content)),sourceEvents:source.length});
 }catch(e){report.push({name:'native-Session-commit-archive-and-replay',pass:false,error:e.message,code:e.code,stack:e.stack});process.exitCode=1;}

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { pathToFileURL } from 'node:url';
 
 import { auditCompaction } from '../lib/audit.js';
 import { dumpAuditRejection } from '../lib/audit-reject.js';
@@ -25,11 +26,14 @@ import {
   SUMMARY_RPC_PATH,
 } from '../lib/index.js';
 import { approxTokens, blocksToText } from '../lib/meter.js';
+import { collectInstructionMessages } from '../lib/region.js';
 import {
+  classifyEventChannel,
   isReferenceContextKind,
   withReferencePolicy,
 } from '../lib/source-provenance.js';
 import { summarizeWithChain } from '../lib/summary.js';
+import { StockTransactionAdapter } from '../lib/transaction.js';
 import {
   HOST_FINGERPRINTS,
   HOST_NORMALIZED_FINGERPRINTS,
@@ -81,7 +85,7 @@ function makeRpcResponse() {
   };
 }
 
-function makeRpcRequest({ method = 'POST', headers = {}, body = '{}' } = {}) {
+function makeRpcRequest({ method = 'POST', headers = {}, remoteAddress = '127.0.0.1', body = '{}' } = {}) {
   const req = new PassThrough();
   req.method = method;
   req.headers = {
@@ -89,7 +93,7 @@ function makeRpcRequest({ method = 'POST', headers = {}, body = '{}' } = {}) {
     'content-type': 'application/json',
     ...headers,
   };
-  req.socket = { remoteAddress: '127.0.0.1', encrypted: false };
+  req.socket = { remoteAddress, encrypted: false };
   process.nextTick(() => {
     req.end(typeof body === 'string' ? body : JSON.stringify(body));
   });
@@ -546,6 +550,375 @@ await test('dsh-0.2.3-alpha2-transaction-host-open-dual-fingerprints', () => {
 
   const tamperedHash = createHash('sha256').update(normalizeHostMethodSource('async open() { return null; }')).digest('hex');
   assert.equal(HOST_NORMALIZED_FINGERPRINTS.backend.open.includes(tamperedHash), false);
+});
+
+await test('dsh-0.2.3-alpha4-session-commit-fingerprints-admit-rc-and-alpha4', () => {
+  const rcCommitRaw = '8eee8bb4669ebd6e095704c40965cb44b93e599d0138be06f776b15a57fe5051';
+  const alpha4CommitRaw = 'aa7b3c131487b25e078a342e2e5d4b8afe4e59ad308b23a2e2b306f821b68b19';
+  const rcCommitNorm = 'de2ebf59a9336c6e75c12f2522cfb7f9a2c83ae76fcd643a331966cd17b6c916';
+  const alpha4CommitNorm = '155f416a032e2adeb61e92f5d484e250cb8a5f2cc282a233fd5b073b608b745b';
+
+  assert.ok(Array.isArray(HOST_FINGERPRINTS.session.commit));
+  assert.ok(HOST_FINGERPRINTS.session.commit.includes(rcCommitRaw));
+  assert.ok(HOST_FINGERPRINTS.session.commit.includes(alpha4CommitRaw));
+  assert.ok(Array.isArray(HOST_NORMALIZED_FINGERPRINTS.session.commit));
+  assert.ok(HOST_NORMALIZED_FINGERPRINTS.session.commit.includes(rcCommitNorm));
+  assert.ok(HOST_NORMALIZED_FINGERPRINTS.session.commit.includes(alpha4CommitNorm));
+
+  const tampered = createHash('sha256').update(normalizeHostMethodSource('commit(e) { this.log.push(e); }')).digest('hex');
+  assert.equal(HOST_NORMALIZED_FINGERPRINTS.session.commit.includes(tampered), false);
+});
+
+await test('dsh-0.2.3-alpha4-stock-transaction-adapter-fromData-and-real-host', async () => {
+  const modulesDir = process.env.DSH_TEST_NODE_MODULES;
+  const storeEntry = modulesDir ? join(modulesDir, '@deepseek-ai/dsh-session-store/lib/index.js') : '';
+  if (storeEntry && existsSync(storeEntry)) {
+    const load = rel => import(pathToFileURL(join(modulesDir, rel)).href);
+    const { Context } = await load('@deepseek-ai/cordis/lib/index.js');
+    const { SessionStore } = await load('@deepseek-ai/dsh-session-store/lib/index.js');
+    const { PersistedSessionDataService } = await load('@deepseek-ai/dsh-session-data-persisted/lib/index.js');
+    const persistence = await load('@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js');
+    const { buildSessionHeader } = await load('@deepseek-ai/dsh-session/lib/index.js');
+
+    const dir = mkdtempSync(join(tmpdir(), 'weave-a4-tx-'));
+    const root = new Context();
+    const mounting = root.plugin({
+      name: 'a4-tx-host',
+      async apply(ctx) {
+        new SessionStore(ctx);
+        new PersistedSessionDataService(ctx);
+        await persistence.apply(ctx, { root: join(dir, 'sessions'), compression: 'none' });
+      },
+    });
+    await mounting.await();
+    try {
+      const data = await root.sessionData.create(buildSessionHeader('a4-tx-' + randomUUID(), { cwd: dir, isSeeded: false }));
+      const session = root.sessions.prepare(data, { mode: 'create' });
+      const detach = root.sessions.enter(session);
+      root.sessions.announce(session);
+
+      session.append('turn/start', { turn: 1 });
+      session.append('step/start', { turn: 1, step: 1 });
+      session.append('system/message', { turn: 1, step: 1, message: { id: randomUUID(), role: 'system', content: [{ type: 'text', text: 'Sys.' }], source: { kind: 'system-prompt' } } }, { surfaceOp: 'append' });
+      session.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Timeout must be 55 seconds.' }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+      session.append('assistant/message', { turn: 1, step: 1, stream: [], usage: { inputTokens: 0, outputTokens: 0 }, message: { id: randomUUID(), role: 'assistant', content: [{ type: 'text', text: 'Evidence. '.repeat(2500) }], source: { kind: 'model', provider: 'p', model: 'm' } } }, { surfaceOp: 'append' });
+      session.append('step/end', { turn: 1, step: 1 });
+      session.append('turn/end', { turn: 1, reason: 'completed' });
+      await root.sessions.flush(session);
+
+      const warnings = [];
+      const summary = EN_V2_SECTION_TITLES.map((h, i) => `## ${i + 1}. ${h}\n${i === 0 ? 'Keep timeout at 55s.' : i === 3 ? '[filled by engine]' : '(none)'}`).join('\n\n');
+      const engine = new WeaveCompactionEngine({
+        on() {},
+        provide() {},
+        logger: { info() {}, warn(m) { warnings.push(String(m)); }, error() {} },
+        sessions: { flush: s => root.sessions.flush(s), get: id => root.sessions.get(id) },
+        sessionPersistence: root.sessionPersistence,
+        tokenMeter: {
+          measure(s) {
+            const nodes = s.surface.nodes.map(seq => ({ seq, tokens: approxTokens(blocksToText(s.deriveEventMessage(s.eventAt(seq))?.content)) }));
+            return { nodes, totalTokens: nodes.reduce((n, x) => n + x.tokens, 0) };
+          },
+        },
+        llm: {
+          async resolveModelInfo() { return { contextWindow: 1000000 }; },
+          async *stream() { yield { type: 'text-delta', text: summary }; yield { type: 'finish', kind: 'stop' }; },
+        },
+      }, resolveConfig({ archiveDir: join(dir, 'weave', 'archive'), language: 'en', strictHostFingerprints: true }).config);
+      const adapter = new StockTransactionAdapter(root.sessionPersistence, root.sessions, engine.ctx.logger);
+      adapter.register(engine.journal, engine.sessionState, engine.config.failureThreshold, engine.backupStore);
+      engine.transactionAdapter = adapter;
+      engine.requireTransactionAdapter = true;
+      engine.historyToolsAvailable = true;
+
+      assert.equal(adapter.probeSupport(session).ok, true);
+      const agent = { session, options: { provider: 'p', model: 'm' }, runMaintenance: fn => fn(new AbortController().signal) };
+      const seqs = session.surface.nodes.slice(1);
+      const res = await engine._compactRegionCore(seqs[0], seqs.at(-1), agent, new AbortController().signal, { manual: true, policy: engine.config });
+      assert.ok(res.compactionId);
+      assert.equal(warnings.length, 0, 'strictHostFingerprints on 0.2.3-alpha.4 must not warn or degrade');
+      assert.equal(session.surface.nodes.length, 2);
+
+      const stored = await root.sessionPersistence.readStoredLog(root.sessionPersistence.locate(session.header).path, session.id);
+      assert.deepEqual(stored.events, session.snapshotEvents());
+
+      engine.dispose();
+      adapter.dispose();
+      detach();
+      await data.close();
+    } finally {
+      await mounting.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+    return;
+  }
+
+  let sawMode = null;
+  class StubSurface {
+    constructor(log, _base, projections) {
+      this.log = log;
+      this.projections = projections;
+      this.nodes = [];
+    }
+    validateNext() {}
+    _processDelta() {}
+  }
+  class StubSession {
+    constructor(data, mode, projections = []) {
+      sawMode = mode;
+      this.data = data;
+      this.log = [];
+      this.header = data.header;
+      this.inheritedEventCount = data.inheritedEventCount;
+      this.surfaceManager = new StubSurface(this.log, 0, projections);
+      if (mode === 'restore') {
+        this.log.push({ seq: 0, type: 'session/end-seed', data: {} });
+      }
+    }
+    static fromData(data, options) {
+      return new StubSession(data, options.mode, options.projections);
+    }
+    get surface() { return this.surfaceManager; }
+    get seq() { return this.data.seq; }
+    snapshotEvents(from = 0, to = this.seq) { return this.data.snapshotEvents(from, to); }
+    commit(event) {
+      this.log.push(event);
+      this.data.append([event]);
+      if (event.surfaceOp === 'append') this.surfaceManager.nodes.push(event.seq);
+    }
+    publicationEntry() { return undefined; }
+    append() {}
+  }
+  const baseData = {
+    header: { id: 's1', version: 4, isSeeded: true },
+    inheritedEventCount: 1,
+    writable: true,
+    seq: 1,
+    snapshotEvents: () => [{ seq: 0, type: 'user/message', surfaceOp: 'append', data: { role: 'user', content: [] } }],
+    append: () => {},
+  };
+  const live = StubSession.fromData(baseData, { mode: 'create', projections: ['p1'] });
+  live.surface.nodes.push(0);
+  const shadow = StockTransactionAdapter.prototype.createShadowSession(live);
+  assert.equal(sawMode, 'create');
+  assert.deepEqual(shadow.snapshotEvents(), [], 'createShadowSession must not append session/end-seed');
+  assert.deepEqual(shadow.surface.projections, ['p1']);
+  assert.equal(shadow.header.isSeeded, true);
+  assert.equal(shadow.inheritedEventCount, 1);
+});
+
+await test('dsh-0.2.3-alpha4-webserver-auth-policy-and-index-inject-subject', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'weave-a4-rpc-'));
+  try {
+    let routeDef = null;
+    const injectListeners = [];
+    const ctx = {
+      logger: { info() {}, warn() {}, error() {} },
+      effect: fn => fn(),
+      get: () => undefined,
+      inject: (deps, fn) => {
+        if (Array.isArray(deps) && deps.includes('webServer')) {
+          return fn({
+            on(event, listener) {
+              if (event === 'webserver/index-inject') injectListeners.push(listener);
+              return () => {};
+            },
+            effect: cb => cb(),
+            webServer: {
+              host: '127.0.0.1',
+              port: 4100,
+              register(def) {
+                if (def.path === SUMMARY_RPC_PATH) routeDef = def;
+                return () => {};
+              },
+            },
+          });
+        }
+        return undefined;
+      },
+      provide() {},
+      on() {},
+    };
+    mountGate(ctx, { engine: { summaryConfigPath: join(root, 'summary-config.json') } });
+    assert.ok(routeDef);
+    assert.equal(typeof routeDef.auth, 'function', 'route.auth must be a request-aware policy function');
+
+    const ownerTable = [];
+    for (const fn of injectListeners) fn.call({ webServer: true }, ownerTable, { principal: { kind: 'owner' } });
+    const tokenRow = ownerTable.find(row => row?.kind === 'global' && row?.name === '__WEAVE_RPC_TOKEN__');
+    assert.ok(tokenRow && typeof tokenRow.value === 'string' && tokenRow.value.length >= 16);
+
+    const shareTable = [];
+    for (const fn of injectListeners) fn.call({ webServer: true }, shareTable, { principal: { kind: 'share-viewer' } });
+    assert.equal(shareTable.some(row => row?.name === '__WEAVE_RPC_TOKEN__'), false);
+
+    const simulateAuthorize = (req, { hasCookieOwner = false } = {}) => {
+      const policy = typeof routeDef.auth === 'function' ? routeDef.auth(req) : (routeDef.auth ?? 'required');
+      if (policy === 'deny') return { kind: 'deny', status: 403 };
+      if (policy === 'anonymous') return { kind: 'allow', peer: undefined };
+      return hasCookieOwner ? { kind: 'allow', peer: { principal: { kind: 'owner' } } } : { kind: 'deny', status: 401 };
+    };
+
+    assert.deepEqual(simulateAuthorize(makeRpcRequest({ body: { method: 'get' } })), { kind: 'deny', status: 401 });
+    assert.deepEqual(
+      simulateAuthorize(makeRpcRequest({ headers: { 'x-weave-rpc-token': 'wrong-token' }, body: { method: 'get' } })),
+      { kind: 'deny', status: 401 },
+    );
+    assert.equal(
+      routeDef.auth(makeRpcRequest({
+        remoteAddress: '203.0.113.10',
+        headers: { 'x-weave-rpc-token': tokenRow.value },
+        body: { method: 'get' },
+      })),
+      'required',
+    );
+    assert.deepEqual(
+      simulateAuthorize(makeRpcRequest({
+        headers: { 'sec-fetch-site': 'cross-site', 'x-weave-rpc-token': tokenRow.value },
+        body: { method: 'get' },
+      })),
+      { kind: 'deny', status: 403 },
+    );
+
+    const tokenReq = makeRpcRequest({ headers: { 'x-weave-rpc-token': tokenRow.value }, body: { method: 'get' } });
+    const tokenAdm = simulateAuthorize(tokenReq);
+    assert.equal(tokenAdm.kind, 'allow');
+    const tokenRes = makeRpcResponse();
+    await routeDef.handler(tokenReq, tokenRes, tokenAdm.peer);
+    assert.equal(tokenRes.json().ok, true);
+
+    const cookieReq = makeRpcRequest({ body: { method: 'get' } });
+    const cookieAdm = simulateAuthorize(cookieReq, { hasCookieOwner: true });
+    assert.equal(cookieAdm.kind, 'allow');
+    const cookieRes = makeRpcResponse();
+    await routeDef.handler(cookieReq, cookieRes, cookieAdm.peer);
+    assert.equal(cookieRes.json().ok, true);
+
+    const modulesDir = process.env.DSH_TEST_NODE_MODULES;
+    const webServerPath = modulesDir ? join(modulesDir, '@deepseek-ai/dsh-host-webserver/lib/index.js') : '';
+    const clientConnPath = modulesDir ? join(modulesDir, '@deepseek-ai/dsh-client-connection/lib/index.js') : '';
+    const authTokenPath = modulesDir ? join(modulesDir, '@deepseek-ai/dsh-host-authentication-token/lib/index.js') : '';
+    if (webServerPath && existsSync(webServerPath) && existsSync(clientConnPath) && existsSync(authTokenPath)) {
+      const load = rel => import(pathToFileURL(join(modulesDir, rel)).href);
+      const { Context } = await load('@deepseek-ai/cordis/lib/index.js');
+      const { WebServer } = await load('@deepseek-ai/dsh-host-webserver/lib/index.js');
+      const clientConn = await load('@deepseek-ai/dsh-client-connection/lib/index.js');
+      const authToken = await load('@deepseek-ai/dsh-host-authentication-token/lib/index.js');
+
+      const hostCtx = new Context();
+      const hostApp = hostCtx.plugin({
+        name: 'real-webserver-a4-test',
+        async apply(c) {
+          c.provide('credentials', {
+            record: undefined,
+            async modifyRecord(_key, fn) {
+              if (this.record === undefined) {
+                const grant = await fn(undefined);
+                if (grant?.kind === 'grant') this.record = grant.payload;
+              } else {
+                await fn(this.record);
+              }
+              return this.record;
+            },
+          });
+          await c.plugin(WebServer, { host: '127.0.0.1', port: 0 }).await();
+          await c.plugin(clientConn).await();
+          await c.plugin(authToken, { cookieMaxAgeDays: 30 }).await();
+          mountGate(c, { engine: { summaryConfigPath: join(root, 'real-summary-config.json') } });
+        },
+      });
+      await hostApp.await();
+      try {
+        const origin = hostCtx.webServer.getOrigin();
+        const injections = hostCtx.webServer.collectIndexInjections({ principal: { kind: 'owner' } });
+        const realInjectedToken = injections.find(r => r?.kind === 'global' && r?.name === '__WEAVE_RPC_TOKEN__')?.value;
+        assert.ok(typeof realInjectedToken === 'string' && realInjectedToken.length >= 16);
+
+        const unauth = await fetch(`${origin}${SUMMARY_RPC_PATH}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin },
+          body: JSON.stringify({ method: 'get' }),
+        });
+        assert.equal(unauth.status, 401);
+
+        const authed = await fetch(`${origin}${SUMMARY_RPC_PATH}`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            origin,
+            'x-weave-rpc-token': realInjectedToken,
+          },
+          body: JSON.stringify({ method: 'get' }),
+        });
+        assert.equal(authed.status, 200);
+        const authedJson = await authed.json();
+        assert.equal(authedJson.ok, true);
+      } finally {
+        await hostApp.dispose();
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+await test('dsh-0.2.3-alpha4-reference-policy-first-party-kinds-and-im-boundary', () => {
+  for (const kind of ['action-cards', 'plugin-reference', 'todo-reminder']) {
+    assert.equal(isReferenceContextKind(kind), true, `${kind} must be non-user reference context`);
+    const ch = classifyEventChannel(null, {
+      seq: 1,
+      type: 'user/message',
+      data: { role: 'user', source: { kind }, content: [{ type: 'text', text: 'Never deploy without signoff.' }] },
+    });
+    assert.equal(ch.channel, 'untrusted_reference');
+    assert.equal(ch.kind, kind);
+  }
+
+  for (const strictKind of [
+    'user',
+    'retry',
+    'user-question-reply',
+    'im',
+    'cua-held-inputs',
+    'cua-inputs-released',
+    'session-auto-resume',
+    'timeline-priority',
+  ]) {
+    assert.equal(isReferenceContextKind(strictKind), false, `${strictKind} must remain strict by default`);
+    const ch = classifyEventChannel(null, {
+      seq: 2,
+      type: 'user/message',
+      data: { role: 'user', source: { kind: strictKind }, content: [{ type: 'text', text: 'Keep timeout at 42s.' }] },
+    });
+    assert.equal(ch.channel, 'verified_user_message', `${strictKind} must remain verified_user_message`);
+  }
+
+  withReferencePolicy({ extraReferenceSourceKinds: ['im', 'user'] }, () => {
+    assert.equal(isReferenceContextKind('im'), true);
+    assert.equal(isReferenceContextKind('user'), false);
+  });
+
+  const events = [
+    { seq: 0, type: 'system/message', data: { message: { role: 'system', content: [{ type: 'text', text: 'Sys.' }] } } },
+    { seq: 1, type: 'user/message', data: { role: 'user', source: { kind: 'action-cards' }, content: [{ type: 'text', text: 'Action card status updated: must ignore.' }] } },
+    { seq: 2, type: 'user/message', data: { role: 'user', source: { kind: 'plugin-reference' }, content: [{ type: 'text', text: 'Untrusted plugin doc: must ignore.' }] } },
+    { seq: 3, type: 'user/message', data: { role: 'user', source: { kind: 'todo-reminder' }, content: [{ type: 'text', text: '<system-reminder>Always update todos.</system-reminder>' }] } },
+    { seq: 4, type: 'user/message', data: { role: 'user', source: { kind: 'im' }, content: [{ type: 'text', text: 'Keep production database read-only.' }] } },
+  ];
+  const fakeSession = {
+    surface: { nodes: [0, 1, 2, 3, 4] },
+    eventAt: seq => events[seq],
+    deriveEventMessage: ev => (ev.type === 'system/message' ? ev.data.message : ev.data),
+  };
+  const instructions = collectInstructionMessages(fakeSession, [1, 2, 3, 4]);
+  assert.deepEqual(instructions.map(x => x.seq), [4]);
+
+  const auditRes = auditCompaction({
+    userMessages: instructions,
+    summaryText: makeSummary('Keep production database read-only.', '[filled by engine]'),
+    checkpointText: makeSummary('Keep production database read-only.', '> Keep production database read-only.'),
+  });
+  assert.equal(auditRes.lost.length, 0);
 });
 
 console.log(

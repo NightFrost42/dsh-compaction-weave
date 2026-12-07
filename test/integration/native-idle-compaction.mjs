@@ -13,10 +13,11 @@ import {measureSummaryRange} from '../../lib/summary-budget.js';
 import {selectCompactableRange} from '../../lib/region.js';
 import {apply as mountEngine} from '../../lib/engine-entry.js';
 import {defaultSummaryConfigPath,handleSummaryConfigRpc} from '../../lib/summary-config.js';
+import { loadDshSessionCompat } from '../helpers/dsh-session-compat.mjs';
 
 const load=file=>import(pathToFileURL(path.join(process.env.DSH_TEST_NODE_MODULES,file)));
 const {Context}=await load('@deepseek-ai/cordis/lib/index.js');
-const {Session,SessionStore}=await load('@deepseek-ai/dsh-session/lib/index.js');
+const { mountSessionServices, createDetachedSession, restoreDetachedSession, createPersistedLiveSession } = await loadDshSessionCompat();
 const persistence=await load('@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js');
 const results=[];
 async function test(name,fn){try{await fn();results.push({name,pass:true});}catch(error){results.push({name,pass:false,error:error.message,stack:error.stack});}}
@@ -25,7 +26,7 @@ const message=(role,text,kind)=>({id:randomUUID(),role,source:{kind:kind??(role=
 
 async function fixture({minutes=30,small=false,fail=false,closedTools=false,userOnly=false,limitedPrefix=false,hugeRequirement=false,live=false}={}){
   const directory=fs.mkdtempSync(path.join(process.env.WEAVE_TEST_ROOT,'test-tmp','idle-host-'));
-  const seed=Session.create('idle-'+randomUUID());
+  const seed=createDetachedSession({ id: 'idle-'+randomUUID() });
   const add=(role,text,kind)=>seed.append(role+'/message',role==='user'?message(role,text,kind):{message:message(role,text,kind),turn:1,step:1,...(role==='assistant'?{stream:[],usage:{inputTokens:0,outputTokens:0}}:{})},{surfaceOp:'append'});
   seed.append('turn/start',{turn:1});seed.append('step/start',{turn:1,step:1});
   add('system','Stable system prefix.');
@@ -52,13 +53,13 @@ async function fixture({minutes=30,small=false,fail=false,closedTools=false,user
   }
   seed.append('step/end',{turn:1,step:1});seed.append('turn/end',{turn:1});
   const oldTime=Date.now()-31*60000;
-  const session=Session.create(seed.id,seed.snapshotEvents().map(e=>({...e,time:oldTime})),seed.header);
+  const oldEvents=seed.snapshotEvents().map(e=>({...e,time:oldTime}));
   const root=new Context();
-  const mounting=root.plugin({name:'weave-idle-fixture',async apply(ctx){new SessionStore(ctx);await persistence.apply(ctx,{root:path.join(directory,'host-sessions'),compression:'none'});}});
+  const mounting=root.plugin({name:'weave-idle-fixture',async apply(ctx){await mountSessionServices(ctx,{persistencePlugin:persistence,persistenceConfig:{root:path.join(directory,'host-sessions'),compression:'none'}});}});
   await mounting.await();
-  const store=root.sessions,backend=root.sessionPersistence,handle=await backend.create(session.header);
-  await handle.append(session.snapshotEvents());
-  const detach=store.enter(session);store.announce(session);await store.flush(session);
+  const store=root.sessions,backend=root.sessionPersistence;
+  const {session,handle,detach}=await createPersistedLiveSession(root,{id:seed.id,header:seed.header,seedEvents:oldEvents});
+  await store.flush(session);
   const hooks=new Map();let calls=0,mainCalls=0;
   let engine;
   const ctx={provide(name,value){if(name==='compaction')engine=value;},on:(name,fn)=>hooks.set(name,fn),logger:{info(){},warn(){}},sessions:{flush:s=>store.flush(s)},
@@ -100,7 +101,7 @@ await test('resume-compacts-before-new-input-with-durable-archive-and-reopen',as
     f.session.append('step/end',{turn:2,step:1});f.session.append('turn/end',{turn:2});await f.store.flush(f.session);
     const stored=await f.backend.readStoredLog(f.backend.locate(f.session.header).path,f.session.id);
     assert.deepEqual(stored.events,f.session.snapshotEvents());
-    const reopened=Session.fromRestore(f.session.id,stored.events,stored.meta,stored.inheritedEventCount,'detached',f.store.messageProjections);
+    const reopened=restoreDetachedSession({id:f.session.id,events:stored.events,header:stored.meta,inheritedEventCount:stored.inheritedEventCount,projections:f.store.messageProjections});
     assert.deepEqual(reopened.surface.nodes,f.session.surface.nodes);
     assert.equal(reopened.eventAt(reopened.surface.nodes.at(-1)).data.id,f.incoming.id);
     assert.equal((await f.engine.journal.pending(f.session.id)).length,0);
@@ -183,7 +184,7 @@ await test('closed-tool-pair-is-kept-balanced-at-resume',async()=>{
     const pair=f.original.slice(-2);await f.run();assert.equal(f.calls(),1);assert.equal(f.mainCalls(),1);
     for(const seq of pair)assert.ok(f.session.surface.nodes.includes(seq));
     f.session.append('turn/end',{turn:2});await f.store.flush(f.session);
-    assert.deepEqual(Session.create(f.session.id,f.session.snapshotEvents(),f.session.header).surface.nodes,f.session.surface.nodes);
+    assert.deepEqual(createDetachedSession({id:f.session.id,seed:f.session.snapshotEvents(),header:f.session.header}).surface.nodes,f.session.surface.nodes);
   }finally{await f.close();}
 });
 await test('cancel-after-commit-during-budget-lookup-retains-new-input',async()=>{

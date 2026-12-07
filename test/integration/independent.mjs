@@ -5,7 +5,8 @@ import {mkdtemp,readFile,writeFile,mkdir,unlink,readdir} from 'node:fs/promises'
 import {join,resolve} from 'node:path';
 import {pathToFileURL,fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
-const {SurfaceManager,validateSessionEventData}=await import(pathToFileURL(join(process.env.DSH_TEST_NODE_MODULES,'@deepseek-ai/dsh-session/lib/types/surface.js')));
+import { loadDshSessionCompat } from '../helpers/dsh-session-compat.mjs';
+const { SurfaceManager, validateSessionEventData } = await loadDshSessionCompat();
 const {snapshotJsonValue}=await import(pathToFileURL(join(process.env.DSH_TEST_NODE_MODULES,'@deepseek-ai/dsh-util-values/lib/index.js')));
 const base=resolve(process.env.PLUGIN_UNDER_TEST??fileURLToPath(new URL('../..',import.meta.url)));
 const load=name=>import(pathToFileURL(join(base,'lib',name+'.js')));

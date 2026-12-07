@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { loadDshSessionCompat } from '../helpers/dsh-session-compat.mjs';
 
 import { WeaveCompactionEngine } from '../../lib/engine.js';
 import { StockTransactionAdapter } from '../../lib/transaction.js';
@@ -15,7 +16,7 @@ import { EN_V2_SECTION_TITLES } from '../../lib/validate.js';
 const modules = process.env.DSH_TEST_NODE_MODULES;
 const load = (file) => import(pathToFileURL(path.join(modules, file)));
 const { Context } = await load('@deepseek-ai/cordis/lib/index.js');
-const { Session, SessionStore } = await load('@deepseek-ai/dsh-session/lib/index.js');
+const { mountSessionServices, createPersistedLiveSession, restoreDetachedSession } = await loadDshSessionCompat();
 const persistence = await load('@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js');
 const offloadPlugin = await load('@deepseek-ai/dsh-compaction-image-offload/lib/index.js');
 const { LlmError, IMAGE_OFFLOAD_REQUIRED_CODE } = await load('@deepseek-ai/dsh-llm/lib/index.js');
@@ -41,8 +42,10 @@ async function hostFixture({ mountOffloadPlugin = true, extraConfig = {}, stream
   const mounting = root.plugin({
     name: 'weave-multimodal-host-fixture',
     async apply(ctx) {
-      new SessionStore(ctx);
-      await persistence.apply(ctx, { root: path.join(directory, 'host-sessions'), compression: 'none' });
+      await mountSessionServices(ctx, {
+        persistencePlugin: persistence,
+        persistenceConfig: { root: path.join(directory, 'host-sessions'), compression: 'none' },
+      });
       if (mountOffloadPlugin) {
         await offloadPlugin.apply(ctx);
       }
@@ -53,10 +56,7 @@ async function hostFixture({ mountOffloadPlugin = true, extraConfig = {}, stream
   const backend = root.sessionPersistence;
   const store = root.sessions;
   const sessionId = 'mm-host-' + randomUUID();
-  const session = store.prepare(sessionId);
-  const handle = await backend.create(session.header);
-  const detach = store.enter(session);
-  store.announce(session);
+  const { session, handle, detach } = await createPersistedLiveSession(root, { id: sessionId });
 
   const blobMap = new Map();
   let llmCalls = 0;
@@ -310,14 +310,13 @@ await test('host-real-session-2a-batch-offload-increments-contentGeneration-and-
     );
     await f.store.flush(f.session);
     const stored = await f.backend.readStoredLog(f.backend.locate(f.session.header).path, f.session.id);
-    const replayed = Session.fromRestore(
-      f.session.id,
-      stored.events,
-      stored.meta,
-      stored.inheritedEventCount,
-      'detached',
-      f.store.messageProjections,
-    );
+    const replayed = restoreDetachedSession({
+      id: f.session.id,
+      events: stored.events,
+      header: stored.meta,
+      inheritedEventCount: stored.inheritedEventCount,
+      projections: f.store.messageProjections,
+    });
     assert.equal(measureVisibleImages(replayed).visibleImageCount, 6);
   } finally {
     await f.close();
