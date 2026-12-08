@@ -9,6 +9,7 @@ import { apply as mountGate, SUMMARY_RPC_PATH, renameOfficialRows } from '../lib
 import { apply as mountEngine } from '../lib/engine-entry.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
 import { decorateCompactCommand } from '../lib/command-compact.js';
+import { diagnosticFor } from '../lib/failure-diagnostics.js';
 import { resolveConfig } from '../lib/config.js';
 import { approxTokens, blocksToText } from '../lib/meter.js';
 import { buildCompactionInstruction } from '../lib/prompt.js';
@@ -1409,6 +1410,233 @@ await test('e2e-multi-wave-continuation-drains-oversized-bili-session', async ()
   } finally {
     host.cleanup();
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+// 11. Migration sync & asyncRollingWave failures write single redacted diagnostic + structured warn log
+await test('e2e-migration-sync-and-async-failures-write-single-redacted-diagnostic-and-warn-log', async () => {
+  const synthSk = 'sk-' + 'migrSyncSecret1234567890abcdef';
+  const synthBearer = 'Bearer ' + 'migrBearerToken9876543210';
+  const synthCookie = 'Cookie: session_id=migrCookieSecret999; csrf=migrCsrf888';
+  const rawProse = 'User prompt: confidential quarterly revenue numbers';
+
+  const waitBackgroundIdle = async (host, session) => {
+    for (let i = 0; i < 400 && (host.engine._busy.has(session) || host.engine.progressTracker.hasActiveRun(session.id)); i += 1) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(host.engine._busy.has(session), false, 'background migration lock must release');
+  };
+
+  // (a) Synchronous failure (asyncRollingWave: false)
+  const homeSync = await mkdtemp(join(tmpdir(), 'weave-e2e-migr-diag-sync-'));
+  const hostSync = makeFullHostFixture({
+    home: homeSync,
+    windowTokens: 120000,
+    extraEngineConfig: { summaryRetryCount: 0, summaryInputMaxBytes: 120000 },
+    streamHandler: async function* () {
+      throw Object.assign(
+        new Error(`${rawProse}; Authorization: ${synthBearer}; ${synthCookie}; key=${synthSk}`),
+        { status: 502 },
+      );
+    },
+  });
+  try {
+    const s = makeSessionFixture({ sessionDir: join(homeSync, 'sessions', 'sync'), rawFilename: 'session.v4.jsonl.zstd' });
+    s.addSystem('System.');
+    s.addUser('Preserve strict budget invariants.');
+    s.addToolPair('acp_status', { step: 1 }, '[ACP] status payload\n' + 'entry '.repeat(200));
+    s.addAssistant('Assistant turn output.');
+    await hostSync.sessions.flush(s.session);
+    hostSync.registerSession(s);
+
+    let caught = null;
+    try {
+      await hostSync.engine.migrateBiliSession(s.session, {
+        sessions: hostSync.sessions,
+        backend: hostSync.backend,
+        sessionPersistence: hostSync.backend,
+        asyncRollingWave: false,
+      });
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught, 'sync migration failure must reject');
+    const receipt = diagnosticFor(caught);
+    assert.ok(receipt && receipt.status === 'saved', 'sync migration failure must save diagnostic receipt');
+    const files = readdirSync(hostSync.engine.diagnostics.root).filter((f) => f.endsWith('.json'));
+    assert.equal(files.length, 1, 'must write exactly 1 diagnostic JSON file');
+    const diagText = readFileSync(join(hostSync.engine.diagnostics.root, files[0]), 'utf8');
+    for (const leaked of [synthSk, 'migrBearerToken9876543210', 'migrCookieSecret999', 'migrCsrf888']) {
+      assert.equal(diagText.includes(leaked), false, `diagnostic JSON must not leak ${leaked}`);
+    }
+    const state = hostSync.engine.sessionState.read(s.session.id);
+    assert.equal(state?.lastDiagnosticId, receipt.id);
+
+    const migWarns = hostSync.warnings.filter((w) => w.includes('migration failed ['));
+    assert.equal(migWarns.length, 1, 'must emit 1 structured migration warn log');
+    assert.match(migWarns[0], /code=(?:SUMMARY_ALL_FAILED|ERROR|UNKNOWN)/);
+    assert.match(migWarns[0], /status=502/);
+    assert.match(migWarns[0], /provider=p/);
+    assert.match(migWarns[0], /model=m/);
+    assert.match(migWarns[0], /phase=/);
+    assert.ok(migWarns[0].includes(`diagnosticId=${receipt.id}`));
+    for (const leaked of [synthSk, 'migrBearerToken9876543210', 'migrCookieSecret999', 'migrCsrf888', rawProse]) {
+      assert.equal(migWarns[0].includes(leaked), false, `migration warn log must not leak ${leaked}`);
+    }
+  } finally {
+    hostSync.cleanup();
+    await rm(homeSync, { recursive: true, force: true });
+  }
+
+  // (b) Background asyncRollingWave: true failure after backupReady resolves
+  const homeAsync = await mkdtemp(join(tmpdir(), 'weave-e2e-migr-diag-async-'));
+  const hostAsync = makeFullHostFixture({
+    home: homeAsync,
+    windowTokens: 120000,
+    extraEngineConfig: { summaryRetryCount: 0, summaryInputMaxBytes: 120000 },
+    streamHandler: async function* () {
+      throw Object.assign(new Error('upstream rate limit hit'), { code: 'RATE_LIMIT', status: 429 });
+    },
+  });
+  try {
+    const s = makeSessionFixture({ sessionDir: join(homeAsync, 'sessions', 'async'), rawFilename: 'session.v4.jsonl.zstd' });
+    s.addSystem('System.');
+    s.addUser('Preserve strict budget invariants.');
+    s.addToolPair('acp_status', { step: 1 }, '[ACP] async rolling payload\n' + 'entry '.repeat(200));
+    s.addAssistant('Assistant turn output.');
+    await hostAsync.sessions.flush(s.session);
+    hostAsync.registerSession(s);
+
+    const accepted = await hostAsync.engine.migrateBiliSession(s.session, {
+      sessions: hostAsync.sessions,
+      backend: hostAsync.backend,
+      sessionPersistence: hostAsync.backend,
+      asyncRollingWave: true,
+    });
+    assert.equal(accepted.accepted, true);
+    assert.equal(accepted.completed, false);
+    await waitBackgroundIdle(hostAsync, s.session);
+
+    const files = readdirSync(hostAsync.engine.diagnostics.root).filter((f) => f.endsWith('.json'));
+    assert.equal(files.length, 1, 'asyncRollingWave migration failure must write exactly 1 diagnostic JSON file');
+    const parsedDiag = JSON.parse(readFileSync(join(hostAsync.engine.diagnostics.root, files[0]), 'utf8'));
+    const state = hostAsync.engine.sessionState.read(s.session.id);
+    assert.equal(state?.lastDiagnosticId, parsedDiag.id);
+
+    const migWarns = hostAsync.warnings.filter((w) => w.includes('migration failed ['));
+    assert.equal(migWarns.length, 1, 'asyncRollingWave failure must emit 1 structured migration warn log');
+    assert.match(migWarns[0], /status=429/);
+    assert.match(migWarns[0], /provider=p/);
+    assert.match(migWarns[0], /model=m/);
+    assert.ok(migWarns[0].includes(`diagnosticId=${parsedDiag.id}`));
+  } finally {
+    hostAsync.cleanup();
+    await rm(homeAsync, { recursive: true, force: true });
+  }
+});
+
+// 12. Migration cancel / AbortSignal (sync & asyncRollingWave) emit zero diagnostics and zero failure warns
+await test('e2e-migration-cancel-and-abort-emit-zero-diagnostics-and-zero-failure-warns', async () => {
+  // (a) Caller AbortSignal during sync migration
+  const homeAbort = await mkdtemp(join(tmpdir(), 'weave-e2e-migr-abort-'));
+  const hostAbort = makeFullHostFixture({
+    home: homeAbort,
+    windowTokens: 120000,
+    extraEngineConfig: { summaryRetryCount: 0, summaryInputMaxBytes: 120000 },
+    streamHandler: async function* (opts) {
+      await new Promise((_, reject) => {
+        const onAbort = () => reject(opts.signal.reason ?? Object.assign(new Error('aborted'), { code: 'ABORTED' }));
+        if (opts.signal?.aborted) onAbort();
+        else opts.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    },
+  });
+  try {
+    const s = makeSessionFixture({ sessionDir: join(homeAbort, 'sessions', 'abort'), rawFilename: 'session.v4.jsonl.zstd' });
+    s.addSystem('System.');
+    s.addUser('Preserve strict invariants.');
+    s.addToolPair('acp_status', { step: 1 }, '[ACP] payload\n' + 'entry '.repeat(200));
+    s.addAssistant('Tail.');
+    await hostAbort.sessions.flush(s.session);
+    hostAbort.registerSession(s);
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(Object.assign(new Error('user aborted'), { code: 'ABORTED' })), 40);
+    await assert.rejects(() =>
+      hostAbort.engine.migrateBiliSession(s.session, {
+        sessions: hostAbort.sessions,
+        backend: hostAbort.backend,
+        sessionPersistence: hostAbort.backend,
+        asyncRollingWave: false,
+        signal: ac.signal,
+      }),
+    );
+    const files = existsSync(hostAbort.engine.diagnostics.root)
+      ? readdirSync(hostAbort.engine.diagnostics.root).filter((f) => f.endsWith('.json'))
+      : [];
+    assert.equal(files.length, 0, 'aborting sync migration must produce 0 diagnostic files');
+    assert.equal(
+      hostAbort.warnings.some((w) => w.includes('migration failed [') || w.includes('billion-context migration failed')),
+      false,
+      'aborting sync migration must produce 0 failure warn logs',
+    );
+  } finally {
+    hostAbort.cleanup();
+    await rm(homeAbort, { recursive: true, force: true });
+  }
+
+  // (b) UI cancelActiveCompactionFor during background asyncRollingWave migration
+  const homeCancel = await mkdtemp(join(tmpdir(), 'weave-e2e-migr-cancel-'));
+  let markStarted;
+  const started = new Promise((r) => { markStarted = r; });
+  const hostCancel = makeFullHostFixture({
+    home: homeCancel,
+    windowTokens: 120000,
+    extraEngineConfig: { summaryRetryCount: 0, summaryInputMaxBytes: 120000 },
+    streamHandler: async function* (opts) {
+      markStarted();
+      await new Promise((_, reject) => {
+        const onAbort = () => reject(opts.signal.reason ?? Object.assign(new Error('cancelled'), { code: 'ABORTED', userCancelled: true }));
+        if (opts.signal?.aborted) onAbort();
+        else opts.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    },
+  });
+  try {
+    const s = makeSessionFixture({ sessionDir: join(homeCancel, 'sessions', 'cancel'), rawFilename: 'session.v4.jsonl.zstd' });
+    s.addSystem('System.');
+    s.addUser('Preserve strict invariants.');
+    s.addToolPair('acp_status', { step: 1 }, '[ACP] payload\n' + 'entry '.repeat(200));
+    s.addAssistant('Tail.');
+    await hostCancel.sessions.flush(s.session);
+    hostCancel.registerSession(s);
+
+    const accepted = await hostCancel.engine.migrateBiliSession(s.session, {
+      sessions: hostCancel.sessions,
+      backend: hostCancel.backend,
+      sessionPersistence: hostCancel.backend,
+      asyncRollingWave: true,
+    });
+    assert.equal(accepted.accepted, true);
+    await started;
+    const cancelRes = hostCancel.engine.cancelActiveCompactionFor(s.session.id, 'user cancelled migration');
+    assert.equal(cancelRes.cancelled, true);
+
+    for (let i = 0; i < 400 && (hostCancel.engine._busy.has(s.session) || hostCancel.engine.progressTracker.hasActiveRun(s.session.id)); i += 1) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const files = existsSync(hostCancel.engine.diagnostics.root)
+      ? readdirSync(hostCancel.engine.diagnostics.root).filter((f) => f.endsWith('.json'))
+      : [];
+    assert.equal(files.length, 0, 'cancelling background migration must produce 0 diagnostic files');
+    assert.equal(
+      hostCancel.warnings.some((w) => w.includes('migration failed [') || w.includes('billion-context migration failed')),
+      false,
+      'cancelling background migration must produce 0 failure warn logs',
+    );
+  } finally {
+    hostCancel.cleanup();
+    await rm(homeCancel, { recursive: true, force: true });
   }
 });
 

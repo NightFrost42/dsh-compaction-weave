@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile, mkdir } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, mkdir, readdir, readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
 import { WeaveCompactionEngine } from '../lib/engine.js';
+import { diagnosticFor } from '../lib/failure-diagnostics.js';
 import { resolveConfig } from '../lib/config.js';
 import { approxTokens, blocksToText } from '../lib/meter.js';
 import { buildCompactionInstruction } from '../lib/prompt.js';
@@ -1096,6 +1097,322 @@ await test('w4-09-p0-guards-hierarchical-fold-resilience-and-cli-subcommands', a
     assert.equal(readResumableCompaction(fxCli.engine.sessionState, fxCli.session.id), null);
   } finally {
     await fxCli.dispose();
+  }
+});
+
+// ── 10. Issue #54: resumeCompactionFor sync & asyncRollingWave failures emit single redacted diagnostic + structured warn log
+await test('w4-10-resume-sync-and-async-failures-emit-single-diagnostic-and-redacted-warn', async () => {
+  const synthSk = 'sk-' + 'resumeSecretKey1234567890abcdef';
+  const synthBearer = 'Bearer ' + 'resumeBearerSecret987654321';
+  const synthCookie = 'Cookie: auth_sid=resumeCookieSecret111; theme=dark';
+  const rawProse = 'Assistant response: confidential merger roadmap';
+
+  const seedInterruptedJob = (f) => {
+    const seqs = f.session.surface.nodes.slice(1, -1);
+    writeResumableCompaction(f.engine.sessionState, f.session.id, {
+      jobId: `job-${randomUUID().slice(0, 8)}`,
+      trigger: 'manual',
+      status: 'interrupted',
+      interruptReason: 'timeout',
+      remainingSeqs: seqs,
+      remainingSourceSha256: f.engine._sourceHashForSeqs(f.session, seqs),
+      initialTotalNodes: seqs.length,
+      completedNodes: 0,
+      initialTotalTokens: 40000,
+      completedTokens: 0,
+      completedChunks: 0,
+      waveCount: 0,
+      batchCheckpointSeqs: [],
+      consecutiveFailures: 0,
+    });
+  };
+
+  // (a) Synchronous resume failure with raw prose + credentials in error
+  const fSync = await createFixture({
+    windowTokens: 120000,
+    config: { auto: false, summaryConcurrency: 1, summaryRetryCount: 0 },
+    groups: 4,
+    groupSize: 55000,
+    streamHandler: async function* () {
+      throw Object.assign(
+        new Error(`${rawProse}; Authorization: ${synthBearer}; ${synthCookie}; api_key=${synthSk}`),
+        { status: 503 },
+      );
+    },
+  });
+  try {
+    const warnings = [];
+    fSync.engine.log = (level, msg) => {
+      if (level === 'warn') warnings.push(String(msg));
+    };
+    seedInterruptedJob(fSync);
+
+    let caught = null;
+    try {
+      await fSync.engine.resumeCompactionFor(fSync.session, { agent: fSync.agent, asyncRollingWave: false });
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught, 'sync resume failure must reject');
+    const receipt = diagnosticFor(caught);
+    assert.ok(receipt && receipt.status === 'saved', 'sync resume failure must save diagnostic file');
+    const files = (await readdir(fSync.engine.diagnostics.root)).filter((fn) => fn.endsWith('.json'));
+    assert.equal(files.length, 1, 'sync resume failure must write exactly 1 diagnostic JSON file');
+    const diagText = await readFile(join(fSync.engine.diagnostics.root, files[0]), 'utf8');
+    for (const leaked of [synthSk, 'resumeBearerSecret987654321', 'resumeCookieSecret111']) {
+      assert.equal(diagText.includes(leaked), false, `diagnostic JSON must not leak ${leaked}`);
+    }
+    assert.equal(fSync.engine.sessionState.read(fSync.session.id)?.lastDiagnosticId, receipt.id);
+
+    const resumeWarns = warnings.filter((w) => w.startsWith('resume failed ['));
+    assert.equal(resumeWarns.length, 1, 'handleResumeFailure must emit 1 structured warn log');
+    assert.match(resumeWarns[0], /code=(?:SUMMARY_ALL_FAILED|ERROR|UNKNOWN)/);
+    assert.match(resumeWarns[0], /status=503/);
+    assert.match(resumeWarns[0], /provider=p/);
+    assert.match(resumeWarns[0], /model=m/);
+    assert.match(resumeWarns[0], /phase=/);
+    assert.ok(resumeWarns[0].includes(`diagnosticId=${receipt.id}`));
+    for (const leaked of [synthSk, 'resumeBearerSecret987654321', 'resumeCookieSecret111', rawProse]) {
+      assert.equal(resumeWarns[0].includes(leaked), false, `resume warn log must not leak ${leaked}`);
+    }
+  } finally {
+    await fSync.dispose();
+  }
+
+  // (b) Background asyncRollingWave: true resume failure
+  const fAsync = await createFixture({
+    windowTokens: 120000,
+    config: { auto: false, summaryConcurrency: 1, summaryRetryCount: 0 },
+    groups: 4,
+    groupSize: 55000,
+    streamHandler: async function* () {
+      throw Object.assign(new Error('upstream 500 failure'), { code: 'SERVER', status: 500 });
+    },
+  });
+  try {
+    const warnings = [];
+    fAsync.engine.log = (level, msg) => {
+      if (level === 'warn') warnings.push(String(msg));
+    };
+    seedInterruptedJob(fAsync);
+
+    const accepted = await fAsync.engine.resumeCompactionFor(fAsync.session, {
+      agent: fAsync.agent,
+      asyncRollingWave: true,
+    });
+    assert.equal(accepted.accepted, true);
+    assert.equal(accepted.completed, false);
+
+    for (let i = 0; i < 400 && (fAsync.engine._busy.has(fAsync.session) || fAsync.engine.progressTracker.hasActiveRun(fAsync.session.id)); i += 1) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const files = (await readdir(fAsync.engine.diagnostics.root)).filter((fn) => fn.endsWith('.json'));
+    assert.equal(files.length, 1, 'asyncRollingWave resume failure must write exactly 1 diagnostic JSON file');
+    const parsedDiag = JSON.parse(await readFile(join(fAsync.engine.diagnostics.root, files[0]), 'utf8'));
+    assert.equal(fAsync.engine.sessionState.read(fAsync.session.id)?.lastDiagnosticId, parsedDiag.id);
+
+    const resumeWarns = warnings.filter((w) => w.startsWith('resume failed ['));
+    assert.equal(resumeWarns.length, 1, 'asyncRollingWave resume failure must emit 1 structured warn log');
+    assert.match(resumeWarns[0], /status=500/);
+    assert.match(resumeWarns[0], /provider=p/);
+    assert.match(resumeWarns[0], /model=m/);
+    assert.ok(resumeWarns[0].includes(`diagnosticId=${parsedDiag.id}`));
+  } finally {
+    await fAsync.dispose();
+  }
+});
+
+// ── 11. Issue #54: nested resume paths (compactNow -> resume, retry -> resume) emit at most 1 diagnostic file
+await test('w4-11-nested-resume-paths-never-duplicate-diagnostics', async () => {
+  const seedJob = (f) => {
+    const seqs = f.session.surface.nodes.slice(1, -1);
+    writeResumableCompaction(f.engine.sessionState, f.session.id, {
+      jobId: `job-${randomUUID().slice(0, 8)}`,
+      trigger: 'manual',
+      status: 'interrupted',
+      interruptReason: 'timeout',
+      remainingSeqs: seqs,
+      remainingSourceSha256: f.engine._sourceHashForSeqs(f.session, seqs),
+      initialTotalNodes: seqs.length,
+      completedNodes: 0,
+      initialTotalTokens: 40000,
+      completedTokens: 0,
+      completedChunks: 0,
+      waveCount: 0,
+      batchCheckpointSeqs: [],
+      consecutiveFailures: 0,
+    });
+  };
+
+  // (a) compactNow -> resumeCompactionFor
+  const fCompact = await createFixture({
+    windowTokens: 120000,
+    config: { auto: false, summaryConcurrency: 1, summaryRetryCount: 0 },
+    groups: 4,
+    groupSize: 55000,
+    streamHandler: async function* () {
+      throw Object.assign(new Error('nested compactNow resume error'), { code: 'SUMMARY_TIMEOUT', timeoutMs: 5000 });
+    },
+  });
+  try {
+    const warnings = [];
+    fCompact.engine.log = (level, msg) => {
+      if (level === 'warn') warnings.push(String(msg));
+    };
+    seedJob(fCompact);
+    let caught = null;
+    try {
+      await fCompact.engine.compactNow(fCompact.agent, new AbortController().signal);
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught, 'compactNow -> resume must reject');
+    const files = (await readdir(fCompact.engine.diagnostics.root)).filter((fn) => fn.endsWith('.json'));
+    assert.equal(files.length, 1, 'compactNow -> resume must emit exactly 1 diagnostic file');
+    const diag = diagnosticFor(caught);
+    assert.ok(diag && diag.id === JSON.parse(await readFile(join(fCompact.engine.diagnostics.root, files[0]), 'utf8')).id);
+    assert.equal(warnings.filter((w) => w.startsWith('resume failed [')).length, 1);
+  } finally {
+    await fCompact.dispose();
+  }
+
+  // (b) retryCompactionFor -> resumeCompactionFor (asyncRollingWave: true)
+  const fRetry = await createFixture({
+    windowTokens: 120000,
+    config: { auto: false, summaryConcurrency: 1, summaryRetryCount: 0 },
+    groups: 4,
+    groupSize: 55000,
+    streamHandler: async function* () {
+      throw Object.assign(new Error('nested retry resume error'), { code: 'ECONNRESET' });
+    },
+  });
+  try {
+    const warnings = [];
+    fRetry.engine.log = (level, msg) => {
+      if (level === 'warn') warnings.push(String(msg));
+    };
+    seedJob(fRetry);
+    const accepted = await fRetry.engine.retryCompactionFor(fRetry.session, {
+      agent: fRetry.agent,
+      asyncRollingWave: true,
+    });
+    assert.equal(accepted.accepted, true);
+    for (let i = 0; i < 400 && (fRetry.engine._busy.has(fRetry.session) || fRetry.engine.progressTracker.hasActiveRun(fRetry.session.id)); i += 1) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const files = (await readdir(fRetry.engine.diagnostics.root)).filter((fn) => fn.endsWith('.json'));
+    assert.equal(files.length, 1, 'retryCompactionFor -> resumeCompactionFor must emit exactly 1 diagnostic file');
+    assert.equal(warnings.filter((w) => w.startsWith('resume failed [')).length, 1);
+  } finally {
+    await fRetry.dispose();
+  }
+});
+
+// ── 12. Issue #54: resume cancel / AbortSignal (including mid-chunk partial commit cancel) emits zero diagnostics/warns
+await test('w4-12-resume-cancel-and-abort-emit-zero-diagnostics-and-zero-failure-warns', async () => {
+  const seedJob = (f) => {
+    const seqs = f.session.surface.nodes.slice(1, -1);
+    writeResumableCompaction(f.engine.sessionState, f.session.id, {
+      jobId: `job-${randomUUID().slice(0, 8)}`,
+      trigger: 'manual',
+      status: 'interrupted',
+      interruptReason: 'timeout',
+      remainingSeqs: seqs,
+      remainingSourceSha256: f.engine._sourceHashForSeqs(f.session, seqs),
+      initialTotalNodes: seqs.length,
+      completedNodes: 0,
+      initialTotalTokens: 40000,
+      completedTokens: 0,
+      completedChunks: 0,
+      waveCount: 0,
+      batchCheckpointSeqs: [],
+      consecutiveFailures: 0,
+    });
+  };
+
+  // (a) Sync resume aborted via caller AbortSignal
+  const fAbort = await createFixture({
+    windowTokens: 120000,
+    config: { auto: false, summaryConcurrency: 1, summaryRetryCount: 0 },
+    groups: 4,
+    groupSize: 55000,
+    streamHandler: async function* (opts) {
+      await new Promise((_, reject) => {
+        const onAbort = () => reject(opts.signal.reason ?? Object.assign(new Error('aborted'), { code: 'ABORTED' }));
+        if (opts.signal?.aborted) onAbort();
+        else opts.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    },
+  });
+  try {
+    const warnings = [];
+    fAbort.engine.log = (level, msg) => {
+      if (level === 'warn') warnings.push(String(msg));
+    };
+    seedJob(fAbort);
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(Object.assign(new Error('user aborted'), { code: 'ABORTED' })), 30);
+    await assert.rejects(() =>
+      fAbort.engine.resumeCompactionFor(fAbort.session, { agent: fAbort.agent, signal: ac.signal, asyncRollingWave: false }),
+    );
+    const files = existsSync(fAbort.engine.diagnostics.root)
+      ? (await readdir(fAbort.engine.diagnostics.root)).filter((fn) => fn.endsWith('.json'))
+      : [];
+    assert.equal(files.length, 0, 'aborting sync resume must produce 0 diagnostic files');
+    assert.equal(warnings.filter((w) => w.startsWith('resume failed [')).length, 0, 'aborting sync resume must produce 0 failure warns');
+    assert.equal(readResumableCompaction(fAbort.engine.sessionState, fAbort.session.id)?.interruptReason, 'cancelled');
+  } finally {
+    await fAbort.dispose();
+  }
+
+  // (b) Background asyncRollingWave resume cancelled AFTER chunk 1 commits (partialCommit wrapping ABORTED)
+  let markChunk2Started;
+  const chunk2Started = new Promise((r) => { markChunk2Started = r; });
+  const fCancel = await createFixture({
+    windowTokens: 120000,
+    config: { auto: false, summaryConcurrency: 1, summaryRetryCount: 0 },
+    groups: 6,
+    groupSize: 55000,
+    streamHandler: async function* (opts, idx) {
+      if (idx === 0) {
+        yield { type: 'text-delta', text: makeValidSummary() };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
+      markChunk2Started();
+      await new Promise((_, reject) => {
+        const onAbort = () => reject(opts.signal.reason ?? Object.assign(new Error('cancelled'), { code: 'ABORTED', userCancelled: true }));
+        if (opts.signal?.aborted) onAbort();
+        else opts.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    },
+  });
+  try {
+    const warnings = [];
+    fCancel.engine.log = (level, msg) => {
+      if (level === 'warn') warnings.push(String(msg));
+    };
+    seedJob(fCancel);
+    const accepted = await fCancel.engine.resumeCompactionFor(fCancel.session, {
+      agent: fCancel.agent,
+      asyncRollingWave: true,
+    });
+    assert.equal(accepted.accepted, true);
+    await chunk2Started;
+    const cancelRes = fCancel.engine.cancelActiveCompactionFor(fCancel.session.id, 'user cancelled resume');
+    assert.equal(cancelRes.cancelled, true);
+
+    for (let i = 0; i < 400 && (fCancel.engine._busy.has(fCancel.session) || fCancel.engine.progressTracker.hasActiveRun(fCancel.session.id)); i += 1) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const files = existsSync(fCancel.engine.diagnostics.root)
+      ? (await readdir(fCancel.engine.diagnostics.root)).filter((fn) => fn.endsWith('.json'))
+      : [];
+    assert.equal(files.length, 0, 'cancelling background resume mid-chunk must produce 0 diagnostic files');
+    assert.equal(warnings.filter((w) => w.startsWith('resume failed [')).length, 0, 'cancelling background resume must produce 0 failure warns');
+    assert.equal(readResumableCompaction(fCancel.engine.sessionState, fCancel.session.id)?.interruptReason, 'cancelled');
+  } finally {
+    await fCancel.dispose();
   }
 });
 
