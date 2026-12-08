@@ -1,5 +1,18 @@
 # 更新记录
 
+## [0.8.6] - 2026-12-08
+
+- **修复迁移、断点续传与失败重试路径遗漏诊断文件及补齐脱敏结构化 warn 日志与嵌套取消保护（[#54](https://github.com/NightFrost42/dsh-compaction-weave/issues/54)；[failure-diagnostics.js](lib/failure-diagnostics.js)、[shared.js](lib/engine/shared.js)、[migration.js](lib/engine/migration.js)、[resumable.js](lib/engine/resumable.js)、[parallel-fold.js](lib/engine/parallel-fold.js)、[progress-tracker.js](lib/progress-tracker.js)）**：
+  - 将 `migrateBiliSession`、`resumeCompactionFor`（含 `asyncRollingWave: true` 后台波次）与 `retryCompactionFor` 统一接入 `engine.diagnostics.run(...)`，并通过 [`captureFailureDiagnostic`](lib/engine/shared.js) 实现嵌套异常仅落盘一次的去重保护，同时抑制用户取消（`ABORTED` / `cancelled` / `AbortError` / `userCancelled`）及 `busy` / `NOT_BILI_SESSION` 误记诊断；
+  - 在 [`handleMigrationFailure`](lib/engine/migration.js) 与 [`handleResumeFailure`](lib/engine/resumable.js) 改为通过 [`shouldLogFailureWarning`](lib/engine/shared.js) 与 [`logStructuredFailureWarn`](lib/engine/shared.js)（底层调用 [`formatFailureWarnLog`](lib/failure-diagnostics.js)）输出含脱敏摘要、`operation`、`phase`、`diagnosticId`、HTTP 状态码与脱敏路由的紧凑结构化 warn 日志，并移除重复或暴露敏感信息的原始报错日志；
+  - 加固嵌套取消信号联动：在 [`ProgressTracker`](lib/progress-tracker.js) 记录用户取消标记与回调，避免嵌套 `_runWithCancel` 或部分提交（`partialCommit`）回滚保护下外层控制器未中止或 `userCancelled` 未透传导致误写失败诊断（含 [bili-migration-e2e.mjs](test/bili-migration-e2e.mjs) 与 [w4-resume-concurrency.mjs](test/w4-resume-concurrency.mjs) 新增专项回归测试）。
+- **将 `cachePreservePrefix` 接入热配置与设置页并完整保留 `cordis.patch.yml` 继承语义（[#38](https://github.com/NightFrost42/dsh-compaction-weave/issues/38) 方案 C；[settings-schema.js](lib/settings-schema.js)、[index.js](lib/index.js)、[client.js](lib/client.js)）**：
+  - 在 [`STANDALONE_BOOLEAN_SPECS`](lib/settings-schema.js) 注册 `cachePreservePrefix`，使 `summary-config.json` 支持运行时热写入与 `{ cachePreservePrefix: null }` 清除覆盖并即刻生效；
+  - 在 [`apply`](lib/index.js) 的 RPC 查询与保存/清除响应中透传 `inheritedPolicyConfig.cachePreservePrefix`（反映当前 `cordis.patch.yml` 继承值）；
+  - 在客户端设置页 [`POLICY_SELECT_SPECS`](lib/client.js) 增加 `weave-cache-preserve-prefix` 布尔选择器、中英文说明文案与「清除前缀缓存覆盖（恢复继承 `cordis.patch.yml`）」一键重置按钮（`weave-cache-preserve-prefix-clear`），保持 `touched` 提交门控以避免无意覆写 `cordis.patch.yml` 继承值（含 [client-progress.mjs](test/client-progress.mjs) 与 [bili-migration-e2e.mjs](test/bili-migration-e2e.mjs) 热切换 E2E 回归测试）。
+- **工程验证与多版本宿主基线（`npm run check` / `npm test` / `npm run test:host`）**：
+  - `npm run check`（`405` 源文件 / `93` 非客户端 ESM 模块 `0` 环 DAG / bundle SHA-256 同步）、`npm test`（**`131` 套、`1,799` 项通过，0 失败**）与真实 DSH **`0.2.2-rc.5`、`0.2.3-alpha.4`** 宿主运行时 `npm run test:host`（均达成 **`140` 套、`1,934` 项通过，0 失败**；`0.2.2-rc.1` 亦已在同源码基线 `9f5d7e4` 通过 **`140` 套、`1,934` 项**）全部通过；打包与 npm / GitHub Release 分发由 [release.yml](.github/workflows/release.yml) 在 `v0.8.6` 标签自动执行校验与发布。
+
 ## [0.8.5] - 2026-12-07
 
 - **修复普通 `/compact` 触发续传波次兜底时越界吞并保护尾部及二次普通 `/compact` 滚转问题（[#38](https://github.com/NightFrost42/dsh-compaction-weave/issues/38)，感谢 `@MianBAIXP` 补充完整 `surfaceOp` 重放链；[continuation.js](lib/continuation.js)、[parallel-fold.js](lib/engine/parallel-fold.js)）**：

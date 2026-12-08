@@ -107,16 +107,16 @@ Completed full same-harness dual-regime evaluation on [**agent-compaction-bench*
 
 ---
 
-## 0.8.5 Engineering Test Baseline (2026-12-07)
+## 0.8.6 Engineering Test Baseline (2026-12-08)
 
-Under Windows / Node.js `v24.19.0` (`v0.8.5` hotfix):
+Under Windows / Node.js `v24.19.0` (`v0.8.6` hotfix):
 
 | Verification gate | Scope & conditions | Result | Reference |
 | --- | --- | --- | --- |
-| **Static & DAG topology (`npm run check`)** | `405` release files, package `0.8.5`, relative links/images, personal-path gate, bundle SHA-256 sync | **93 non-client ESM modules, 0 cycles passed** | [../../scripts/check.mjs](../../scripts/check.mjs) |
-| **Offline unit suites (`npm test`)** | Separate child processes + isolated temp `DSH_HOME` (legacy prose regex specs archived in [`test/archived-regex/`](../../test/archived-regex/README.md)) | **131 suites, 1,791 checks passed, 0 failures** | [../test-results.json](../test-results.json), [../../test/v081-w2b-manual-retain-and-index-order.mjs](../../test/v081-w2b-manual-retain-and-index-order.mjs) |
-| **Real DSH host integration (`npm run test:host`)** | `--host-modules` against DSH host runtimes (`0.2.2-rc.1`, `0.2.2-rc.5`, and `0.2.3-alpha.4`) | **9 host suites + 131 offline = 140 suites, 1,926 checks passed across all 3 hosts, 0 failures** | [../test-results.json](../test-results.json), [../../.github/workflows/ci.yml](../../.github/workflows/ci.yml) |
-| **Automated release packaging (`release.yml`)** | Triggered on `v0.8.5` tag (`npm run pack:release`, OS/host matrix, OIDC publish) | **Verified & published by GitHub Actions** | [../../.github/workflows/release.yml](../../.github/workflows/release.yml) |
+| **Static & DAG topology (`npm run check`)** | `405` release files, package `0.8.6`, relative links/images, personal-path gate, bundle SHA-256 sync | **93 non-client ESM modules, 0 cycles passed** | [../../scripts/check.mjs](../../scripts/check.mjs) |
+| **Offline unit suites (`npm test`)** | Separate child processes + isolated temp `DSH_HOME` (legacy prose regex specs archived in [`test/archived-regex/`](../../test/archived-regex/README.md)) | **131 suites, 1,799 checks passed, 0 failures** | [../test-results.json](../test-results.json), [../../test/v081-w2b-manual-retain-and-index-order.mjs](../../test/v081-w2b-manual-retain-and-index-order.mjs) |
+| **Real DSH host integration (`npm run test:host`)** | `--host-modules` against DSH host runtimes (`0.2.2-rc.5` and `0.2.3-alpha.4`; `0.2.2-rc.1` verified on identical code baseline `9f5d7e4`) | **9 host suites + 131 offline = 140 suites, 1,934 checks passed, 0 failures** | [../test-results.json](../test-results.json), [../../.github/workflows/ci.yml](../../.github/workflows/ci.yml) |
+| **Automated release packaging (`release.yml`)** | Triggered on `v0.8.6` tag (`npm run pack:release`, OS/host matrix, OIDC publish) | **Verified & published by GitHub Actions** | [../../.github/workflows/release.yml](../../.github/workflows/release.yml) |
 
 ---
 
