@@ -10,7 +10,8 @@ import { apply as mountEngine } from '../lib/engine-entry.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
 import { decorateCompactCommand } from '../lib/command-compact.js';
 import { diagnosticFor } from '../lib/failure-diagnostics.js';
-import { resolveConfig } from '../lib/config.js';
+import { resolveConfig, resolveTargetPolicy } from '../lib/config.js';
+import { handleSummaryConfigRpc, readSummaryConfig } from '../lib/summary-config.js';
 import { approxTokens, blocksToText } from '../lib/meter.js';
 import { buildCompactionInstruction } from '../lib/prompt.js';
 import { EN_V2_SECTION_TITLES } from '../lib/validate.js';
@@ -1637,6 +1638,149 @@ await test('e2e-migration-cancel-and-abort-emit-zero-diagnostics-and-zero-failur
   } finally {
     hostCancel.cleanup();
     await rm(homeCancel, { recursive: true, force: true });
+  }
+});
+
+// 13. Issue #38c: inheritedPolicyConfig in RPC + single live engine hot-toggle of cachePreservePrefix without restart
+await test('e2e-issue38c-cachePreservePrefix-rpc-inheritance-and-live-hot-toggle', async () => {
+  // (a) Gate RPC exposes inheritedPolicyConfig.cachePreservePrefix from cordis.patch.yml without baking it into summary-config.json
+  const homeRpc = await mkdtemp(join(tmpdir(), 'weave-e2e-38c-rpc-'));
+  const hostRpc = makeFullHostFixture({
+    home: homeRpc,
+    windowTokens: 200000,
+    extraEngineConfig: { cachePreservePrefix: false },
+  });
+  try {
+    const getRes = await hostRpc.rpc('get');
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.body.ok, true);
+    assert.equal(getRes.body.value.config, null);
+    assert.deepEqual(getRes.body.value.inheritedPolicyConfig, { cachePreservePrefix: false });
+
+    const setOtherRes = await hostRpc.rpc('set', { provider: 'p', model: 'm' });
+    assert.equal(setOtherRes.status, 200);
+    assert.deepEqual(setOtherRes.body.value.inheritedPolicyConfig, { cachePreservePrefix: false });
+    assert.equal(
+      readSummaryConfig(join(homeRpc, 'storages', 'dsh-compaction-weave', 'summary-config.json'))?.cachePreservePrefix,
+      undefined,
+    );
+  } finally {
+    hostRpc.cleanup();
+    await rm(homeRpc, { recursive: true, force: true });
+  }
+
+  // (b) Live mounted engine hot-toggles cachePreservePrefix true -> false -> true/clear without reconstructing engine
+  const homeLive = await mkdtemp(join(tmpdir(), 'weave-e2e-38c-live-'));
+  const priorHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = homeLive;
+  const services = new Map();
+  const s = makeSessionFixture({ sessionDir: join(homeLive, 'sessions', 'live38c'), rawFilename: 'session.v4.jsonl' });
+  const archiveDir = join(homeLive, 'storages', 'dsh-compaction-weave', 'sessions');
+  const settingsFile = join(homeLive, 'storages', 'dsh-compaction-weave', 'summary-config.json');
+  const ctx = {
+    logger: { info() {}, warn() {} },
+    on() { return () => {}; },
+    effect(fn) { return fn() ?? (() => {}); },
+    provide(name, svc) { services.set(name, svc); },
+    get(name) { return services.get(name); },
+    inject() { return () => {}; },
+    sessions: { get: (id) => (id === s.id ? s.session : undefined), async flush() { return true; } },
+    tokenMeter: {
+      estimateMessage: (m) => approxTokens(blocksToText(m?.content)),
+      measure(sess) {
+        const nodes = sess.surface.nodes.map((seq) => {
+          const msg = sess.deriveEventMessage(sess.eventAt(seq));
+          return { seq, tokens: approxTokens(blocksToText(msg?.content)) };
+        });
+        return { nodes, totalTokens: nodes.reduce((sum, n) => sum + n.tokens, 0) };
+      },
+    },
+    llm: {
+      async resolveModelInfo() { return { contextWindow: 200000, defaultMaxTokens: 8192 }; },
+      async *stream() {
+        const text = makeStructuredSummary('Preserve strict cache invariance.');
+        yield { type: 'text-delta', text };
+        yield { type: 'finish', kind: 'stop' };
+      },
+    },
+  };
+  const disposeEngine = mountEngine(ctx, {
+    archiveDir,
+    language: 'en',
+    cachePreservePrefix: true,
+    manualRetainTokens: 800,
+    summaryRetryCount: 0,
+    auditEnabled: false,
+  });
+  try {
+    const engine = services.get('compaction');
+    engine.historyToolsAvailable = true;
+    const agent = {
+      session: s.session,
+      options: { provider: 'p', model: 'm' },
+      async runMaintenance(fn) { return fn(new AbortController().signal); },
+    };
+
+    s.addSystem('System.');
+    s.addUser('Preserve strict cache invariance.');
+    s.addAssistant('First big turn A: ' + 'alpha '.repeat(1800));
+    s.addUser('First follow-up B.');
+    s.addAssistant('First big turn B: ' + 'alpha '.repeat(1800));
+    const tail1U = s.addUser('Keep first tail user. ' + 'tail1 '.repeat(140));
+    const tail1A = s.addAssistant('Keep first tail assistant. ' + 'tail1a '.repeat(140));
+
+    // Wave 1 (cachePreservePrefix=true): folds turn 1 into checkpoint cp1 while retaining tail1
+    const r1 = await engine.compactNow(agent, new AbortController().signal);
+    assert.ok(r1?.compactionId, 'first compact must commit checkpoint cp1');
+    const cp1Seq = s.surface.nodes.find((seq) => s.session.eventAt(seq)?.data?.source?.compactionId === r1.compactionId);
+    assert.ok(Number.isSafeInteger(cp1Seq), 'cp1 must sit on live surface');
+    assert.equal(s.surface.nodes.includes(tail1U.seq), true);
+
+    // Append more turns + tail2, then hot-toggle cachePreservePrefix: false on the SAME engine instance
+    s.addUser('Second big turn A.');
+    s.addAssistant('Second response A: ' + 'beta '.repeat(1800));
+    s.addUser('Second big turn B.');
+    s.addAssistant('Second response B: ' + 'beta '.repeat(1800));
+    const tail2U = s.addUser('Keep second tail user. ' + 'tail2 '.repeat(140));
+    const tail2A = s.addAssistant('Keep second tail assistant. ' + 'tail2a '.repeat(140));
+
+    await handleSummaryConfigRpc({ method: 'set', params: { cachePreservePrefix: false } }, settingsFile);
+    assert.equal(engine._withConfig(() => engine.config.cachePreservePrefix), false);
+    assert.equal(resolveTargetPolicy(engine._withConfig(() => engine.config), 'p', 'm').cachePreservePrefix, false);
+
+    // Wave 2 (hot-switched cachePreservePrefix=false): folds PAST cp1 while preserving tail2
+    const r2 = await engine.compactNow(agent, new AbortController().signal);
+    assert.ok(r2?.compactionId, 'second compact must commit checkpoint cp2');
+    const cp2Seq = s.surface.nodes.find((seq) => s.session.eventAt(seq)?.data?.source?.compactionId === r2.compactionId);
+    assert.ok(Number.isSafeInteger(cp2Seq), 'cp2 must sit on live surface');
+    assert.equal(s.surface.nodes.includes(cp1Seq), false, 'cachePreservePrefix=false must allow re-folding across old cp1');
+    assert.equal(s.surface.nodes.includes(tail2U.seq), true, 'manualRetain tail2U must stay protected');
+    assert.equal(s.surface.nodes.includes(tail2A.seq), true, 'manualRetain tail2A must stay protected');
+
+    // Append more turns + tail3 (> baseCheckpoint + cacheMinSavingsTokens), then hot-clear cachePreservePrefix back to inherited true
+    s.addUser('Third big turn A.');
+    s.addAssistant('Third response A: ' + 'gamma '.repeat(9000));
+    s.addUser('Third big turn B.');
+    s.addAssistant('Third response B: ' + 'gamma '.repeat(9000));
+    const tail3U = s.addUser('Keep third tail user. ' + 'tail3 '.repeat(140));
+    const tail3A = s.addAssistant('Keep third tail assistant. ' + 'tail3a '.repeat(140));
+
+    await handleSummaryConfigRpc({ method: 'set', params: { clear: ['cachePreservePrefix'] } }, settingsFile);
+    assert.equal(engine._withConfig(() => engine.config.cachePreservePrefix), true);
+
+    // Wave 3 (hot-restored cachePreservePrefix=true): must preserve cp2 as prefix cache floor!
+    const r3 = await engine.compactNow(agent, new AbortController().signal);
+    assert.ok(r3?.compactionId, 'third compact must commit checkpoint cp3');
+    const cp3Seq = s.surface.nodes.find((seq) => s.session.eventAt(seq)?.data?.source?.compactionId === r3.compactionId);
+    assert.ok(Number.isSafeInteger(cp3Seq) && cp3Seq !== cp2Seq, 'cp3 must commit after cp2');
+    assert.equal(s.surface.nodes.includes(cp2Seq), true, 'restored cachePreservePrefix=true must protect cp2 on surface');
+    assert.equal(s.surface.nodes.includes(tail3U.seq), true);
+    assert.equal(s.surface.nodes.includes(tail3A.seq), true);
+  } finally {
+    disposeEngine?.();
+    if (priorHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = priorHome;
+    await rm(homeLive, { recursive: true, force: true });
   }
 });
 

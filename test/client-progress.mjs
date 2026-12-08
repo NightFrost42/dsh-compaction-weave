@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import { resolveConfig } from '../lib/config.js';
+import { EXPERIENCE_PRESETS } from '../lib/settings-schema.js';
 import {
   handleSummaryConfigRpc,
   mergeSummaryConfig,
@@ -2161,6 +2162,119 @@ await test('w002-terminal-token-delta-avoids-duplicate-rounded-k', async () => {
     assert.match(txt, c.expectRe, `Case ${c.beforeTokens}->${c.currentTokens}: got "${txt}"`);
     if (c.forbidRe) assert.doesNotMatch(txt, c.forbidRe, `Case ${c.beforeTokens}->${c.currentTokens}: unexpected "${txt}"`);
     h.unmount();
+  }
+});
+
+await test('summary-config-cachePreservePrefix-validation-inheritance-override-and-clear', async () => {
+  // Omitted when undefined
+  const omitted = validateSummaryConfig({ provider: 'p', model: 'm', maxTokens: 4096 });
+  assert.equal(omitted.ok, true);
+  assert.equal(Object.hasOwn(omitted.value, 'cachePreservePrefix'), false);
+
+  // Experience presets must not touch cachePreservePrefix
+  for (const preset of EXPERIENCE_PRESETS) {
+    assert.equal(Object.hasOwn(preset.values ?? {}, 'cachePreservePrefix'), false, `preset ${preset.id} must not set cachePreservePrefix`);
+  }
+
+  // Invalid non-boolean values rejected with INVALID_CACHE_PRESERVE_PREFIX
+  for (const bad of ['true', 'false', 0, 1, null, {}, []]) {
+    const verdict = validateSummaryConfig({ cachePreservePrefix: bad });
+    assert.equal(verdict.ok, false, String(bad));
+    assert.equal(verdict.code, 'INVALID_CACHE_PRESERVE_PREFIX');
+  }
+
+  const root = await mkdtemp(join(tmpdir(), 'weave-cache-prefix-setting-'));
+  try {
+    const file = join(root, 'summary-config.json');
+
+    // Absent override inherits rawEngine.cachePreservePrefix (true or false, defaulting to true)
+    assert.equal(resolveConfig(mergeSummaryConfig({}, readSummaryConfig(file))).config.cachePreservePrefix, true);
+    assert.equal(resolveConfig(mergeSummaryConfig({ cachePreservePrefix: false }, readSummaryConfig(file))).config.cachePreservePrefix, false);
+    assert.equal(resolveConfig(mergeSummaryConfig({ cachePreservePrefix: true }, readSummaryConfig(file))).config.cachePreservePrefix, true);
+
+    // Explicit false overrides rawEngine.cachePreservePrefix: true
+    const savedFalse = await handleSummaryConfigRpc({ method: 'set', params: { cachePreservePrefix: false } }, file);
+    assert.equal(savedFalse.cleared, false);
+    assert.equal(savedFalse.config.cachePreservePrefix, false);
+    assert.equal(readSummaryConfig(file, { strict: true }).cachePreservePrefix, false);
+    assert.equal(resolveConfig(mergeSummaryConfig({ cachePreservePrefix: true }, readSummaryConfig(file))).config.cachePreservePrefix, false);
+
+    // Unrelated saves and model-only clear preserve cachePreservePrefix override
+    await handleSummaryConfigRpc({ method: 'set', params: { provider: 'p', model: 'm', auditCoverageScope: 'all' } }, file);
+    assert.equal(readSummaryConfig(file).cachePreservePrefix, false);
+    await handleSummaryConfigRpc({ method: 'clear' }, file);
+    assert.equal(readSummaryConfig(file).cachePreservePrefix, false);
+
+    // Explicit true overrides inherited false
+    await handleSummaryConfigRpc({ method: 'set', params: { cachePreservePrefix: true } }, file);
+    assert.equal(resolveConfig(mergeSummaryConfig({ cachePreservePrefix: false }, readSummaryConfig(file))).config.cachePreservePrefix, true);
+
+    // Clearing cachePreservePrefix override restores inherited rawEngine.cachePreservePrefix immediately
+    const clearedPrefix = await handleSummaryConfigRpc({ method: 'set', params: { clear: ['cachePreservePrefix'] } }, file);
+    assert.equal(Object.hasOwn(clearedPrefix.config ?? {}, 'cachePreservePrefix'), false);
+    assert.equal(readSummaryConfig(file)?.cachePreservePrefix, undefined);
+    assert.equal(resolveConfig(mergeSummaryConfig({ cachePreservePrefix: false }, readSummaryConfig(file))).config.cachePreservePrefix, false);
+    assert.equal(resolveConfig(mergeSummaryConfig({ cachePreservePrefix: true }, readSummaryConfig(file))).config.cachePreservePrefix, true);
+
+    // Direct write rejects invalid value
+    assert.throws(() => writeSummaryConfig(file, { cachePreservePrefix: 'bad' }), { code: 'INVALID_CACHE_PRESERVE_PREFIX' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+await test('settings-ui-cachePreservePrefix-inherited-touched-and-clear-zh-en', async () => {
+  for (const language of ['zh', 'en']) {
+    const root = await mkdtemp(join(tmpdir(), `weave-cache-prefix-ui-${language}-`));
+    try {
+      const file = join(root, 'summary-config.json');
+      const rpcHandler = async payload => {
+        if (payload.method === 'models') return null;
+        const res = await handleSummaryConfigRpc(payload, file);
+        const value =
+          payload.method === 'get' || payload.method === 'set' || payload.method === 'clear'
+            ? {
+                ...res,
+                inheritedPolicyConfig: { cachePreservePrefix: false },
+              }
+            : res;
+        return { status: 200, text: async () => JSON.stringify({ ok: true, value }) };
+      };
+
+      const h = await mountSettingsSection({ language, rpcHandler });
+      // Initial render displays inherited cordis.patch.yml value (false)
+      const select0 = h.field('weave-cache-preserve-prefix');
+      assert.ok(select0, 'missing #weave-cache-preserve-prefix');
+      assert.equal(select0.props.value, 'false');
+
+      // Saving an unrelated field must NOT emit cachePreservePrefix (touched-gated)
+      h.change('weave-summary-concurrency', '4');
+      await h.click('save');
+      const saveOtherReq = h.requests.filter(r => r.method === 'set').at(-1);
+      assert.equal(saveOtherReq.params.summaryConcurrency, 4);
+      assert.equal(Object.hasOwn(saveOtherReq.params, 'cachePreservePrefix'), false, 'untouched cachePreservePrefix must not overwrite inherited config');
+      assert.equal(readSummaryConfig(file)?.cachePreservePrefix, undefined);
+
+      // Explicitly changing cachePreservePrefix to true & saving persists override
+      h.change('weave-cache-preserve-prefix', 'true');
+      await h.click('save');
+      const saveToggleReq = h.requests.filter(r => r.method === 'set').at(-1);
+      assert.equal(saveToggleReq.params.cachePreservePrefix, true);
+      assert.equal(readSummaryConfig(file)?.cachePreservePrefix, true);
+      assert.equal(h.field('weave-cache-preserve-prefix').props.value, 'true');
+
+      // Clicking clear button removes override and refreshes UI back to inherited false
+      const clearBtn = h.field('weave-cache-preserve-prefix-clear');
+      assert.ok(clearBtn, 'missing #weave-cache-preserve-prefix-clear');
+      clearBtn.props.onClick();
+      await h.settle();
+      const clearReq = h.requests.filter(r => r.method === 'set').at(-1);
+      assert.deepEqual(clearReq.params.clear, ['cachePreservePrefix']);
+      assert.equal(readSummaryConfig(file)?.cachePreservePrefix, undefined);
+      assert.equal(h.field('weave-cache-preserve-prefix').props.value, 'false');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });
 
