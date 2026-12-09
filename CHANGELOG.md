@@ -1,5 +1,22 @@
 # 更新记录
 
+## [0.8.7] - 2026-12-09
+
+- **适配 `DSH Go` Web 岛屿空闲状态显示与补齐插件详情页 `label`（[client.js](lib/client.js)）**：
+  - 新增 [`isDshGoIslandContext`](lib/client.js) 检测 `/(?:^#|[#&])dsh-go-island=/`：仅在 `DSH Go` 聊天「插件」Web 岛屿上下文下，当 `CompactionProgressCard` 处于空闲无任务态时不再 `return null`，改为渲染一行简洁的双语就绪状态条（`data-weave-island-idle="true"`），避免 `DSH Go` 苦等 8 秒超时退回「在网页版打开」；桌面端 DSH 与完整网页端行为保持 100% 不变（空闲仍 `return null`）；
+  - 在 `plugins.detail.section` 注册处补齐 `label: () => t('nav')`。
+- **默认折叠设置页高阶参数与归档/长窗口运维区以减轻首屏视觉负担（[client.js](lib/client.js)）**：
+  - 在 `renderSettingsSectionBody` 顶部默认展开保留标题、三档经验预设、告警横幅、`provider` / `model`、`thresholdRatio` 与 `minimumReductionRatio` 核心控件，并将高阶摘要/策略参数（`advancedSummaryPolicySummary`）与归档存储清理/长窗口继承面板（`archiveWindowGovernanceSummary`）收拢至两个默认折叠的原生 `<details>` 分组中；全部既有配置项、DOM ID、`policyControls` 与保存/重置语义保持 100% 原样。
+- **补齐双语高频防踩坑排障文档（[README.md](README.md)、[README.en.md](README.en.md)、[troubleshooting.md](docs/troubleshooting.md)、[en/troubleshooting.md](docs/en/troubleshooting.md)）**：
+  - 明确自带独立压缩引擎的第三方预设（如 `dsh-claude-preset`、`dsh-world`）会被自动跳过不硬抢，并警示切勿让 AI 直接修改预设目录（需先备份或等预设官方支持切回 DSH 官方压缩）；
+  - 明确安装或升级 Weave 后**不会自动迁移** `billion-context` 历史会话，须先停用/卸载旧插件、恢复直连 `baseUrl` 并彻底重启 DSH 后再进会话点击「兼容转换为 Weave」或执行 `/compact migrate`（自带 SHA-256 备份与 `/compact restore`）；
+  - 明确后台无界面子智能体（subagent）无法在主窗口点击转换横幅，须切入对应子会话界面后再执行 `/compact migrate`。
+- **修复离线单测 30ms 定时竞态与补齐客户端回归用例（[w4-resume-concurrency.mjs](test/w4-resume-concurrency.mjs)、[client-progress.mjs](test/client-progress.mjs)）**：
+  - 将 `w4-12(a)` 中不稳定的 `setTimeout(..., 30)` 改为基于 `streamStarted` Promise 的确定性信号同步后再触发 `ac.abort(...)`；
+  - 在 [client-progress.mjs](test/client-progress.mjs) 新增 `dsh-go-island-idle-bar-and-plugins-detail-label` 与 `settings-ui-collapses-advanced-and-archive-groups-by-default-while-preserving-all-ids` 单测（含中英双语覆盖）。
+- **工程验证与三版本宿主基线（`npm run check` / `npm test` / `npm run test:host`）**：
+  - `npm run check`（`405` 源文件 / `93` 非客户端 ESM 模块 `0` 环 DAG / bundle SHA-256 同步）、`npm test`（**`131` 套、`1,801` 项通过，0 失败**）与真实 DSH **`0.2.2-rc.1`、`0.2.2-rc.5`、`0.2.3-alpha.4`** 三套宿主运行时 `npm run test:host`（均达成 **`140` 套、`1,936` 项通过，0 失败**）全部通过；打包与 npm / GitHub Release 分发由 [release.yml](.github/workflows/release.yml) 在 `v0.8.7` 标签自动执行校验与发布。
+
 ## [0.8.6] - 2026-12-08
 
 - **修复迁移、断点续传与失败重试路径遗漏诊断文件及补齐脱敏结构化 warn 日志与嵌套取消保护（[#54](https://github.com/NightFrost42/dsh-compaction-weave/issues/54)；[failure-diagnostics.js](lib/failure-diagnostics.js)、[shared.js](lib/engine/shared.js)、[migration.js](lib/engine/migration.js)、[resumable.js](lib/engine/resumable.js)、[parallel-fold.js](lib/engine/parallel-fold.js)、[progress-tracker.js](lib/progress-tracker.js)）**：

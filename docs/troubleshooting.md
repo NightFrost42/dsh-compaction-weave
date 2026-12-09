@@ -96,7 +96,7 @@
 
 ```bash
 dsh plugin --profile web add dsh-compaction-weave
-dsh plugin --profile web add /absolute/path/dsh-compaction-weave-0.8.6.tgz
+dsh plugin --profile web add /absolute/path/dsh-compaction-weave-0.8.7.tgz
 dsh plugin --profile web remove dsh-compaction-weave
 ```
 
