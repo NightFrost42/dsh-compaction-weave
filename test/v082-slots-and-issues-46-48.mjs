@@ -1000,6 +1000,315 @@ await test('w008-partial-wave-still-rejects-when-protected-system-exceeds-reduct
   }
 });
 
+async function makeLargeTransportFixture({
+  bodyTurnCount = 24,
+  bodyRepeat = 1400,
+  useEscapedPayload = false,
+  cachePreservePrefix = true,
+  summaryInputMaxBytes = 2097152,
+  summaryConcurrency = 2,
+  summaryRetryCount = 2,
+  reactiveStep = 1,
+  failAtOrAboveBytes = 380000,
+  failCode = 'TRANSPORT',
+} = {}) {
+  const root = fs.mkdtempSync(join(tmpdir(), 'weave-w009-'));
+  const events = [];
+  const surface = { nodes: [], replaceGeneration: 0 };
+  const session = {
+    id: randomUUID(),
+    surface,
+    get seq() { return events.length; },
+    eventAt: (i) => events[i],
+    snapshotEvents: () => events,
+    requestHeader: () => ({ config: { provider: 'deepseek-account', model: 'deepseek-flash' } }),
+    toolHistory: () => [],
+    deriveEventMessage(e) {
+      if (!e) return undefined;
+      if (e.type === 'assistant/message') return e.data.message;
+      if (e.type === 'tool/result') return { role: 'tool', content: e.data.content };
+      if (e.type.endsWith('/message')) return e.data;
+      return undefined;
+    },
+    append(type, data, options = {}) {
+      const e = { seq: events.length, type, data };
+      events.push(e);
+      const op = options.surfaceOp;
+      if (op?.op === 'replace') {
+        const a = surface.nodes.indexOf(op.startSeq);
+        const b = surface.nodes.indexOf(op.endSeq);
+        assert.ok(a >= 0 && b >= a);
+        surface.nodes.splice(a, b - a + 1, e.seq);
+        surface.replaceGeneration += 1;
+      } else if (options.surfaceOp === 'append') {
+        surface.nodes.push(e.seq);
+      }
+      return e;
+    },
+  };
+  const addMsg = (role, text) => session.append(
+    `${role}/message`,
+    role === 'assistant'
+      ? { message: { id: randomUUID(), role, content: [{ type: 'text', text }], source: { kind: 'fixture' } } }
+      : { id: randomUUID(), role, content: [{ type: 'text', text }], source: { kind: role } },
+    { surfaceOp: 'append' },
+  );
+  addMsg('system', 'Stable system instructions.');
+  const userUnit = useEscapedPayload ? '\u001b' : 'alpha_payload_segment ';
+  const assistantUnit = useEscapedPayload ? 'ok' : 'omega_response_segment ';
+  const assistantRepeat = useEscapedPayload ? 10 : bodyRepeat;
+  for (let i = 0; i < bodyTurnCount; i += 1) {
+    const tag = `turn_${i}_`;
+    addMsg('user', `${tag}${userUnit.repeat(bodyRepeat)}`);
+    addMsg('assistant', `${tag}${assistantUnit.repeat(assistantRepeat)}`);
+  }
+
+  const measure = () => {
+    const nodes = surface.nodes.map((seq) => ({
+      seq,
+      tokens: approxTokens(blocksToText(session.deriveEventMessage(events[seq])?.content)),
+    }));
+    return { nodes, totalTokens: nodes.reduce((n, x) => n + x.tokens, 0) };
+  };
+
+  const calls = [];
+  const summaryReply = [
+    `## 1. ${EN_V2_SECTION_TITLES[0]}\nKeep current architecture and constraints.`,
+    `## 2. ${EN_V2_SECTION_TITLES[1]}\nCompleted batch state check across turns.`,
+    `## 3. ${EN_V2_SECTION_TITLES[2]}\nProceed with remaining verification.`,
+    `## 4. ${EN_V2_SECTION_TITLES[3]}\n[filled by engine]`,
+  ].join('\n\n');
+
+  const ctx = {
+    on() {},
+    provide() {},
+    logger: { info() {}, warn() {} },
+    sessions: { async flush() {} },
+    tokenMeter: { measure },
+    llm: {
+      async resolveModelInfo() { return { contextWindow: 1048576 }; },
+      async *stream(options) {
+        const bytes = Buffer.byteLength(JSON.stringify(options?.messages ?? []), 'utf8');
+        const willFail = bytes >= failAtOrAboveBytes;
+        calls.push({ bytes, willFail });
+        if (willFail) {
+          throw Object.assign(new Error(`DeepSeek Messages transport failed: ECONNRESET (${bytes} bytes)`), {
+            code: failCode,
+          });
+        }
+        yield { type: 'text-delta', text: summaryReply };
+        yield { type: 'finish', kind: 'stop' };
+      },
+    },
+  };
+
+  const engine = new WeaveCompactionEngine(ctx, resolveConfig({
+    summaryConcurrency,
+    summaryRetryCount,
+    summaryRetryDelayMs: 0,
+    reactiveStep,
+    archiveDir: join(root, 'archive'),
+    diagnosticDir: join(root, 'diagnostics'),
+    summaryInputRatio: 0.85,
+    summaryInputMaxBytes,
+    cachePreservePrefix,
+    maxSummaryChunks: 32,
+    observationMaskingEnabled: false,
+    microcompactEnabled: false,
+    persistedOutputEnabled: false,
+    snipEnabled: false,
+    sessionMemoryMode: 'off',
+    continuationEnabled: false,
+    windowFallback: 1048576,
+  }).config);
+
+  const agent = {
+    session,
+    options: { provider: 'deepseek-account', model: 'deepseek-flash' },
+    runMaintenance: (fn) => fn(new AbortController().signal),
+  };
+  return {
+    root,
+    engine,
+    session,
+    agent,
+    calls,
+    measure,
+    cleanup: async () => rm(root, { recursive: true, force: true }),
+  };
+}
+
+await test('w009-large-transport-manual-split-halves-and-converges-batch', async () => {
+  const f = await makeLargeTransportFixture({
+    bodyTurnCount: 12,
+    bodyRepeat: 1200,
+    summaryConcurrency: 2,
+    summaryRetryCount: 2,
+    reactiveStep: 1,
+    failAtOrAboveBytes: 380000,
+    failCode: 'TRANSPORT',
+  });
+  try {
+    const result = await f.engine.compactNow(f.agent, new AbortController().signal, { fullFold: true });
+    assert.ok(result, 'manual compaction must recover via transport split');
+    const firstSuccessIdx = f.calls.findIndex((c) => !c.willFail);
+    assert.ok(firstSuccessIdx >= 3, `expected initial >=512KiB attempt to fail 3 TRANSPORT retries before split, got idx=${firstSuccessIdx}`);
+    assert.equal(f.calls[0].willFail, true);
+    assert.ok(f.calls[0].bytes >= 524288, `initial request bytes must be >= 512 KiB, got ${f.calls[0].bytes}`);
+    const afterSuccess = f.calls.slice(firstSuccessIdx);
+    assert.ok(afterSuccess.length >= 2, 'remaining span must finish in subsequent converged batch chunks');
+    assert.equal(
+      afterSuccess.some((c) => c.willFail),
+      false,
+      'converged capacityContext must prevent subsequent batch chunks from re-inflating into >=380KB transport failures',
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+await test('w009-large-transport-allows-up-to-3-splits-despite-reactiveStep-1-and-stops-after-cap', async () => {
+  const fOk = await makeLargeTransportFixture({
+    bodyTurnCount: 44,
+    bodyRepeat: 14500,
+    useEscapedPayload: true,
+    cachePreservePrefix: false,
+    summaryInputMaxBytes: 4194304,
+    summaryConcurrency: 1,
+    summaryRetryCount: 0,
+    reactiveStep: 1,
+    failAtOrAboveBytes: 530000,
+    failCode: 'STREAM_ERROR',
+  });
+  try {
+    const res = await fOk.engine.compactNow(fOk.agent, new AbortController().signal, { fullFold: true });
+    assert.ok(res, 'should recover after 3 halvings even when reactiveStep=1');
+    const firstSuccessIdx = fOk.calls.findIndex((c) => !c.willFail);
+    assert.equal(firstSuccessIdx, 3, `expected 3 split failures (>=530KB) before success, got ${firstSuccessIdx}`);
+    assert.equal(
+      fOk.calls.slice(firstSuccessIdx).some((c) => c.willFail),
+      false,
+      'remaining chunks must stay below converged limit without failing again',
+    );
+  } finally {
+    await fOk.cleanup();
+  }
+
+  const fExhausted = await makeLargeTransportFixture({
+    bodyTurnCount: 44,
+    bodyRepeat: 14500,
+    useEscapedPayload: true,
+    cachePreservePrefix: false,
+    summaryInputMaxBytes: 4194304,
+    summaryConcurrency: 1,
+    summaryRetryCount: 0,
+    reactiveStep: 1,
+    failAtOrAboveBytes: 1000,
+    failCode: 'TRANSPORT',
+  });
+  try {
+    let spanAttempts = 0;
+    const origCompactSpan = fExhausted.engine._compactSpan.bind(fExhausted.engine);
+    fExhausted.engine._compactSpan = (...args) => {
+      spanAttempts += 1;
+      return origCompactSpan(...args);
+    };
+    await assert.rejects(
+      () => fExhausted.engine.compactNow(fExhausted.agent, new AbortController().signal, { fullFold: true }),
+      (err) => err?.cause?.code === 'SUMMARY_ALL_FAILED' && err?.cause?.summaryRetryExhausted === true,
+    );
+    assert.equal(spanAttempts, 4, 'must allow initial attempt + at most 3 transport splits (4 total span attempts)');
+  } finally {
+    await fExhausted.cleanup();
+  }
+});
+
+await test('w009-small-payload-transport-never-splits', async () => {
+  const f = await makeLargeTransportFixture({
+    bodyTurnCount: 4,
+    bodyRepeat: 40,
+    summaryConcurrency: 1,
+    summaryRetryCount: 1,
+    reactiveStep: 3,
+    failAtOrAboveBytes: 100,
+    failCode: 'TRANSPORT',
+  });
+  try {
+    const before = f.measure();
+    assert.ok(before.totalTokens < 150000, 'small fixture must stay below 150K tokens');
+    await assert.rejects(
+      () => f.engine.compactNow(f.agent, new AbortController().signal, { fullFold: true }),
+      (err) => err?.cause?.code === 'SUMMARY_ALL_FAILED' && err?.cause?.summaryRetryExhausted === true,
+    );
+    assert.equal(f.calls.length, 2, 'small payload TRANSPORT must NOT split via reselect (1 initial + 1 retry only)');
+  } finally {
+    await f.cleanup();
+  }
+});
+
+await test('w009-diagnostics-retains-redacted-safeDetail-and-failure-status', async () => {
+  const diagRoot = fs.mkdtempSync(join(tmpdir(), 'weave-w009-diag-'));
+  try {
+    const diagnostics = new FailureDiagnostics(diagRoot);
+    const session = { id: 'sess-w009-diag' };
+    const winSecretPath = ['C:', 'Users', 'alice_secret', 'workspace', 'key.json'].join('\\');
+    const secretSk = 'sk-' + 'TransportSecret9876543210';
+    const rawTransportMsg = `DeepSeek Messages transport failed: ECONNRESET https://user:secretpass@private.gateway.example/v1/chat token=${secretSk} at ${winSecretPath}`;
+    const transportErr = Object.assign(new Error(rawTransportMsg), { code: 'TRANSPORT' });
+    const aggErr = Object.assign(new Error('all summarization targets failed'), {
+      code: 'SUMMARY_ALL_FAILED',
+      cause: transportErr,
+      failures: [{ target: 'deepseek-account/deepseek-flash', code: 'TRANSPORT', message: rawTransportMsg }],
+      failureCodes: ['TRANSPORT'],
+    });
+
+    await assert.rejects(
+      diagnostics.run(session, { trigger: 'manual', commandId: 'cmd-w009-transport' }, async () => {
+        const attempt = beginDiagnosticAttempt({ provider: 'deepseek-account', model: 'deepseek-flash' }, {
+          maxTokens: 8192,
+          timeoutMs: 120000,
+          retryCount: 2,
+          retryDelayMs: 1500,
+        });
+        finishDiagnosticAttempt(attempt, { outcome: 'failed', error: transportErr, requestStarted: true });
+        throw aggErr;
+      }),
+      (e) => e === aggErr,
+    );
+
+    const receipt = diagnostics.forCommand(session, 'cmd-w009-transport');
+    assert.equal(receipt.status, 'saved');
+    const rawJson = fs.readFileSync(receipt.path, 'utf8');
+    const parsed = JSON.parse(rawJson);
+    assert.equal(parsed.errors[0].code, 'SUMMARY_ALL_FAILED');
+    assert.equal(parsed.errors[0].safeDetail, undefined);
+    assert.equal(parsed.errors[1].code, 'TRANSPORT');
+    assert.ok(typeof parsed.errors[1].safeDetail === 'string' && parsed.errors[1].safeDetail.includes('ECONNRESET'));
+    assert.ok(typeof parsed.attempts[0].errors[0].safeDetail === 'string' && parsed.attempts[0].errors[0].safeDetail.includes('ECONNRESET'));
+    for (const forbidden of ['alice_secret', secretSk, 'secretpass', 'private.gateway.example', 'key.json']) {
+      assert.equal(rawJson.includes(forbidden), false, `diagnostic JSON must not leak ${forbidden}`);
+    }
+
+    const nestedFailureErr = Object.assign(new Error(''), {
+      failure: {
+        code: 'RATE_LIMIT',
+        status: 429,
+        message: `Rate limit exceeded with ${secretSk} on https://api.internal.example/v1`,
+      },
+    });
+    const receipt2 = await diagnostics.capture(session, nestedFailureErr, { trigger: 'manual', commandId: 'cmd-w009-failure' });
+    const rawJson2 = fs.readFileSync(receipt2.path, 'utf8');
+    const parsed2 = JSON.parse(rawJson2);
+    assert.equal(parsed2.errors[0].code, 'RATE_LIMIT');
+    assert.equal(parsed2.errors[0].httpStatus, 429);
+    assert.ok(typeof parsed2.errors[0].safeDetail === 'string' && parsed2.errors[0].safeDetail.includes('Rate limit exceeded'));
+    assert.equal(rawJson2.includes(secretSk), false);
+    assert.equal(rawJson2.includes('api.internal.example'), false);
+  } finally {
+    fs.rmSync(diagRoot, { recursive: true, force: true });
+  }
+});
+
 console.log(JSON.stringify({
   passed: rows.filter((x) => x.pass).length,
   failed: rows.filter((x) => !x.pass).length,
