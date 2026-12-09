@@ -1331,12 +1331,15 @@ await test('w4-12-resume-cancel-and-abort-emit-zero-diagnostics-and-zero-failure
   };
 
   // (a) Sync resume aborted via caller AbortSignal
+  let markStreamStarted;
+  const streamStarted = new Promise((r) => { markStreamStarted = r; });
   const fAbort = await createFixture({
     windowTokens: 120000,
     config: { auto: false, summaryConcurrency: 1, summaryRetryCount: 0 },
     groups: 4,
     groupSize: 55000,
     streamHandler: async function* (opts) {
+      markStreamStarted?.();
       await new Promise((_, reject) => {
         const onAbort = () => reject(opts.signal.reason ?? Object.assign(new Error('aborted'), { code: 'ABORTED' }));
         if (opts.signal?.aborted) onAbort();
@@ -1351,10 +1354,14 @@ await test('w4-12-resume-cancel-and-abort-emit-zero-diagnostics-and-zero-failure
     };
     seedJob(fAbort);
     const ac = new AbortController();
-    setTimeout(() => ac.abort(Object.assign(new Error('user aborted'), { code: 'ABORTED' })), 30);
-    await assert.rejects(() =>
-      fAbort.engine.resumeCompactionFor(fAbort.session, { agent: fAbort.agent, signal: ac.signal, asyncRollingWave: false }),
-    );
+    const resumePromise = fAbort.engine.resumeCompactionFor(fAbort.session, {
+      agent: fAbort.agent,
+      signal: ac.signal,
+      asyncRollingWave: false,
+    });
+    await streamStarted;
+    ac.abort(Object.assign(new Error('user aborted'), { code: 'ABORTED' }));
+    await assert.rejects(() => resumePromise);
     const files = existsSync(fAbort.engine.diagnostics.root)
       ? (await readdir(fAbort.engine.diagnostics.root)).filter((fn) => fn.endsWith('.json'))
       : [];

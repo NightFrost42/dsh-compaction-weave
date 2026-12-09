@@ -66,7 +66,7 @@ function depsChanged(prev, next) {
  * Dependency-aware minimal React hook harness supporting ONLY
  * `{ createElement, useState, useEffect }` to match DSH client guardrails.
  */
-function mountProgressCard({ language = 'zh', handler, initialVisibility = 'visible', clipboard, localStorage } = {}) {
+function mountProgressCard({ language = 'zh', handler, initialVisibility = 'visible', clipboard, localStorage, locationHash } = {}) {
   let mod;
   let dictionaries;
   const registeredSlots = new Map();
@@ -133,6 +133,7 @@ function mountProgressCard({ language = 'zh', handler, initialVisibility = 'visi
     document: doc,
     ...(clipboard !== undefined ? { navigator: { clipboard } } : {}),
     ...(localStorage !== undefined ? { localStorage } : {}),
+    ...(locationHash !== undefined ? { location: { hash: locationHash } } : {}),
     console,
     AbortController,
     setTimeout: (fn, delay) => {
@@ -2274,6 +2275,107 @@ await test('settings-ui-cachePreservePrefix-inherited-touched-and-clear-zh-en', 
       assert.equal(h.field('weave-cache-preserve-prefix').props.value, 'false');
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
+await test('dsh-go-island-idle-bar-and-plugins-detail-label', async () => {
+  for (const language of ['zh', 'en']) {
+    const hDesktop = mountProgressCard({
+      language,
+      locationHash: '#/conversation/sess-desktop',
+      handler: () => ({ active: false, phase: 'idle', elapsedMs: 0 }),
+    });
+    const detailSlot = hDesktop.registeredSlots.get('plugins.detail.section');
+    assert.ok(detailSlot, 'plugins.detail.section must be registered');
+    assert.equal(typeof detailSlot.descriptor?.label, 'function', 'plugins.detail.section must declare label()');
+    assert.equal(detailSlot.descriptor.label(), hDesktop.dictionaries[language].nav);
+    hDesktop.render({ sessionId: 'sess-desktop' });
+    assert.equal(await hDesktop.settle(), null, 'Desktop/web hash must keep idle dock card hidden');
+    hDesktop.unmount();
+
+    for (const islandHash of ['#dsh-go-island=1', '#view=chat&dsh-go-island=dock']) {
+      let active = false;
+      const hIsland = mountProgressCard({
+        language,
+        locationHash: islandHash,
+        handler: () => (active
+          ? { active: true, runId: 'run-island', seq: 12, phase: 'summarizing', progressPercent: 40 }
+          : { active: false, phase: 'idle', elapsedMs: 0 }),
+      });
+      hIsland.render({ sessionId: 'sess-island' });
+      const idleTree = await hIsland.settle();
+      assert.ok(idleTree, `DSH Go island (${islandHash}) must render non-null idle bar`);
+      assert.equal(idleTree.props['data-weave-island-idle'], 'true');
+      assert.equal(textOf(idleTree), hIsland.dictionaries[language].dshGoIslandIdle);
+
+      active = true;
+      const activeTree = await hIsland.fireNextTimer();
+      assert.ok(activeTree, 'Active compaction in island must still render progress card');
+      assert.equal(activeTree.props['data-weave-island-idle'], undefined);
+      assert.ok(activeTree.props['data-compaction-progress'], 'Active island card must expose data-compaction-progress');
+      hIsland.unmount();
+    }
+  }
+});
+
+await test('settings-ui-collapses-advanced-and-archive-groups-by-default-while-preserving-all-ids', async () => {
+  for (const language of ['zh', 'en']) {
+    const h = await mountSettingsSection({ language });
+    const tree = h.render();
+    const detailsNodes = findAll(tree, node => node.type === 'details' && Boolean(node.props?.['data-settings-group']));
+    assert.equal(detailsNodes.length, 2, 'Settings page must group secondary controls into 2 <details> sections');
+    for (const details of detailsNodes) {
+      assert.ok(!details.props.open, 'Collapsible <details> section must stay collapsed by default');
+    }
+
+    const advDetails = find(tree, node => node.type === 'details' && node.props?.['data-settings-group'] === 'advanced-summary-policy');
+    const archDetails = find(tree, node => node.type === 'details' && node.props?.['data-settings-group'] === 'archive-window-governance');
+    assert.ok(advDetails, 'Missing advanced-summary-policy <details> group');
+    assert.ok(archDetails, 'Missing archive-window-governance <details> group');
+    assert.equal(textOf(find(advDetails, n => n.type === 'summary')), h.dictionaries[language].advancedSummaryPolicySummary);
+    assert.equal(textOf(find(archDetails, n => n.type === 'summary')), h.dictionaries[language].archiveWindowGovernanceSummary);
+
+    // Top-level core controls remain outside <details>
+    for (const coreId of ['weave-summary-provider', 'weave-summary-model', 'weave-summary-threshold', 'weave-minimum-reduction']) {
+      assert.ok(h.field(coreId), `Missing top-level control #${coreId}`);
+      assert.equal(find(advDetails, n => n.props?.id === coreId), null, `#${coreId} must stay outside advanced <details>`);
+      assert.equal(find(archDetails, n => n.props?.id === coreId), null, `#${coreId} must stay outside archive <details>`);
+    }
+
+    // All advanced/policy controls remain present in advanced <details>
+    for (const advId of [
+      'weave-summary-max-tokens',
+      'weave-summary-retry-count',
+      'weave-summary-retry-delay',
+      'weave-summary-timeout',
+      'weave-summary-concurrency',
+      'weave-summary-reasoning-effort',
+      'weave-summary-cjk-tokens-per-char',
+      'weave-audit-block-on-loss',
+      'weave-cache-preserve-prefix',
+      'weave-audit-coverage-scope',
+      'weave-audit-exhaustion-policy',
+      'weave-pressure-breaker-action',
+      'weave-post-compact-reinject',
+      'weave-observation-masking',
+      'weave-persisted-output',
+      'weave-microcompact',
+      'weave-snip',
+      'weave-reinject-exclude-globs',
+      'weave-reinject-workspace-overrides',
+      'weave-session-memory-mode',
+      'weave-session-memory-max-calls',
+      'weave-context-collapse-enabled',
+    ]) {
+      assert.ok(find(advDetails, n => n.props?.id === advId), `Missing #${advId} inside advanced <details>`);
+    }
+
+    // Archive and window governance controls remain present in archive/window <details>
+    assert.ok(find(archDetails, n => n.props?.['data-settings-archive-storage'] === 'true'));
+    assert.ok(find(archDetails, n => n.props?.['data-window-governance-section'] === 'true'));
+    for (const archId of ['weave-archive-warn-mb', 'weave-max-visible-attachment-mb', 'weave-max-visible-images', 'weave-window-fallback', 'weave-window-provider-map']) {
+      assert.ok(find(archDetails, n => n.props?.id === archId), `Missing #${archId} inside archive/window <details>`);
     }
   }
 });
