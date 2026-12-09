@@ -1,16 +1,20 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { auditInstructionProvenance } from '../lib/audit.js';
 import { resolveConfig } from '../lib/config.js';
 import { planContinuationMemory } from '../lib/continuation.js';
+import { WeaveCompactionEngine } from '../lib/engine.js';
 import {
   beginDiagnosticAttempt,
   FailureDiagnostics,
   failureExplanation,
   finishDiagnosticAttempt,
 } from '../lib/failure-diagnostics.js';
+import { approxTokens, blocksToText } from '../lib/meter.js';
 import { summarizeWithChain } from '../lib/summary.js';
 import {
   compileCheckpointSlots,
@@ -780,6 +784,220 @@ await test('issue46-continuation-too-large-budget-arith-and-preflight-diagnostic
   assert.equal(hostileRaw.includes('SECRET_USER_PROSE_MUST_NOT_LEAK'), false);
   assert.equal(hostileRaw.includes('evil-throw-site-prose'), false);
   assert.equal(hostileRaw.includes('evil-string-available'), false);
+});
+
+async function makeContinuationWaveFixture({ systemText, bodyTurnTexts, thresholdTokens = 100000, messageBudgetTokens = 105000 }) {
+  const root = fs.mkdtempSync(join(tmpdir(), 'weave-w008-'));
+  const events = [];
+  const surface = { nodes: [], replaceGeneration: 0 };
+  const session = {
+    id: randomUUID(),
+    surface,
+    get seq() { return events.length; },
+    eventAt: (i) => events[i],
+    snapshotEvents: () => [...events],
+    requestHeader: () => ({ config: { provider: 'p', model: 'm' } }),
+    toolHistory: () => [],
+    deriveEventMessage(e) {
+      if (!e) return undefined;
+      if (e.type === 'assistant/message') return e.data.message;
+      if (e.type === 'tool/result') return { role: 'tool', content: e.data.content };
+      if (e.type.endsWith('/message')) return e.data;
+      return undefined;
+    },
+    append(type, data, options = {}) {
+      const e = { seq: events.length, type, data };
+      events.push(e);
+      const op = options.surfaceOp;
+      if (op?.op === 'replace') {
+        const a = surface.nodes.indexOf(op.startSeq);
+        const b = surface.nodes.indexOf(op.endSeq);
+        assert.ok(a >= 0 && b >= a);
+        surface.nodes.splice(a, b - a + 1, e.seq);
+        surface.replaceGeneration += 1;
+      } else if (options.surfaceOp === 'append') {
+        surface.nodes.push(e.seq);
+      }
+      return e;
+    },
+  };
+  const addMsg = (role, text) => session.append(
+    `${role}/message`,
+    role === 'assistant'
+      ? { message: { id: randomUUID(), role, content: [{ type: 'text', text }], source: { kind: 'fixture' } } }
+      : { id: randomUUID(), role, content: [{ type: 'text', text }], source: { kind: role } },
+    { surfaceOp: 'append' },
+  );
+  addMsg('system', systemText);
+  for (const text of bodyTurnTexts) {
+    addMsg('user', text);
+    addMsg('assistant', text);
+  }
+  session.append('turn/start', { turn: 1 });
+
+  const calls = [];
+  const contCalls = [];
+  const measure = () => {
+    const nodes = surface.nodes.map((seq) => ({
+      seq,
+      tokens: approxTokens(blocksToText(session.deriveEventMessage(events[seq])?.content)),
+    }));
+    return { nodes, totalTokens: nodes.reduce((n, x) => n + x.tokens, 0) };
+  };
+  const contReply = '## Goal\nContinue work.\n## State\nArchived earlier turns.\n## Next\nProceed.\n## Uncertain\nNone.';
+  const oversizedV2Reply = [
+    `## 1. ${EN_V2_SECTION_TITLES[0]}\nKeep rules.`,
+    `## 2. ${EN_V2_SECTION_TITLES[1]}\n${'oversized_state_blob '.repeat(8000)}`,
+    `## 3. ${EN_V2_SECTION_TITLES[2]}\nContinue.`,
+    `## 4. ${EN_V2_SECTION_TITLES[3]}\n[filled by engine]`,
+  ].join('\n\n');
+  const ctx = {
+    on() {},
+    provide() {},
+    logger: { info() {}, warn() {} },
+    sessions: { async flush() {} },
+    tokenMeter: { measure },
+    llm: {
+      async resolveModelInfo() { return { contextWindow: 40000 }; },
+      async *stream(options) {
+        calls.push(options);
+        const isCont = JSON.stringify(options?.messages ?? []).includes('BEGIN ARCHIVED TRANSCRIPT DATA');
+        if (isCont) contCalls.push(options);
+        yield { type: 'text-delta', text: isCont ? contReply : oversizedV2Reply };
+        yield { type: 'finish', kind: 'stop' };
+      },
+    },
+  };
+  const engine = new WeaveCompactionEngine(ctx, resolveConfig({
+    summaryConcurrency: 1,
+    summaryRetryCount: 0,
+    archiveDir: join(root, 'archive'),
+    diagnosticDir: join(root, 'diagnostics'),
+    summaryInputMaxBytes: 32000,
+    continuationMemoryBytes: 4096,
+    maxSummaryChunks: 1,
+    minimumReductionRatio: 0.20,
+    retainRatio: 0.10,
+    observationMaskingEnabled: false,
+    microcompactEnabled: false,
+    persistedOutputEnabled: false,
+    snipEnabled: false,
+    sessionMemoryMode: 'off',
+    windowFallback: 120000,
+  }).config);
+  engine.historyToolsAvailable = true;
+  engine._resolveSpec = async () => ({
+    thresholdTokens,
+    messageBudgetTokens,
+    retainTokens: Math.floor(thresholdTokens * 0.10),
+    maxTokens: 4096,
+    policy: engine.config,
+  });
+  const agent = {
+    session,
+    options: { provider: 'p', model: 'm' },
+    runMaintenance: (fn) => fn(new AbortController().signal),
+  };
+  return {
+    root,
+    engine,
+    session,
+    agent,
+    calls,
+    contCalls,
+    measure,
+    cleanup: async () => rm(root, { recursive: true, force: true }),
+  };
+}
+
+await test('w008-partial-continuation-wave-checks-fullrange-feasibility-and-succeeds', async () => {
+  // Reproduces @鹏鹏娃-: total > 105k >= thresholdTokens=100k (>= messageBudgetTokens=105k so no deferral),
+  // minimumReductionRatio=0.20 => reductionTarget = floor(total * 0.80) (needs > 21k reduction).
+  // Regular batch fails with SUMMARY_NOT_SMALLER, entering _runContinuationWaves;
+  // with maxSummaryChunks=1 & contextWindow=40k, Wave 1 is capped well below 21k delta,
+  // yet fullRange is feasible (~10 tokens system head).
+  const chunkText = 'history_token '.repeat(550);
+  const f = await makeContinuationWaveFixture({
+    systemText: 'Stable system instructions.',
+    bodyTurnTexts: Array.from({ length: 28 }, () => chunkText),
+  });
+  try {
+    const before = f.measure();
+    assert.ok(before.totalTokens > 105000, `expected total > 105k, got ${before.totalTokens}`);
+
+    const waveRecords = [];
+    const origCompactRegionCore = f.engine._compactRegionCore.bind(f.engine);
+    f.engine._compactRegionCore = async (start, end, agent, signal, opts) => {
+      if (opts?.continuation) {
+        const nodes = f.session.surface.nodes;
+        const waveSeqs = nodes.slice(nodes.indexOf(start), nodes.indexOf(end) + 1);
+        waveRecords.push({
+          waveIndex: opts.waveIndex,
+          continuationBudgetTokens: opts.continuationBudgetTokens,
+          waveTokens: f.engine._shadowedTokens(f.session, waveSeqs),
+        });
+      }
+      return origCompactRegionCore(start, end, agent, signal, opts);
+    };
+
+    const result = await f.engine.compactIfNeeded(f.agent, 'pressure', new AbortController().signal);
+    assert.ok(result?.continuation, 'partial-wave continuation fallback must succeed');
+    assert.ok(f.contCalls.length >= 2, `expected multi-wave continuation summary calls, got ${f.contCalls.length}`);
+    assert.ok(waveRecords.length >= 2, `expected >= 2 continuation wave records, got ${waveRecords.length}`);
+    assert.ok(
+      waveRecords[0].waveTokens < before.totalTokens - Math.floor(before.totalTokens * 0.80),
+      `wave 1 (${waveRecords[0].waveTokens}) must be smaller than full reduction delta so old code would fail`,
+    );
+    assert.ok(
+      waveRecords[0].continuationBudgetTokens <= waveRecords[0].waveTokens,
+      'partial wave continuationBudgetTokens must be bounded by waveTokens',
+    );
+    const after = f.measure();
+    assert.ok(after.totalTokens < 100000, `expected final tokens < 100k, got ${after.totalTokens}`);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+await test('w008-partial-wave-still-rejects-when-protected-system-exceeds-reduction-target', async () => {
+  // Protected system message alone (~101k) exceeds reductionTarget (~98k) -> fullRange check MUST fail
+  // before making any continuation LLM call, even when Wave 1 is partial (wave.limited === true).
+  const hugeSystem = 'protected_system_rule '.repeat(18500);
+  const chunkText = 'body_payload_token '.repeat(550);
+  const f = await makeContinuationWaveFixture({
+    systemText: hugeSystem,
+    bodyTurnTexts: Array.from({ length: 4 }, () => chunkText),
+  });
+  try {
+    const before = f.measure();
+    assert.ok(before.nodes[0].tokens > Math.floor(before.totalTokens * 0.80), 'system head must exceed reductionTarget');
+    assert.ok(before.totalTokens > 105000, `expected total > 105k, got ${before.totalTokens}`);
+
+    let sawPartialWave = false;
+    const origSelectWave = f.engine._selectContinuationWaveForSession.bind(f.engine);
+    f.engine._selectContinuationWaveForSession = async (...args) => {
+      const wave = await origSelectWave(...args);
+      if (wave?.limited === true) sawPartialWave = true;
+      return wave;
+    };
+
+    let err = null;
+    await assert.rejects(
+      () => f.engine.compactIfNeeded(f.agent, 'pressure', new AbortController().signal),
+      (e) => {
+        err = e;
+        return e?.code === 'CONTINUATION_TOO_LARGE' && e?.throwSite === 'budget-arith-exhausted';
+      },
+    );
+    assert.equal(sawPartialWave, true, 'expected selectContinuationWave to return a partial wave (wave.limited === true)');
+    assert.equal(f.contCalls.length, 0, 'infeasible fullRange must abort before any continuation LLM summary call');
+    const diagFiles = fs.readdirSync(f.engine.diagnostics.root).filter((fn) => fn.endsWith('.json'));
+    assert.equal(diagFiles.length, 1, 'expected 1 diagnostic file');
+    const saved = JSON.parse(fs.readFileSync(join(f.engine.diagnostics.root, diagFiles[0]), 'utf8'));
+    assert.equal(saved.errors[0].throwSite, 'budget-arith-exhausted');
+  } finally {
+    await f.cleanup();
+  }
 });
 
 console.log(JSON.stringify({
