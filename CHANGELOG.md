@@ -1,5 +1,14 @@
 # 更新记录
 
+## [0.8.8] - 2026-12-09
+
+- **修复自动压缩转入多波次续传 `runContinuationWaves` 时中间分波误按整场 `reductionTarget` 计差导致 `budget-arith-exhausted` 报错的问题（[parallel-fold.js](lib/engine/parallel-fold.js)、[fallback-guards.js](lib/engine/fallback-guards.js)、[routing-budget.js](lib/engine/routing-budget.js)）**：
+  - 在 [`runContinuationWaves`](lib/engine/parallel-fold.js) 计算完整可压区间 `fullRange = selectContinuationRange(session, hasBoundedEndSeq ? { endSeq } : undefined)` 并识别多波次中的中间分波（`isPartialWave`）；对中间分波先通过 `continuationBudgetFor(fullRange)` 守住整场降幅红线（如受保护 `system` 头本身超出 `reductionTarget` 则仍以 0 次续传请求快速抛出 `CONTINUATION_TOO_LARGE` / `throwSite=budget-arith-exhausted`），整场可行后再通过共享 [`measureEffectiveRangeTokens`](lib/engine/routing-budget.js) 按 `Math.min(fullAvailable, Math.max(1, waveTokens))` 约束单波局部 `continuationBudgetTokens`，末波与非分波保持原有整场终值门禁；
+  - 在 [`tryAutoContinuationRegion`](lib/engine/fallback-guards.js) 调用 `continuationBudget` 前先执行 `assertPendingSource(session, pendingContinuation)` 校验 `pendingContinuation` 表面一致性，确保待续传源区间被替换/篡改时在进入预算算术门禁前即精准报出 `CONTINUATION_PENDING_SOURCE_CHANGED`；
+  - 在 [v082-slots-and-issues-46-48.mjs](test/v082-slots-and-issues-46-48.mjs) 新增正反对照回归用例 `w008-partial-continuation-wave-checks-fullrange-feasibility-and-succeeds` 与 `w008-partial-wave-still-rejects-when-protected-system-exceeds-reduction-target`。
+- **工程验证与三版本宿主基线（`npm run check` / `npm test` / `npm run test:host`）**：
+  - `npm run check`（`405` 源文件 / `93` 非客户端 ESM 模块 `0` 环 DAG / bundle SHA-256 同步）、`npm test`（**`131` 套、`1,803` 项通过，0 失败**）与真实 DSH **`0.2.2-rc.1`、`0.2.2-rc.5`、`0.2.3-alpha.4`** 三套宿主运行时 `npm run test:host`（均达成 **`140` 套、`1,938` 项通过，0 失败**）全部通过；打包与 npm / GitHub Release 分发由 [release.yml](.github/workflows/release.yml) 在 `v0.8.8` 标签自动执行校验与发布。
+
 ## [0.8.7] - 2026-12-09
 
 - **适配 `DSH Go` Web 岛屿空闲状态显示与补齐插件详情页 `label`（[client.js](lib/client.js)）**：
