@@ -19,16 +19,19 @@ import {
   SUMMARY_MAX_IMAGE_PAYLOAD_BYTES,
   inspectMessagesImages,
   isImageOffloadRequiredError,
+  isUnsupportedImageInputError,
   isUpstreamMultimodal400Error,
   measureVisibleImages,
   planVisibleImageOffload,
 } from '../lib/image-budget.js';
+import { failureExplanation } from '../lib/failure-diagnostics.js';
 import { approxTokens, blocksToText } from '../lib/meter.js';
 import { buildCompactionInstruction } from '../lib/prompt.js';
 import { EN_V2_SECTION_TITLES } from '../lib/validate.js';
 import { buildCheckpointBlocks } from '../lib/region.js';
 import { SessionMemoryStore, computeSessionMemoryPolicyFingerprint, computeSessionMemorySourceHash } from '../lib/session-memory.js';
-import { buildSummaryRequest } from '../lib/summary-budget.js';
+import { buildSummaryRequest, resolveSummaryCapacity } from '../lib/summary-budget.js';
+import { summarizeWithChain } from '../lib/summary.js';
 import { handleSummaryConfigRpc } from '../lib/summary-config.js';
 
 const TEST_BASE = process.env.WEAVE_TEST_ROOT ?? tmpdir();
@@ -78,6 +81,7 @@ function makeSurfaceFixture({
   extraConfig = {},
   windowTokens = 200000,
   streamImpl = null,
+  resolveModelInfoImpl = null,
   withNativeImageProjection = true,
   openTurn = 1,
 } = {}) {
@@ -206,7 +210,10 @@ function makeSurfaceFixture({
     },
     tokenMeter: { measure: () => measure() },
     llm: {
-      async resolveModelInfo() {
+      async resolveModelInfo(provider, model, signal) {
+        if (typeof resolveModelInfoImpl === 'function') {
+          return await resolveModelInfoImpl(provider, model, signal);
+        }
         return { contextWindow: windowTokens, defaultMaxTokens: 8192 };
       },
       async *stream(req) {
@@ -982,6 +989,354 @@ await test('config-normalizers-summary-config-persistence-and-client-controls', 
 
   assert.ok(clientSource.includes('weave-max-visible-attachment-mb'));
   assert.ok(clientSource.includes('weave-max-visible-images'));
+});
+
+await test('w011b-preflight-modality-prestrips-images-zero-failed-attempts', async () => {
+  for (const [label, modelInfo] of [
+    ['inputModalities-text', { contextWindow: 200000, defaultMaxTokens: 8192, inputModalities: ['text'] }],
+    ['input-text', { contextWindow: 200000, defaultMaxTokens: 8192, input: ['text'] }],
+  ]) {
+    const root = await mkdtemp(join(TEST_BASE, `weave-w011b-mod-${label}-`));
+    try {
+      const f = makeSurfaceFixture({
+        root,
+        resolveModelInfoImpl: async () => modelInfo,
+        streamImpl: async function* (req) {
+          assert.equal(inspectMessagesImages(req.messages).imageCount, 0, `${label}: pre-flight must strip images`);
+          yield { type: 'text-delta', text: makeSummary(`Pre-stripped under ${label}.`) };
+          yield { type: 'finish', kind: 'stop', usage: { inputTokens: 90, outputTokens: 40 } };
+        },
+      });
+      f.addSystem('Sys.');
+      const u1 = f.addUser([
+        { type: 'text', text: 'Keep layout tokens exact. ' + 'pad '.repeat(400) },
+        f.registerImageBlock(`mod-${label}`, { bytes: 12000, width: 640, height: 480 }),
+      ]);
+      const a1 = f.addAssistant('Analyzed screenshot with thorough verification details. '.repeat(350));
+      f.addUser('next');
+
+      const res = await f.engine._compactSpan(u1.seq, a1.seq, f.agent, new AbortController().signal, {
+        manual: true,
+        policy: f.engine.config,
+      }, 0);
+      assert.ok(res);
+      assert.equal(f.llmCalls.length, 1, `${label}: must succeed in 1 call with 0 failed attempts`);
+      assert.equal(f.events[u1.seq].data.content[1].type, 'image', 'original event image must remain intact');
+
+      // Also verify resolveSummaryCapacity stores supportsImageInput=false cleanly.
+      const cap = await resolveSummaryCapacity(
+        f.ctx,
+        { targets: [{ provider: 'p', model: 'm', source: 'model' }], source: 'test' },
+        f.engine.config,
+      );
+      assert.equal(cap.targets[0].supportsImageInput, false);
+    } finally {
+      await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  }
+});
+
+await test('w011b-unknown-modality-retries-in-place-on-unsupported-content-variants', async () => {
+  const variants = [
+    ['text-only-model', 'Model deepseek/deepseek-chat does not support image input'],
+    ['non-user-tool-role', 'Message role assistant cannot represent an image block'],
+    ['missing-attachments-service', 'Cannot load image attachment without attachments service'],
+  ];
+  for (const [label, errMsg] of variants) {
+    const root = await mkdtemp(join(TEST_BASE, `weave-w011b-uc-${label}-`));
+    try {
+      const calls = [];
+      const f = makeSurfaceFixture({
+        root,
+        streamImpl: async function* (req) {
+          calls.push(inspectMessagesImages(req.messages).imageCount);
+          if (calls.length === 1) {
+            assert.equal(calls[0], 1, `${label}: first attempt keeps image when modality unknown`);
+            throw Object.assign(new Error(errMsg), { code: 'UNSUPPORTED_CONTENT', name: 'LlmError' });
+          }
+          assert.equal(calls[1], 0, `${label}: second attempt strips image in-memory`);
+          yield { type: 'text-delta', text: makeSummary(`Recovered ${label}.`) };
+          yield { type: 'finish', kind: 'stop', usage: { inputTokens: 85, outputTokens: 45 } };
+        },
+      });
+      f.addSystem('Sys.');
+      const u1 = f.addUser([
+        { type: 'text', text: 'Keep rule exact. ' + 'detail '.repeat(350) },
+        f.registerImageBlock(`uc-${label}`, { bytes: 8000, width: 400, height: 300 }),
+      ]);
+      const a1 = f.addAssistant('Done with extensive verification details. '.repeat(350));
+      f.addUser('continue');
+
+      const res = await f.engine._compactSpan(u1.seq, a1.seq, f.agent, new AbortController().signal, {
+        manual: true,
+        policy: f.engine.config,
+      }, 0);
+      assert.ok(res);
+      assert.deepEqual(calls, [1, 0], `${label}: expected [unstripped, stripped] calls`);
+      assert.equal(f.events[u1.seq].data.content[1].type, 'image', 'raw event image must remain intact');
+    } finally {
+      await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  }
+});
+
+await test('w011b-guards-output-image-redline-bili-413-and-failure-explanation', async () => {
+  // 1. Output image violation MUST fail-closed and NEVER trigger strip-image retry even when input has image.
+  const outputImgErr = Object.assign(new Error('compaction summary cannot contain image output'), {
+    code: 'UNSUPPORTED_CONTENT',
+  });
+  assert.equal(isUnsupportedImageInputError(outputImgErr, { inputHasUnstrippedImages: true }), false);
+
+  const root = await mkdtemp(join(TEST_BASE, 'weave-w011b-out-'));
+  try {
+    let calls = 0;
+    const f = makeSurfaceFixture({
+      root,
+      streamImpl: async function* () {
+        calls += 1;
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: makeSummary() } };
+        yield { type: 'block-end', index: 1, block: { type: 'image', attachment: { attachmentId: 'bad', mediaType: 'image/png' } } };
+        yield { type: 'finish', kind: 'stop', usage: { inputTokens: 70, outputTokens: 30 } };
+      },
+    });
+    f.addSystem('Sys.');
+    const u1 = f.addUser([
+      { type: 'text', text: 'Keep output pure text. ' + 'ctx '.repeat(200) },
+      f.registerImageBlock('out-redline', { bytes: 5000, width: 200, height: 200 }),
+    ]);
+    const a1 = f.addAssistant('Response. '.repeat(400));
+    f.addUser('next');
+
+    await assert.rejects(
+      () => f.engine._compactSpan(u1.seq, a1.seq, f.agent, new AbortController().signal, {
+        manual: true,
+        policy: f.engine.config,
+      }, 0),
+      (err) => err?.code === 'UNSUPPORTED_CONTENT' || err?.failureCodes?.includes('UNSUPPORTED_CONTENT'),
+    );
+    assert.equal(calls, 1, 'output image redline MUST NOT retry with stripped images');
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+
+  // 2. bili 413 redline MUST NEVER match isUnsupportedImageInputError
+  const bili413 = Object.assign(
+    new Error('413 preflight_compress_failed: image unsupported'),
+    { status: 413, code: 'UNSUPPORTED_CONTENT' },
+  );
+  assert.equal(isUnsupportedImageInputError(bili413, { inputHasUnstrippedImages: true }), false);
+
+  // 3. failureExplanation emits distinct Chinese explanations for input vs output UNSUPPORTED_CONTENT
+  const inputErr = Object.assign(new Error('Model deepseek/deepseek-chat does not support image input'), {
+    code: 'UNSUPPORTED_CONTENT',
+  });
+  const inputText = failureExplanation(inputErr);
+  assert.match(inputText, /UNSUPPORTED_CONTENT/);
+  assert.match(inputText, /图像输入|模态|剥离图片/);
+  const outputText = failureExplanation(outputImgErr);
+  assert.match(outputText, /UNSUPPORTED_CONTENT/);
+  assert.match(outputText, /cannot contain image output|输出了不支持的图片/);
+
+  // 4. Single-target UNSUPPORTED_CONTENT with 0 images must NOT retry with stripImagesForSummary
+  let noImgCalls = 0;
+  await assert.rejects(
+    () => summarizeWithChain({
+      ctx: {
+        llm: {
+          async *stream() {
+            noImgCalls += 1;
+            throw Object.assign(new Error('Unsupported role format'), { code: 'UNSUPPORTED_CONTENT' });
+          },
+        },
+      },
+      agent: { options: { provider: 'p', model: 'm' } },
+      input: { messages: [{ role: 'user', content: [{ type: 'text', text: 'text only' }] }] },
+      chain: { targets: [{ provider: 'p', model: 'm', source: 'model' }], source: 'test' },
+      options: { maxTokens: 1024, timeoutMs: 5000, retryCount: 0, retryDelayMs: 0, language: 'en', singleTarget: true },
+      signal: new AbortController().signal,
+    }),
+    (err) => err?.code === 'UNSUPPORTED_CONTENT' || err?.failureCodes?.includes('UNSUPPORTED_CONTENT'),
+  );
+  assert.equal(noImgCalls, 1, '0-image input must not trigger strip-images retry');
+});
+
+await test('w011b-parallel-fold-continuation-and-session-memory-unsupported-image-recovery', async () => {
+  // 1. In-chain priority: retries same target with stripped images BEFORE moving to fallback target,
+  //    even when retryCount=0 / singleTarget=true.
+  const chainCalls = [];
+  const imgInput = {
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Summarize diagram.' },
+          { type: 'image', attachment: { attachmentId: `sha256:${'b'.repeat(64)}`, mediaType: 'image/png', bytes: 4096 } },
+        ],
+      },
+    ],
+  };
+  const ctxChain = {
+    llm: {
+      async resolveModelInfo() {
+        return { contextWindow: 128000, defaultMaxTokens: 4096 };
+      },
+      async *stream(req) {
+        chainCalls.push({ model: req.model, imgs: inspectMessagesImages(req.messages).imageCount });
+        if (chainCalls.length === 1) {
+          throw Object.assign(new Error('Model does not support image input'), { code: 'UNSUPPORTED_CONTENT' });
+        }
+        yield { type: 'text-delta', text: makeSummary('Recovered on same target.') };
+        yield { type: 'finish', kind: 'stop', usage: { inputTokens: 60, outputTokens: 30 } };
+      },
+    },
+  };
+  const chainRes = await summarizeWithChain({
+    ctx: ctxChain,
+    agent: { options: { provider: 'p', model: 'primary' } },
+    input: imgInput,
+    chain: {
+      targets: [
+        { provider: 'p', model: 'primary', source: 'model' },
+        { provider: 'p', model: 'fallback', source: 'fallback' },
+      ],
+      source: 'test',
+    },
+    options: {
+      maxTokens: 2048,
+      timeoutMs: 5000,
+      retryCount: 0,
+      retryDelayMs: 0,
+      language: 'en',
+      singleTarget: false,
+      validate: () => ({ ok: true }),
+    },
+    signal: new AbortController().signal,
+  });
+  assert.ok(chainRes.rawText);
+  assert.deepEqual(chainCalls, [
+    { model: 'primary', imgs: 1 },
+    { model: 'primary', imgs: 0 },
+  ], 'must retry primary target stripped BEFORE falling back to secondary target');
+
+  // 2. parallel-fold path (2 rolling-wave chunks where chunk 1 hits UNSUPPORTED_CONTENT on unknown-modality route)
+  const rootPF = await mkdtemp(join(TEST_BASE, 'weave-w011b-pf-'));
+  try {
+    let pfCalls = 0;
+    const f = makeSurfaceFixture({
+      root: rootPF,
+      extraConfig: {
+        rollingWaveConcurrency: 2,
+        summaryConcurrency: 2,
+      },
+      streamImpl: async function* (req) {
+        pfCalls += 1;
+        const imgs = inspectMessagesImages(req.messages).imageCount;
+        if (imgs > 0) {
+          throw Object.assign(new Error('Model does not support image input'), { code: 'UNSUPPORTED_CONTENT' });
+        }
+        yield { type: 'text-delta', text: makeSummary('Parallel fold recovered.') };
+        yield { type: 'finish', kind: 'stop', usage: { inputTokens: 80, outputTokens: 40 } };
+      },
+    });
+    f.addSystem('Sys.');
+    const u1 = f.addUser([
+      { type: 'text', text: 'First rule stays intact. ' + 'pad1 '.repeat(180) },
+      f.registerImageBlock('pf-1', { bytes: 5000, width: 300, height: 300 }),
+    ]);
+    f.addAssistant('Ack 1. '.repeat(300));
+    const u2 = f.addUser([
+      { type: 'text', text: 'Second rule stays intact. ' + 'pad2 '.repeat(180) },
+      f.registerImageBlock('pf-2', { bytes: 5000, width: 300, height: 300 }),
+    ]);
+    const a2 = f.addAssistant('Ack 2. '.repeat(300));
+    f.addUser('tail');
+
+    const res = await f.engine._compactSpan(u1.seq, a2.seq, f.agent, new AbortController().signal, {
+      manual: true,
+      policy: f.engine.config,
+    }, 0);
+    assert.ok(res);
+    assert.ok(pfCalls >= 2, `expected parallel-fold retry on UNSUPPORTED_CONTENT, got calls=${pfCalls}`);
+    assert.equal(f.events[u1.seq].data.content[1].type, 'image');
+    assert.equal(f.events[u2.seq].data.content[1].type, 'image');
+  } finally {
+    await rm(rootPF, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+
+  // 3. session-memory path (singleTarget: true, retryCount: 0) recovers on UNSUPPORTED_CONTENT without breaking isolation
+  const rootSM = await mkdtemp(join(TEST_BASE, 'weave-w011b-sm-'));
+  try {
+    const smCalls = [];
+    const f = makeSurfaceFixture({
+      root: rootSM,
+      windowTokens: 48000,
+      extraConfig: {
+        sessionMemoryMode: 'continuous',
+        sessionMemoryMinTokens: 4096,
+        sessionMemoryUpdateIntervalTokens: 4096,
+        sessionMemoryUpdateIntervalTurns: 1,
+        retainRatio: 0.1,
+        preserveRecentMessages: 1,
+        preserveRecentUserTokens: 100,
+      },
+      openTurn: null,
+      streamImpl: async function* (req) {
+        const imgs = inspectMessagesImages(req.messages).imageCount;
+        smCalls.push(imgs);
+        if (imgs > 0) {
+          throw Object.assign(new Error('Model does not support image input'), { code: 'UNSUPPORTED_CONTENT' });
+        }
+        yield { type: 'text-delta', text: makeSummary('Session memory stripped retry OK.') };
+        yield { type: 'finish', kind: 'stop', usage: { inputTokens: 80, outputTokens: 40 } };
+      },
+    });
+    f.addSystem('Sys.');
+    f.addUser([
+      { type: 'text', text: 'Keep DB read-only. ' + 'background requirement detail '.repeat(450) },
+      f.registerImageBlock('sm-1', { bytes: 5000, width: 300, height: 300 }),
+    ]);
+    f.addAssistant('Understood detailed engineering plan and constraints. '.repeat(1800));
+    f.addUser('Keep tail turn intact.');
+    f.addAssistant('Tail response completed cleanly. '.repeat(900));
+
+    const sched = await f.engine.sessionMemory.maybeSchedule({
+      session: f.session,
+      agent: f.agent,
+      measurement: f.ctx.tokenMeter.measure(),
+      policy: {
+        ...f.engine.config,
+        sessionMemoryMode: 'continuous',
+        sessionMemoryMinTokens: 400,
+        sessionMemoryCooldownMs: 0,
+        retainTokens: 1,
+      },
+      triggerSource: 'idle',
+    });
+    assert.equal(sched.scheduled, true, `expected sessionMemory scheduled, got ${JSON.stringify(sched)}`);
+    const smOutcome = await sched.promise;
+    assert.equal(smOutcome.ok, true, `expected sessionMemory outcome ok, got ${JSON.stringify(smOutcome)}`);
+    const saved = f.engine.sessionMemory._store().read(f.session.id);
+    assert.ok(saved?.memory?.rawText, 'session-memory must recover via in-place stripped image retry');
+    assert.deepEqual(smCalls, [1, 0]);
+    f.engine.dispose();
+  } finally {
+    await rm(rootSM, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+
+  // 4. continuation path: text-only batch does NOT falsely retry on UNSUPPORTED_CONTENT;
+  //    capacity with supportsImageInput: false pre-strips via buildFittedSummaryRequest / resolveSummaryCapacity.
+  const cap = await resolveSummaryCapacity(
+    { llm: { async resolveModelInfo() { return { contextWindow: 64000, defaultMaxTokens: 4096, input: ['text'] }; } } },
+    { targets: [{ provider: 'p', model: 'text-only', source: 'model' }], source: 'test' },
+    { ...resolveConfig({}).config, maxTokens: 2048 },
+  );
+  assert.equal(cap.targets[0].supportsImageInput, false);
+  const builtNoImg = buildSummaryRequest(imgInput, {
+    language: 'en',
+    stripImagesForSummary: cap.targets[0].supportsImageInput === false,
+  });
+  assert.equal(builtNoImg.imagesStripped, true);
+  assert.equal(inspectMessagesImages(builtNoImg.messages).imageCount, 0);
 });
 
 const passed = results.filter((r) => r.pass).length;
