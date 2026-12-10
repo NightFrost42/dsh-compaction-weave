@@ -1,5 +1,17 @@
 # 更新记录
 
+## [0.8.9] - 2026-12-10
+
+- **修复真实 1M 窗口超大请求体遭遇传输层 `TRANSPORT`/`STREAM_ERROR` 秒断时原地重试死撞整包的问题（[#56](https://github.com/NightFrost42/dsh-compaction-weave/issues/56)；[routing-budget.js](lib/engine/routing-budget.js)、[span-commit.js](lib/engine/span-commit.js)、[parallel-fold.js](lib/engine/parallel-fold.js)、[fallback-guards.js](lib/engine/fallback-guards.js)）**：
+  - 在 [`isTransportOrStreamFailure`](lib/engine/routing-budget.js) 与 [`isLargeTransportSpan`](lib/engine/routing-budget.js) 识别 `TRANSPORT` / `STREAM_ERROR` 及全员为此类的 `SUMMARY_ALL_FAILED`（即使 `summaryRetryExhausted === true`），并严格限定仅当待摘要区间 `shadowedCanonicalBytes >= 524288`（`512 KiB`）或 `shadowedTokenCount >= 150000` 时放行拆半，确保小包真实断网绝不盲拆重试；
+  - 在 [`handleSpanCommitFailure`](lib/engine/span-commit.js) 引入独立有界的 `transportSplitAttempt`（允许经 `options.reselect` 对半缩容拆片最多 `3` 次，不受默认 `reactiveStep: 1` 与 `extraGenerationBudget` 消耗拦截，遇到 `reselect` 返回 `null` 或 `signal?.aborted` 立即中止抛出原错）；保持 `DEFAULT_CONFIG.summaryInputMaxBytes`（`2,097,152`）不变以保证 `<= 621K` `100%` KV 缓存命中与既有限额不变量零退化；
+  - 在 [`runConcurrentChunkPool`](lib/engine/parallel-fold.js)、[`compactChunksConcurrent`](lib/engine/parallel-fold.js) 与 [`runManualSummaryBatchLoop`](lib/engine/parallel-fold.js) / [`runAutoSummaryBatchLoop`](lib/engine/fallback-guards.js) 联动大包并发分片降级与共享 `capacityContext.current` 收敛上界传递，确保后续分片与并发池继承已收敛的字节/Token 上限而不再回撞大包墙；
+  - 在 [v082-slots-and-issues-46-48.mjs](test/v082-slots-and-issues-46-48.mjs) 新增专项正反回归用例 `w009-large-transport-manual-split-halves-and-converges-batch`、`w009-large-transport-allows-up-to-3-splits-despite-reactiveStep-1-and-stops-after-cap` 与 `w009-small-payload-transport-never-splits`。
+- **补齐传输/请求失败诊断脱敏 `safeDetail` 与 `failure.status`/`code` 采集（[failure-diagnostics.js](lib/failure-diagnostics.js)）**：
+  - 在 [`causes`](lib/failure-diagnostics.js) 中除 `UNKNOWN` 外，对 `TRANSPORT`、`STREAM_ERROR`、`EMPTY_RESPONSE`、`SERVER`、`OVERLOADED`、`RATE_LIMIT`、`INVALID_REQUEST` 保留经 `sanitizeUnknownDetail(e.message ?? e.failure?.message)` 脱敏的 `safeDetail`，并兼容读取 `e.failure?.status` 与 `e.failure?.code`，严守诊断零密钥、零路径、零对话正文泄露；新增专项单测 `w009-diagnostics-retains-redacted-safeDetail-and-failure-status`。
+- **工程验证与三版本宿主基线（`npm run check` / `npm test` / `npm run test:host`）**：
+  - `npm run check`（`405` 源文件 / `93` 非客户端 ESM 模块 `0` 环 DAG / bundle SHA-256 同步）、`npm test`（**`131` 套、`1,807` 项通过，0 失败**）与真实 DSH **`0.2.2-rc.1`、`0.2.2-rc.5`、`0.2.3-alpha.4`** 三套宿主运行时 `npm run test:host`（均达成 **`140` 套、`1,942` 项通过，0 失败**）全部通过；打包与 npm / GitHub Release 分发由 [release.yml](.github/workflows/release.yml) 在 `v0.8.9` 标签自动执行校验与发布。
+
 ## [0.8.8] - 2026-12-09
 
 - **修复自动压缩转入多波次续传 `runContinuationWaves` 时中间分波误按整场 `reductionTarget` 计差导致 `budget-arith-exhausted` 报错的问题（[parallel-fold.js](lib/engine/parallel-fold.js)、[fallback-guards.js](lib/engine/fallback-guards.js)、[routing-budget.js](lib/engine/routing-budget.js)）**：
