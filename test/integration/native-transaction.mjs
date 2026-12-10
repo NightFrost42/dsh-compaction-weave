@@ -8,6 +8,8 @@ import {StockTransactionAdapter} from '../../lib/transaction.js';
 import {WeaveCompactionEngine} from '../../lib/engine.js';
 import {readResumableCompaction,writeResumableCompaction} from '../../lib/state.js';
 import {detectBiliSession} from '../../lib/foreign-fold.js';
+import {collectInstructionMessages} from '../../lib/region.js';
+import {memorySourceRefs} from '../../lib/memory-policy.js';
 import {planObservationMask,commitObservationMask,PERSISTED_OUTPUT_MARKER,MICROCOMPACT_SUPERSEDED_MARKER,OBSERVATION_MASK_MARKER} from '../../lib/observation-mask.js';
 import {planSnip,commitSnip} from '../../lib/snip.js';
 import {resolveConfig} from '../../lib/config.js';
@@ -76,6 +78,35 @@ await test('host-version-range-admits-rc1-rc2-rc3-and-03x-until-10',()=>{
 });
 await test('host-version-range-refuses-old-and-10-major',()=>{
   for(const version of ['0.2.1-rc.5','0.2.2-alpha.3','0.2.2-rc.0','1.0.0-alpha.1','1.0.0'])assert.ok(evaluatePluginCompatibility(pkg,{},version),version);
+});
+
+await test('stock-zstd-log-restores-exact-checkpoint-evidence-from-a-slim-view', async () => {
+  const f = await fixture({ compression: 'zstd', cwd: process.env.WEAVE_TEST_ROOT });
+  try {
+    await f.compact();
+    await f.store.flush(f.session);
+    const checkpoint = f.session.eventAt(f.session.surface.nodes.at(-1));
+    const refs = checkpoint.data.source.memorySources;
+    assert.ok(refs.length > 0);
+    const referenced = new Set(refs.map(ref => ref.seq));
+    const view = {
+      id: f.session.id, header: f.session.header, seq: f.session.seq, surface: f.session.surface,
+      eventAt(seq) {
+        const event = f.session.eventAt(seq);
+        if (!referenced.has(seq)) return event;
+        return { ...event, data: { ...event.data, content: event.data.content.map(block =>
+          block.type === 'text' ? { ...block, text: '' } : block) } };
+      },
+      deriveEventMessage: event => f.session.deriveEventMessage(event),
+    };
+    const collect = () => collectInstructionMessages(view, view.surface.nodes);
+    const shaMismatch = error => error.code === 'MEMORY_SOURCE_UNAVAILABLE' && error.memorySourceReason === 'sha_mismatch';
+    assert.throws(collect, shaMismatch);
+    await f.engine._withVerifiedCheckpointSources(view, undefined, () => {
+      assert.deepEqual(memorySourceRefs(collect(), view), refs);
+    });
+    assert.throws(collect, shaMismatch);
+  } finally { await f.close(); }
 });
 await test('native-transaction-durable-commit-archive-reopen',async()=>{
   const f=await fixture();

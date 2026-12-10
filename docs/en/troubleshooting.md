@@ -8,6 +8,8 @@ When a summary request times out or fails validation, Weave retries automaticall
 
 If all attempts are exhausted, the conversation displays the failure reason and the path to the diagnostic file. Uncommitted original context remains intact in the conversation, and any completed continuation pages are saved on disk for later resumption.
 
+`MEMORY_SOURCE_UNAVAILABLE` / `sha_mismatch` is not a summarizer retry. Some first-paint optimizers can expose old events with empty text. Weave retries the source read only when the current session's standard JSONL log still contains the original user message and the existing checkpoint hash matches. Nonempty mismatches, missing durable text, and unsupported storage still stop compaction. If the error persists, keep a log backup and cold-reopen the session with the slimming plugin disabled; do not edit the stored hashes. A `command.list` / `session/not-found` error instead comes from DSH session activation, before compaction starts.
+
 | Failure | Next step |
 | --- | --- |
 | Timeout or interrupted stream | Check the provider connection and adjust timeout or retry settings; already-committed chunks and a resumable checkpoint are preserved (error objects expose structured fields `partialCommit: true`, `committedChunks`, `compactionIds`, `remainingSeqsCount`, `retryable`, and `causeCode` so callers need not parse error strings) so the next message, **Resume**, or `/compact resume` continues from where it stopped |
