@@ -20,6 +20,7 @@ import { failureExplanation } from '../lib/failure-diagnostics.js';
 import {
   apply as mountGate,
   countEngineRows,
+  hasNonOfficialCompactionEngine,
   hasReplaceableEngine,
   injectBesideOfficial,
   renameOfficialRows,
@@ -919,6 +920,251 @@ await test('dsh-0.2.3-alpha4-reference-policy-first-party-kinds-and-im-boundary'
     checkpointText: makeSummary('Keep production database read-only.', '> Keep production database read-only.'),
   });
   assert.equal(auditRes.lost.length, 0);
+});
+
+await test('issue58-preset-owned-engine-detection-and-engineInactiveReason', async () => {
+  const claudePresetRow = {
+    id: 'preset-claude',
+    name: '@deepseek-ai/dsh-agent-preset',
+    config: {
+      id: 'claude',
+      plugins: [
+        {
+          id: 'compaction',
+          name: 'cordis:group',
+          config: [
+            { id: 'claude-engine', name: 'dsh-claude-preset/compaction' },
+            { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
+          ],
+        },
+      ],
+    },
+  };
+  const officialPresetRow = {
+    id: 'preset-standard',
+    name: '@deepseek-ai/dsh-agent-preset',
+    config: {
+      id: 'standard',
+      plugins: [
+        {
+          id: 'compaction',
+          name: 'cordis:group',
+          config: [
+            { id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic' },
+            { id: 'tool-pruner', name: '@deepseek-ai/dsh-tool-result-pruner' },
+            { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
+          ],
+        },
+      ],
+    },
+  };
+  const disabledCustomRow = {
+    id: 'preset-disabled-custom',
+    name: '@deepseek-ai/dsh-agent-preset',
+    config: {
+      id: 'disabled-custom',
+      plugins: [
+        {
+          id: 'compaction',
+          name: 'cordis:group',
+          config: [
+            { id: 'custom-engine', name: 'dsh-custom-preset/compaction', disabled: true },
+          ],
+        },
+      ],
+    },
+  };
+  const biliOnlyRow = {
+    id: 'preset-bili',
+    name: '@deepseek-ai/dsh-agent-preset',
+    config: {
+      id: 'bili-only',
+      plugins: [{ id: 'bili', name: '@deepseek-ai/billion-context' }],
+    },
+  };
+  const commandOnlyRow = {
+    id: 'preset-empty-compaction',
+    name: '@deepseek-ai/dsh-agent-preset',
+    config: {
+      id: 'empty-compaction',
+      plugins: [
+        {
+          id: 'compaction',
+          name: 'cordis:group',
+          config: [{ id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' }],
+        },
+      ],
+    },
+  };
+
+  assert.equal(hasNonOfficialCompactionEngine([claudePresetRow]), true);
+  assert.equal(hasNonOfficialCompactionEngine([officialPresetRow]), false);
+  assert.equal(hasNonOfficialCompactionEngine([disabledCustomRow]), false);
+  assert.equal(hasNonOfficialCompactionEngine([biliOnlyRow]), false);
+  assert.equal(hasNonOfficialCompactionEngine([commandOnlyRow]), false);
+
+  const root = mkdtempSync(join(tmpdir(), 'weave-issue58-'));
+  const priorHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = root;
+  try {
+    const createRpcHarness = () => {
+      let configHook = null;
+      let routeHandler = null;
+      let runtimeRef = null;
+      const sessionsMap = new Map();
+      let projectedPreset = null;
+      const disposeGate = mountGate(
+        {
+          on(ev, fn) {
+            if (ev === 'internal/config') configHook = fn;
+          },
+          provide(name, svc) {
+            if (name === 'compactionWeaveRuntime') runtimeRef = svc;
+          },
+          get(name) {
+            if (name === 'connection') {
+              return { admit: () => ({ peer: { principal: { kind: 'owner' } } }) };
+            }
+            if (name === 'sessions') return sessionsMap;
+            if (name === 'agentPresets') {
+              return projectedPreset ? { presetForSession: () => projectedPreset } : null;
+            }
+            return null;
+          },
+          inject(deps, fn) {
+            if (Array.isArray(deps) && deps.includes('webServer')) {
+              return fn({
+                effect: (cb) => { cb(); return () => {}; },
+                webServer: {
+                  register(def) {
+                    if (def.path === SUMMARY_RPC_PATH) routeHandler = def.handler;
+                    return () => {};
+                  },
+                },
+              });
+            }
+            return undefined;
+          },
+          logger: { info() {}, warn() {} },
+        },
+        { engine: { archiveDir: join(root, 'archive') } },
+      );
+      const invokeRpc = async (payload) => {
+        const req = makeRpcRequest({
+          headers: { origin: 'http://127.0.0.1:4100' },
+          body: payload,
+        });
+        const res = makeRpcResponse();
+        await routeHandler(req, res);
+        return res.json();
+      };
+      return {
+        get configHook() { return configHook; },
+        get runtime() { return runtimeRef; },
+        sessionsMap,
+        setProjectedPreset(val) { projectedPreset = val; },
+        invokeRpc,
+        disposeGate,
+      };
+    };
+
+    // Scenario 1: dsh-claude-preset recorded before matched===0 short-circuit; Settings stays unmounted.
+    const h1 = createRpcHarness();
+    try {
+      const outTree = h1.configHook.call(
+        { entry: { options: { name: 'root' } } },
+        {},
+        () => ({ plugins: [claudePresetRow, officialPresetRow] }),
+      );
+      assert.equal(outTree.plugins[0].config.plugins[0].config[0].name, 'dsh-claude-preset/compaction');
+
+      const fakeStandardEngine = {
+        ctx: { presetName: 'standard' },
+        refreshLiveConfig() {},
+        backupStore: null,
+        sessionState: null,
+      };
+      h1.runtime.registerEngine(fakeStandardEngine);
+
+      h1.sessionsMap.set('s-claude', { id: 's-claude', header: { agentPreset: 'claude' } });
+      h1.sessionsMap.set('s-standard', { id: 's-standard', header: { agentPreset: 'standard' } });
+      h1.sessionsMap.set('s-unmounted', { id: 's-unmounted', header: { agentPreset: 'other-official' } });
+
+      const claudeStatus = await h1.invokeRpc({ method: 'status', params: { sessionId: 's-claude' } });
+      assert.equal(claudeStatus.value.engineActive, false);
+      assert.equal(claudeStatus.value.engineInactiveReason, 'preset-owns-engine');
+
+      // Also check projected preset (session header differs / unset).
+      h1.sessionsMap.set('s-proj', { id: 's-proj', header: { agentPreset: 'standard' } });
+      h1.setProjectedPreset('claude');
+      const projStatus = await h1.invokeRpc({ method: 'status', params: { sessionId: 's-proj' } });
+      assert.equal(projStatus.value.engineActive, false);
+      assert.equal(projStatus.value.engineInactiveReason, 'preset-owns-engine');
+      h1.setProjectedPreset(null);
+
+      // Active engine emits engineInactiveReason: null.
+      const standardStatus = await h1.invokeRpc({ method: 'status', params: { sessionId: 's-standard' } });
+      assert.equal(standardStatus.value.engineActive, true);
+      assert.equal(standardStatus.value.engineInactiveReason, null);
+
+      // Unmounted preset without custom engine emits 'not-mounted'.
+      const unmountedStatus = await h1.invokeRpc({ method: 'status', params: { sessionId: 's-unmounted' } });
+      assert.equal(unmountedStatus.value.engineActive, false);
+      assert.equal(unmountedStatus.value.engineInactiveReason, 'not-mounted');
+
+      // Settings get (sessionless) remains false when default engine is missing.
+      h1.runtime.unregisterEngine(fakeStandardEngine);
+      const settingsGet = await h1.invokeRpc({ method: 'get' });
+      assert.equal(settingsGet.value.engineActive, false);
+
+      // Config reload turning 'claude' back to replaceable official engine clears presetOwnedEngines.
+      h1.configHook.call(
+        { entry: { options: { name: '@deepseek-ai/dsh-agent-preset' } } },
+        { id: 'claude' },
+        () => ({
+          id: 'claude',
+          plugins: [{ id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic' }],
+        }),
+      );
+      const afterSwitch = await h1.invokeRpc({ method: 'status', params: { sessionId: 's-claude' } });
+      assert.equal(afterSwitch.value.engineActive, false);
+      assert.equal(afterSwitch.value.engineInactiveReason, 'not-mounted');
+    } finally {
+      h1.disposeGate?.();
+    }
+
+    // Scenario 2: Preset-scoped invocation (matched === 0) with custom engine + enabled billion-context
+    // must NOT suppress the conflict warning ('not-mounted', never 'preset-owns-engine').
+    const h2 = createRpcHarness();
+    try {
+      h2.configHook.call(
+        { entry: { options: { name: '@deepseek-ai/dsh-agent-preset' } } },
+        { id: 'claude' },
+        () => ({
+          id: 'claude',
+          plugins: [
+            {
+              id: 'compaction',
+              name: 'cordis:group',
+              config: [{ id: 'claude-engine', name: 'dsh-claude-preset/compaction' }],
+            },
+            { id: 'bili', name: '@deepseek-ai/billion-context' },
+          ],
+        }),
+      );
+      h2.sessionsMap.set('s-claude-bili', { id: 's-claude-bili', header: { agentPreset: 'claude' } });
+      const biliStatus = await h2.invokeRpc({ method: 'status', params: { sessionId: 's-claude-bili' } });
+      assert.equal(biliStatus.value.biliConflict?.detected, true);
+      assert.equal(biliStatus.value.engineActive, false);
+      assert.equal(biliStatus.value.engineInactiveReason, 'not-mounted');
+    } finally {
+      h2.disposeGate?.();
+    }
+  } finally {
+    if (priorHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = priorHome;
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 console.log(

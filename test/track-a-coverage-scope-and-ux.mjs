@@ -919,15 +919,38 @@ await test('a2-index-rpc-engineActive-and-client-restart-banner-and-scope-ui', a
       assert.equal(hReload.field(reloadTree, 'weave-audit-coverage-scope').props.value, 'span-new');
     }
 
-    // Progress card status normalization checks engineActive default true & false
+    // Progress card status normalization & chat inactive banner gating
     const pFalse = await mountClientProgress({
-      handler: () => ({ active: false, phase: 'idle', engineActive: false }),
+      handler: () => ({ active: false, phase: 'idle', engineActive: false, engineInactiveReason: 'not-mounted' }),
     }).renderAndPoll({ sessionId: 's-pc' });
     assert.equal(pFalse.states[0].engineActive, false);
+    assert.equal(pFalse.states[0].engineInactiveReason, 'not-mounted');
+    assert.ok(
+      findNode(pFalse.tree, (n) => n?.props?.['data-compaction-section'] === 'engine-inactive'),
+      'expected chat engine-inactive alert when engineInactiveReason === not-mounted',
+    );
+
+    const pPresetOwned = await mountClientProgress({
+      handler: () => ({
+        active: false,
+        phase: 'idle',
+        engineActive: false,
+        engineInactiveReason: 'preset-owns-engine',
+      }),
+    }).renderAndPoll({ sessionId: 's-pc-preset' });
+    assert.equal(pPresetOwned.states[0].engineActive, false);
+    assert.equal(pPresetOwned.states[0].engineInactiveReason, 'preset-owns-engine');
+    assert.equal(
+      findNode(pPresetOwned.tree, (n) => n?.props?.['data-compaction-section'] === 'engine-inactive'),
+      null,
+      'must suppress chat engine-inactive alert when preset-owns-engine',
+    );
+
     const pOmit = await mountClientProgress({
       handler: () => ({ active: true, phase: 'summarizing' }),
     }).renderAndPoll({ sessionId: 's-pc2' });
     assert.equal(pOmit.states[0].engineActive, true);
+    assert.equal(pOmit.states[0].engineInactiveReason, null);
   } finally {
     if (priorHome === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = priorHome;
