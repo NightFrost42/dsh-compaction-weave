@@ -8,12 +8,14 @@ import { auditInstructionProvenance } from '../lib/audit.js';
 import { resolveConfig } from '../lib/config.js';
 import { planContinuationMemory } from '../lib/continuation.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
+import { attachArchiveWriteFailure } from '../lib/engine/shared.js';
 import {
   beginDiagnosticAttempt,
   FailureDiagnostics,
   failureExplanation,
   finishDiagnosticAttempt,
 } from '../lib/failure-diagnostics.js';
+import { CompactionArchive } from '../lib/history.js';
 import { approxTokens, blocksToText } from '../lib/meter.js';
 import { summarizeWithChain } from '../lib/summary.js';
 import {
@@ -1306,6 +1308,193 @@ await test('w009-diagnostics-retains-redacted-safeDetail-and-failure-status', as
     assert.equal(rawJson2.includes('api.internal.example'), false);
   } finally {
     fs.rmSync(diagRoot, { recursive: true, force: true });
+  }
+});
+
+await test('w010-partial-commit-explanation-is-neutral-and-preserves-strict-failures', () => {
+  const transportCause = Object.assign(new Error('DeepSeek Messages transport failed'), { code: 'TRANSPORT' });
+  const aggCause = Object.assign(new Error('all summarization targets failed'), {
+    code: 'SUMMARY_ALL_FAILED',
+    cause: transportCause,
+    failures: [{ target: 'deepseek-account/deepseek-flash', code: 'TRANSPORT', message: 'DeepSeek Messages transport failed' }],
+    failureCodes: ['TRANSPORT'],
+  });
+  const partialCommitErr = Object.assign(
+    new Error('2 summary chunk(s) committed; remaining history retained: all summarization targets failed'),
+    {
+      code: 'commit',
+      compactionStage: 'commit',
+      partialCommit: true,
+      committedChunks: 2,
+      remainingSeqsCount: 128,
+      retryable: true,
+      causeCode: 'SUMMARY_ALL_FAILED',
+      cause: aggCause,
+    },
+  );
+  const partialText = failureExplanation(partialCommitErr);
+  assert.match(partialText, /已安全提交 2 段压缩检查点/);
+  assert.match(partialText, /剩余 128 条待继续/);
+  assert.match(partialText, /TRANSPORT/);
+  assert.match(partialText, /继续压缩/);
+  assert.match(partialText, /\/compact resume/);
+  assert.doesNotMatch(partialText, /未能正常提交或保存/);
+
+  const recoveryRequiredErr = Object.assign(new Error('recovery required'), {
+    code: 'commit',
+    compactionStage: 'commit',
+    partialCommit: true,
+    committedChunks: 2,
+    remainingSeqsCount: 5,
+    retryable: false,
+    cause: Object.assign(new Error('RECOVERY_REQUIRED'), { code: 'RECOVERY_REQUIRED' }),
+  });
+  const recoveryText = failureExplanation(recoveryRequiredErr);
+  assert.match(recoveryText, /压缩未能正常提交或保存（RECOVERY_REQUIRED）/);
+
+  const zeroCommitErr = Object.assign(new Error('commit failed before chunk 1'), {
+    code: 'commit',
+    compactionStage: 'commit',
+    partialCommit: false,
+    committedChunks: 0,
+  });
+  const zeroText = failureExplanation(zeroCommitErr);
+  assert.match(zeroText, /压缩未能正常提交或保存（commit）/);
+});
+
+await test('w010-archive-failed-attachments-retains-redacted-safeDetail-and-stage', async () => {
+  const root = fs.mkdtempSync(join(tmpdir(), 'weave-w010-att-'));
+  try {
+    const diagRoot = join(root, 'diag');
+    const archiveRoot = join(root, 'archive');
+    const diagnostics = new FailureDiagnostics(diagRoot);
+    const archive = new CompactionArchive({ root: archiveRoot });
+
+    // 1. Missing attachments service on image entry -> archiveFailureStage: 'attachments' + safeDetail
+    const nullResult = await archive.writeSpan({
+      sessionId: 'sess-att-missing',
+      compactionId: 'cmp-att-1',
+      entries: [
+        {
+          seq: 1,
+          type: 'user/message',
+          role: 'user',
+          blocks: [{ type: 'image', attachment: { attachmentId: `sha256:${'a'.repeat(64)}`, bytes: 128 } }],
+        },
+      ],
+    });
+    assert.equal(nullResult, null, 'writeSpan must still return null on non-abort failure');
+    const attachedErr = attachArchiveWriteFailure(
+      { archive },
+      'sess-att-missing',
+      'cmp-att-1',
+      Object.assign(new Error('compaction: archiving the shadowed span failed; refusing to replace it on the surface'), {
+        code: 'ARCHIVE_FAILED',
+      }),
+    );
+    assert.equal(attachedErr.archiveFailureStage, 'attachments');
+    const receipt1 = await diagnostics.capture({ id: 'sess-att-missing' }, attachedErr, {
+      trigger: 'manual',
+      commandId: 'cmd-att-1',
+    });
+    const json1 = JSON.parse(fs.readFileSync(receipt1.path, 'utf8'));
+    assert.equal(json1.errors[0].code, 'ARCHIVE_FAILED');
+    assert.equal(json1.errors[0].archiveFailureStage, 'attachments');
+    assert.ok(typeof json1.errors[1].safeDetail === 'string' && json1.errors[1].safeDetail.includes('attachments service is unavailable'));
+    assert.match(failureExplanation(attachedErr), /归档媒体或附件保存\/校验失败/);
+
+    // 2. ENOENT with Windows & POSIX local user paths -> redacted to [redacted-path], zero path/filename leaks
+    const winPath = ['C:', 'Users', 'alice_private', 'AppData', 'dsh', 'attachments', 'secret_file.blob'].join('\\');
+    const posixPath = ['', 'home', 'bob_private', 'workspace', 'private_img.png'].join('/');
+    const enoentErr = Object.assign(
+      new Error(`ENOENT: no such file or directory, open '${winPath}' and ${posixPath}`),
+      { code: 'ENOENT', syscall: 'open' },
+    );
+    archive._recordWriteFailure(
+      'sess-att-enoent',
+      'cmp-att-2',
+      Object.assign(new Error(enoentErr.message), {
+        code: enoentErr.code,
+        syscall: enoentErr.syscall,
+        archiveFailureStage: 'attachments',
+      }),
+    );
+    const wrappedEnoent = attachArchiveWriteFailure(
+      { archive },
+      'sess-att-enoent',
+      'cmp-att-2',
+      Object.assign(new Error('compaction: archiving the shadowed span failed; refusing to replace it on the surface'), {
+        code: 'ARCHIVE_FAILED',
+      }),
+    );
+    const receipt2 = await diagnostics.capture({ id: 'sess-att-enoent' }, wrappedEnoent, {
+      trigger: 'manual',
+      commandId: 'cmd-att-2',
+    });
+    const raw2 = fs.readFileSync(receipt2.path, 'utf8');
+    const json2 = JSON.parse(raw2);
+    assert.equal(json2.errors[0].archiveFailureStage, 'attachments');
+    assert.equal(json2.errors[1].code, 'ENOENT');
+    assert.equal(json2.errors[1].syscall, 'open');
+    assert.ok(typeof json2.errors[1].safeDetail === 'string' && json2.errors[1].safeDetail.includes('[redacted-path]'));
+    for (const forbidden of ['alice_private', 'bob_private', 'secret_file.blob', 'private_img.png']) {
+      assert.equal(raw2.includes(forbidden), false, `diagnostic JSON must not leak ${forbidden}`);
+    }
+    const explain2 = failureExplanation(wrappedEnoent);
+    assert.match(explain2, /归档媒体或附件保存\/校验失败/);
+    assert.match(explain2, /\[redacted-path\]/);
+    for (const forbidden of ['alice_private', 'bob_private', 'secret_file.blob', 'private_img.png']) {
+      assert.equal(explain2.includes(forbidden), false, `failureExplanation must not leak ${forbidden}`);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+await test('w010-archive-failed-oversize-retains-safeDetail-and-oversize-explanation', async () => {
+  const root = fs.mkdtempSync(join(tmpdir(), 'weave-w010-over-'));
+  try {
+    const diagRoot = join(root, 'diag');
+    const archiveRoot = join(root, 'archive');
+    const diagnostics = new FailureDiagnostics(diagRoot);
+    const archive = new CompactionArchive({ root: archiveRoot, maxDecompressedBytes: 512 });
+
+    const written = await archive.writeSpan({
+      sessionId: 'sess-oversize',
+      compactionId: 'cmp-over-1',
+      entries: [{ seq: 1, type: 'user/message', role: 'user', text: 'oversize_payload '.repeat(120) }],
+    });
+    assert.equal(written, null);
+    const err = attachArchiveWriteFailure(
+      { archive },
+      'sess-oversize',
+      'cmp-over-1',
+      Object.assign(new Error('compaction: archiving the shadowed span failed; refusing to replace it on the surface'), {
+        code: 'ARCHIVE_FAILED',
+      }),
+    );
+    assert.equal(err.archiveOversize, true);
+    assert.equal(err.archiveFailureStage, 'oversize');
+
+    const receipt = await diagnostics.capture({ id: 'sess-oversize' }, err, {
+      trigger: 'manual',
+      commandId: 'cmd-over-1',
+    });
+    const json = JSON.parse(fs.readFileSync(receipt.path, 'utf8'));
+    assert.equal(json.errors[0].code, 'ARCHIVE_FAILED');
+    assert.equal(json.errors[0].archiveOversize, true);
+    assert.equal(json.errors[0].archiveFailureStage, 'oversize');
+    assert.equal(json.errors[1].code, 'ARCHIVE_OVERSIZE');
+    assert.ok(typeof json.errors[1].safeDetail === 'string' && json.errors[1].safeDetail.includes('exceeds maxDecompressedBytes'));
+    assert.ok(Number.isSafeInteger(json.errors[0].estimatedBytes) && json.errors[0].estimatedBytes > 512);
+    assert.equal(json.errors[0].maxBytes, 512);
+
+    const explain = failureExplanation(err);
+    assert.match(explain, /单跨度序列化体积超出本地归档上限/);
+    assert.match(explain, /ARCHIVE_FAILED/);
+    assert.match(explain, /512/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
