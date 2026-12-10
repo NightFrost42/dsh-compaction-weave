@@ -1,5 +1,16 @@
 # 更新记录
 
+## [0.8.10] - 2026-12-10
+
+- **区分 `partialCommit: true` 分段提交与彻底失败提示文案（[#56](https://github.com/NightFrost42/dsh-compaction-weave/issues/56)；[failure-diagnostics.js](lib/failure-diagnostics.js)）**：
+  - 在 [`failureExplanation`](lib/failure-diagnostics.js) 的 `commit`/`persistence` 分支中，当非 `RECOVERY_REQUIRED` 且满足 `partialCommit === true && committedChunks > 0 && retryable !== false` 时，改为返回中性的分段完成进度提示（明确列出已安全提交段数、剩余条数、本次中断原因码，以及点击「继续压缩」、执行 `/compact resume` 或发送下一条消息自动续压）；命中 `RECOVERY_REQUIRED` 或 `committedChunks <= 0` 时继续保留严格报错 `压缩未能正常提交或保存（${code}）...`，与 `ManualCompactionError` / `command-compact.js` 契约完全兼容。
+- **保留并脱敏 `ARCHIVE_FAILED` 底层原因与 `safeDetail`（[history.js](lib/history.js)、[shared.js](lib/engine/shared.js)、[span-commit.js](lib/engine/span-commit.js)、[parallel-fold.js](lib/engine/parallel-fold.js)、[migration.js](lib/engine/migration.js)、[failure-diagnostics.js](lib/failure-diagnostics.js)）**：
+  - 在 [`CompactionArchive`](lib/history.js) 新增有界 `_lastWriteFailures`（上限 64 条）与 `consumeLastWriteFailure(sessionId, compactionId)`，保持 `writeSpan` 对非中止错误返回 `string | null` 契约不变，同时记录 `ARCHIVE_OVERSIZE`（`archiveFailureStage: 'oversize'`）以及 `preserveAttachments`（`'attachments'`）/ 写盘（`'write'`）原始错误，并通过 [`attachArchiveWriteFailure`](lib/engine/shared.js) 在三处 `ARCHIVE_FAILED` 抛错入口挂回 `cause` 与受控元数据（保留 `span-commit.js` 字面量 `error.code = 'ARCHIVE_FAILED'` 守卫）；
+  - 在 [`sanitizeUnknownDetail`](lib/failure-diagnostics.js) 加固 Windows / UNC / POSIX 绝对路径（含非 ASCII 路径段）脱敏为 `[redacted-path]`，将 `ARCHIVE_FAILED` / `ARCHIVE_OVERSIZE` 纳入 `SAFE_DETAIL_ERROR_CODES` 并放行 `ARCHIVE_FAILED` 因果链下已脱敏文件系统错误 `safeDetail` 与 `archiveFailureStage` 枚举，升级 `failureExplanation` 清晰区分附件失败、单跨度超限与磁盘写入/校验错误；
+  - 在 [v082-slots-and-issues-46-48.mjs](test/v082-slots-and-issues-46-48.mjs) 新增 3 项专项回归用例 `w010-partial-commit-explanation-is-neutral-and-preserves-strict-failures`、`w010-archive-failed-attachments-retains-redacted-safeDetail-and-stage` 与 `w010-archive-failed-oversize-retains-safeDetail-and-oversize-explanation`。
+- **工程验证与三版本宿主基线（`npm run check` / `npm test` / `npm run test:host`）**：
+  - `npm run check`（`405` 源文件 / `93` 非客户端 ESM 模块 `0` 环 DAG / bundle SHA-256 同步）、`npm test`（**`131` 套、`1,810` 项通过，0 失败**）与真实 DSH **`0.2.2-rc.1`、`0.2.2-rc.5`、`0.2.3-alpha.4`** 三套宿主运行时 `npm run test:host`（均达成 **`140` 套、`1,945` 项通过，0 失败**）全部通过；打包与 npm / GitHub Release 分发由 [release.yml](.github/workflows/release.yml) 在 `v0.8.10` 标签自动执行校验与发布。
+
 ## [0.8.9] - 2026-12-10
 
 - **修复真实 1M 窗口超大请求体遭遇传输层 `TRANSPORT`/`STREAM_ERROR` 秒断时原地重试死撞整包的问题（[#56](https://github.com/NightFrost42/dsh-compaction-weave/issues/56)；[routing-budget.js](lib/engine/routing-budget.js)、[span-commit.js](lib/engine/span-commit.js)、[parallel-fold.js](lib/engine/parallel-fold.js)、[fallback-guards.js](lib/engine/fallback-guards.js)）**：
