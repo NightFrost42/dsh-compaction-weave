@@ -1,5 +1,9 @@
 # 更新记录
 
+## [Unreleased]
+
+- **仅在当前会话磁盘仍有可验证原文时，恢复旧检查点引用中的空正文**：首屏加速等宿主缓存可能只保留消息外壳，即使磁盘仍有原文，压缩也会报 `MEMORY_SOURCE_UNAVAILABLE` / `sha_mismatch`。仅对空文本且带 v2 原文哈希的正常用户消息，从宿主报告的当前 JSONL 日志限量只读回查，校验会话、事件身份和既有 SHA-256；非空但不匹配的文本、被截断的原始日志和其他来源仍按原逻辑拒绝。不会改写原会话、重算历史哈希或修复会话激活。
+
 ## [0.8.10] - 2026-12-10
 
 - **区分 `partialCommit: true` 分段提交与彻底失败提示文案（[#56](https://github.com/NightFrost42/dsh-compaction-weave/issues/56)；[failure-diagnostics.js](lib/failure-diagnostics.js)）**：
