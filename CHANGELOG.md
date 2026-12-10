@@ -2,7 +2,20 @@
 
 ## [Unreleased]
 
-- **仅在当前会话磁盘仍有可验证原文时，恢复旧检查点引用中的空正文**：首屏加速等宿主缓存可能只保留消息外壳，即使磁盘仍有原文，压缩也会报 `MEMORY_SOURCE_UNAVAILABLE` / `sha_mismatch`。仅对空文本且带 v2 原文哈希的正常用户消息，从宿主报告的当前 JSONL 日志限量只读回查，校验会话、事件身份和既有 SHA-256；非空但不匹配的文本、被截断的原始日志和其他来源仍按原逻辑拒绝。不会改写原会话、重算历史哈希或修复会话激活。
+## [0.8.11] - 2026-12-10
+
+- **仅在当前会话磁盘仍有可验证原文时恢复旧检查点引用中的空正文并加固读流与多模态块边界（PR [#57](https://github.com/NightFrost42/dsh-compaction-weave/pull/57)，感谢 `@qqGit-0528` 贡献基础恢复方案；[checkpoint-source.js](lib/checkpoint-source.js)、[checkpoint-source-recovery.mjs](test/checkpoint-source-recovery.mjs)）**：
+  - 对首屏加速等宿主缓存仅保留空正文外壳但带 v2 原文哈希的正常用户消息，从宿主报告的当前标准 JSONL 日志只读回查并严格校验会话身份、事件元数据与既有 SHA-256（不改写原会话、不重算历史哈希，非空不匹配或被截断日志仍按原逻辑拒绝）；
+  - 合入三项稳定性与兼容巩固：改用顺序 `handle.read(...)` 分段扫描（并在 `.zstd` 路径按 `decompressor.bytesWritten` 步进解码多帧拼接流且先 await `close` 再执行 `handle.close()`），彻底消除提前退出时的文件句柄关闭竞争与 Node 24 多帧 zstd 截断；将物理读取上限 `MAX_COMPRESSED_BYTES`（`64 MiB`）与解压扫描上限 `MAX_DECOMPRESSED_BYTES`（`256 MiB`）解耦；在 [`deriveCheckpointSourceMessage`](lib/checkpoint-source.js) 中仅按序替换 `type === 'text'` 槽位，原样保留 `image`/`file` 等非文本内容块。
+- **第三方自带独立压缩引擎预设免于对话状态栏「压缩引擎未挂载」误报（[#58](https://github.com/NightFrost42/dsh-compaction-weave/issues/58) 方案 A，感谢 `@JudgeZhao` 反馈；[index.js](lib/index.js)、[client.js](lib/client.js)、[v070-compat-31-28-alpha2.mjs](test/v070-compat-31-28-alpha2.mjs)、[track-a-coverage-scope-and-ux.mjs](test/track-a-coverage-scope-and-ux.mjs)）**：
+  - 在 [index.js](lib/index.js) 新增 [`hasNonOfficialCompactionEngine`](lib/index.js)，并在 `onInternalConfig` 短路 `matched === 0` 之前识别仅启用非官方、非 `billion-context` 自建压缩引擎的第三方预设（如 `dsh-claude-preset/compaction`），将其写入有界集合 `presetOwnedEngines`（并在重载切回官方引擎或启用 `billion-context` 时自动清除）；
+  - 抽取共享 `resolveSessionPreset` 与 `presetMatches` 统一 `getEngineForSession` 与 `compactionStatus` 的预设归属解析，并在 `compactionStatus` 导出 `engineInactiveReason`（`null | 'preset-owns-engine' | 'not-mounted'`）；[client.js](lib/client.js) 仅在对话状态栏抑制 `'preset-owns-engine'` 误导重启横幅，继续严守 `'not-mounted'` 提示、设置页全局告警与 `billion-context` 冲突告警。
+- **修复含图会话在非视觉路由 / DSH 本地校验下触发 `UNSUPPORTED_CONTENT` 失败（[summary-budget.js](lib/summary-budget.js)、[summary.js](lib/summary.js)、[image-budget.js](lib/image-budget.js)、[span-commit.js](lib/engine/span-commit.js)、[parallel-fold.js](lib/engine/parallel-fold.js)、[continuation.js](lib/continuation.js)、[session-memory.js](lib/session-memory.js)、[failure-diagnostics.js](lib/failure-diagnostics.js)、[multimodal-guard.mjs](test/multimodal-guard.mjs)）**：
+  - 在 [`resolveSummaryCapacity`](lib/summary-budget.js) 与 [`summarizeWithTarget`](lib/summary.js) 读取 `resolveModelInfo` 返回的 `inputModalities` / `input` 提取 `supportsImageInput`（`true | false | null`）；当目标明确为纯文本路由（`supportsImageInput === false`）时前置传 `stripImagesForSummary: true`，仅在摘要请求内存副本中把 `image` 块替换为文本占位，做到 0 次无效失败尝试并原样保留原会话与归档原图；
+  - 在 [`image-budget.js`](lib/image-budget.js) 新增 [`isUnsupportedImageInputError`](lib/image-budget.js)（严格排除 `meter.js` 的 `cannot contain image output` 输出违规红线与 `billion-context` `413` 红线），在 [`summarizeWithChain`](lib/summary.js) 为未知模态首次含图报错原地优先插队剥图重试 1 次（并在 `rescueOptions` 与 `if (retryable)` 两处 `attempts.push(...)` 粘性透传 `stripImagesForSummary: true` 防止后续 `EMPTY_SUMMARY`/`TRANSPORT` 重试退回含图请求），同步扩充 [`span-commit.js`](lib/engine/span-commit.js)、[`parallel-fold.js`](lib/engine/parallel-fold.js)、[`continuation.js`](lib/continuation.js) 与 [`session-memory.js`](lib/session-memory.js) 保护；
+  - 在 [`failureExplanation`](lib/failure-diagnostics.js) 与 `SAFE_DETAIL_ERROR_CODES` 补齐 `UNSUPPORTED_CONTENT` 中文诊断说明，精准区分摘要模型违规输出图片（`cannot contain image output`）与摘要请求输入内容/图像模态不受支持两类故障。
+- **工程验证与三版本宿主基线（`npm run check` / `npm test` / `npm run test:host`）**：
+  - `npm run check`（`407` 源文件 / `94` 非客户端 ESM 模块 `0` 环 DAG / bundle SHA-256 同步）、`npm test`（**`131` 套、`1,846` 项通过，0 失败**）与真实 DSH **`0.2.2-rc.1`、`0.2.2-rc.5`、`0.2.3-alpha.4`** 三套宿主运行时 `npm run test:host`（均达成 **`140` 套、`1,982` 项通过，0 失败**）全部通过；打包与 npm / GitHub Release 分发由 [release.yml](.github/workflows/release.yml) 在 `v0.8.11` 标签自动执行校验与发布。
 
 ## [0.8.10] - 2026-12-10
 

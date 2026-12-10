@@ -4,7 +4,7 @@
 
 ## Environment
 
-Use Node.js 24.9+ and npm. The plugin declares DSH compatibility as `>=0.2.2-rc.1 <1.0.0-0` (`0.2.x–0.x`); host integration uses runtime dependencies from a verified DSH host release (`0.2.2-rc.1`, `0.2.2-rc.2`, `0.2.2-rc.3`, or `0.2.3-alpha.2`). The plugin uses JavaScript ES modules (`94` source files, zero external runtime dependencies), and builds self-contained single-file HMR entry bundles (`lib/bundle-index.mjs`, `lib/bundle-engine.mjs`) via `scripts/build-bundles.mjs` to eliminate in-place Plugin Manager reload races.
+Use Node.js 24.9+ and npm. The plugin declares DSH compatibility as `>=0.2.2-rc.1 <1.0.0-0` (`0.2.x–0.x`); host integration uses runtime dependencies from a verified DSH host release (`0.2.2-rc.1`, `0.2.2-rc.2`, `0.2.2-rc.3`, or `0.2.3-alpha.2`). The plugin uses JavaScript ES modules (`95` source files, zero external runtime dependencies), and builds self-contained single-file HMR entry bundles (`lib/bundle-index.mjs`, `lib/bundle-engine.mjs`) via `scripts/build-bundles.mjs` to eliminate in-place Plugin Manager reload races.
 
 ```bash
 npm run build:bundles
@@ -17,7 +17,7 @@ npm run pack:release
 
 `npm test` discovers suites in `test/` and runs them in separate processes with temporary `DSH_HOME` directories (retired prose-regex specs live in `test/archived-regex/` outside default runs). Each suite has a timeout. Logs and summaries are saved under `.local/test-results/`.
 
-`npm run check` validates syntax, JSON, package exports, documentation links, versioned installation examples, sensitive-content patterns in release sources, **SHA-256 parity between `lib/bundle-*.mjs` and `lib/*.js` sources**, and the **0-cycle ESM DAG** across all non-client `lib/` modules (`93` modules).
+`npm run check` validates syntax, JSON, package exports, documentation links, versioned installation examples, sensitive-content patterns in release sources, **SHA-256 parity between `lib/bundle-*.mjs` and `lib/*.js` sources**, and the **0-cycle ESM DAG** across all non-client `lib/` modules (`94` modules).
 
 > External accounting or audit plugins reading session transcripts should subscribe to `surface` replacement updates (`surfaceOp: replace`) rather than assuming append-only JSONL parity; see [Architecture](architecture.md#entry-points--single-file-self-contained-artifacts).
 
@@ -99,7 +99,7 @@ Final dispositions from the `v0.7.0` observation pool through `v0.8.0` and `v0.8
 5. If publishing to npm manually from a local machine, publish the verified tarball (keep the leading `./` on npm 11+ so relative tarball paths are not parsed as GitHub `owner/repo` shorthand):
 
 ```bash
-npm publish ./dist/dsh-compaction-weave-0.8.10.tgz --tag latest --access public
+npm publish ./dist/dsh-compaction-weave-0.8.11.tgz --tag latest --access public
 ```
 
 Stable releases publish under the `latest` npm tag (prereleases honor `publishConfig.tag` such as `next` or `hotfix`).
