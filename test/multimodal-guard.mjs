@@ -1337,6 +1337,52 @@ await test('w011b-parallel-fold-continuation-and-session-memory-unsupported-imag
   });
   assert.equal(builtNoImg.imagesStripped, true);
   assert.equal(inspectMessagesImages(builtNoImg.messages).imageCount, 0);
+
+  // 5. Stripped state persists across subsequent retryable failures (UNSUPPORTED_CONTENT -> EMPTY_SUMMARY/TRANSPORT -> success)
+  for (const [retryLabel, secondErr] of [
+    ['empty-summary', Object.assign(new Error('empty summary'), { code: 'EMPTY_SUMMARY' })],
+    ['transport', Object.assign(new Error('socket hang up'), { code: 'TRANSPORT' })],
+  ]) {
+    const seqCalls = [];
+    const seqRes = await summarizeWithChain({
+      ctx: {
+        llm: {
+          async resolveModelInfo() {
+            return { contextWindow: 128000, defaultMaxTokens: 4096 };
+          },
+          async *stream(req) {
+            const imgs = inspectMessagesImages(req.messages).imageCount;
+            seqCalls.push(imgs);
+            if (seqCalls.length === 1) {
+              throw Object.assign(new Error('Model does not support image input'), { code: 'UNSUPPORTED_CONTENT' });
+            }
+            if (seqCalls.length === 2) {
+              assert.equal(imgs, 0, `${retryLabel}: 2nd attempt must stay stripped`);
+              throw secondErr;
+            }
+            assert.equal(imgs, 0, `${retryLabel}: 3rd attempt must retain stripImagesForSummary`);
+            yield { type: 'text-delta', text: makeSummary(`Recovered after ${retryLabel}.`) };
+            yield { type: 'finish', kind: 'stop', usage: { inputTokens: 60, outputTokens: 30 } };
+          },
+        },
+      },
+      agent: { options: { provider: 'p', model: 'm' } },
+      input: imgInput,
+      chain: { targets: [{ provider: 'p', model: 'm', source: 'model' }], source: 'test' },
+      options: {
+        maxTokens: 2048,
+        timeoutMs: 5000,
+        retryCount: 2,
+        retryDelayMs: 0,
+        language: 'en',
+        singleTarget: true,
+        validate: () => ({ ok: true }),
+      },
+      signal: new AbortController().signal,
+    });
+    assert.ok(seqRes.rawText);
+    assert.deepEqual(seqCalls, [1, 0, 0], `${retryLabel}: expected [1, 0, 0] images across retries`);
+  }
 });
 
 const passed = results.filter((r) => r.pass).length;
