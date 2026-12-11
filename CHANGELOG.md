@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.8.12] - 2026-12-11
+
+- **支持多段 Prompt `[section]` 作用域边界与分号短禁令提取并补严防误报守卫（PR [#59](https://github.com/NightFrost42/dsh-compaction-weave/pull/59)，感谢 `@a1286743184` 贡献基础方案；[clauses.js](lib/audit/clauses.js)、[polarity.js](lib/audit/polarity.js)、[memory-policy.js](lib/memory-policy.js)、[scoped-constraint-extraction.mjs](test/scoped-constraint-extraction.mjs)）**：
+  - 保留分章节/分条目 Prompt 中按章节隔离的 `[section]` 作用域边界与分号分隔短禁令提取，避免跨节授权与「第一部分直接改、第三部分不要改」等混合指令触发假极性反转或自相矛盾阻断；
+  - 合入三项巩固收紧：将 [`extractConstraintLines`](lib/audit/clauses.js) 与 [`sourceConstraintEvidence`](lib/audit/clauses.js) 的 `[section]` 前缀默认保持按需开启（仅 [`memoryRequirements`](lib/memory-policy.js) 等显式传参 `includeSectionScope: true` 时启用）；在 [`summaryPreservesProhibition`](lib/audit/polarity.js) 中要求用于认定保留禁令的否定子句本身在非空 `sectionTokens` 下命中对应章节词元；在 [`hasExplicitShortProhibitionFlip`](lib/audit/polarity.js) 中对携带 `GLOBAL_ESCALATION_RE` 全局放开措辞（如 `全局允许`、`一律`、`所有`、`globally`、`all sections` 等，并以前瞻排除 `全局分段控制器` 等界面名词）的肯定翻案保持拦截。
+- **修复 `lib/disk-liveness.js` 检查误报（方案 A；[disk-liveness.js](lib/disk-liveness.js)、[disk-liveness-and-efficiency.mjs](test/disk-liveness-and-efficiency.mjs)、[file-reinject.mjs](test/file-reinject.mjs)）**：
+  - 过滤含 `…`（`\u2026`）或 `...` 截断路径及边界字符（[`hasEllipsisBoundary`](lib/disk-liveness.js)、[`cleanCandidateToken`](lib/disk-liveness.js)），避免摘要省略片段被误判为真实工作区路径；
+  - 过滤 `BACKTICK_REL_PATH_RE` 中含空白、引号或 shell 参数/命令操作符（如 `` `cmd.exe /c xxx.bat` ``、`` `node scripts/test.mjs --host` ``、`` `a/b.sh && c/d.bat` ``）的命令行字符串；
+  - 补充 [`extractToolCallCandidates`](lib/disk-liveness.js) 按事件序列对齐 `working-directory/change` 根目录锚定工具调用路径参数，并限制未命中绝对路径、`archivedFiles`、`Archived files:` 或工具调用实录的摘要正文反引号相对路径在单根与多根工作区下均仅记入已存在/修改状态，不再误报为工作区缺失（同步更新 [`renderDiskLivenessNotice`](lib/disk-liveness.js) 作用域说明）。
+- **工程验证与本地宿主基线（`npm run check` / `npm test` / `npm run test:host` / `npm run pack:release`）**：
+  - `npm run check`（`408` 源文件 / `94` 非客户端 ESM 模块 `0` 环 DAG / 单文件 bundle SHA-256 同步）、`npm test`（**`133` 套、`1,859` 项通过，0 失败**）、真实 DSH **`0.2.2-rc.5` 与 `0.2.3-alpha.4`** 两套本地宿主运行时 `npm run test:host`（均达成 **`142` 套、`1,995` 项通过，0 失败**）及 `npm run pack:release` 本地发版打包校验全部通过；DSH `0.2.2-rc.1` 因本机沙箱目录访问权限限制未在本地重跑，交由 GitHub Actions CI（[ci.yml](.github/workflows/ci.yml) / [release.yml](.github/workflows/release.yml)）在跨平台矩阵中自动覆盖。
+
 ## [0.8.11] - 2026-12-10
 
 - **仅在当前会话磁盘仍有可验证原文时恢复旧检查点引用中的空正文并加固读流与多模态块边界（PR [#57](https://github.com/NightFrost42/dsh-compaction-weave/pull/57)，感谢 `@qqGit-0528` 贡献基础恢复方案；[checkpoint-source.js](lib/checkpoint-source.js)、[checkpoint-source-recovery.mjs](test/checkpoint-source-recovery.mjs)）**：

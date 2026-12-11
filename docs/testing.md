@@ -107,16 +107,16 @@
 
 ---
 
-## 0.8.11 工程测试基线（2026-12-10）
+## 0.8.12 工程测试基线（2026-12-11）
 
-在 Windows / Node.js `v24.19.0` 环境下（对应 `v0.8.11` 合并收口版本）：
+在 Windows / Node.js `v24.19.0` 环境下（对应 `v0.8.12` 合并收口版本）：
 
 | 验证维度 | 范围与条件 | 结果 | 数据记录 |
 | --- | --- | --- | --- |
-| **静态与拓扑校验 (`npm run check`)** | `407` 个发布源文件、`package.json` `0.8.11`、Markdown 相对链接/图片、个人路径检查、单文件 bundle SHA-256 同步 | **94 个非客户端 ESM 模块 `0` 环 DAG 全部通过** | [../scripts/check.mjs](../scripts/check.mjs) |
-| **全量离线单元测试 (`npm test`)** | 独立进程 + 隔离临时 `DSH_HOME`（旧散文正则测试归档至 [`test/archived-regex/`](../test/archived-regex/README.md)） | **131 套、1,846 项用例全部通过，0 失败** | [test-results.json](test-results.json)、[../test/v081-w2b-manual-retain-and-index-order.mjs](../test/v081-w2b-manual-retain-and-index-order.mjs) |
-| **真实 DSH 宿主集成测试 (`npm run test:host`)** | `--host-modules` 实测 DSH 宿主运行时（`0.2.2-rc.1`、`0.2.2-rc.5` 与 `0.2.3-alpha.4` 三版本） | **9 套宿主集成套件连同离线共 140 套、1,982 项用例三版本全绿，0 失败** | [test-results.json](test-results.json)、[../.github/workflows/ci.yml](../.github/workflows/ci.yml) |
-| **自动发布打包校验 (`release.yml`)** | `v0.8.11` 标签触发 GitHub Actions 执行 `npm run pack:release`、双端矩阵测试与发布 | **由 CI 自动构建校验并分发** | [../.github/workflows/release.yml](../.github/workflows/release.yml) |
+| **静态与拓扑校验 (`npm run check`)** | `408` 个发布源文件、`package.json` `0.8.12`、Markdown 相对链接/图片、个人路径检查、单文件 bundle SHA-256 同步 | **94 个非客户端 ESM 模块 `0` 环 DAG 全部通过** | [../scripts/check.mjs](../scripts/check.mjs) |
+| **全量离线单元测试 (`npm test`)** | 独立进程 + 隔离临时 `DSH_HOME`（旧散文正则测试归档至 [`test/archived-regex/`](../test/archived-regex/README.md)） | **133 套、1,859 项用例全部通过，0 失败** | [test-results.json](test-results.json)、[../test/v081-w2b-manual-retain-and-index-order.mjs](../test/v081-w2b-manual-retain-and-index-order.mjs) |
+| **真实 DSH 宿主集成测试 (`npm run test:host`)** | `--host-modules` 实测本地 DSH 宿主运行时（`0.2.2-rc.5` 与 `0.2.3-alpha.4` 两版本；`0.2.2-rc.1` 留待 GitHub Actions CI 覆盖） | **9 套宿主集成套件连同离线共 142 套、1,995 项用例两版本全绿，0 失败** | [test-results.json](test-results.json)、[../.github/workflows/ci.yml](../.github/workflows/ci.yml) |
+| **本地打包与自动发布校验 (`pack:release` / `release.yml`)** | 本地 `npm run pack:release` 与 `v0.8.12` 标签 GitHub Actions CI 矩阵构建发布 | **本地打包校验通过（`216` 运行文件 / `408` 源文件），远端由 CI 自动分发** | [../.github/workflows/release.yml](../.github/workflows/release.yml) |
 
 ---
 

@@ -107,16 +107,16 @@ Completed full same-harness dual-regime evaluation on [**agent-compaction-bench*
 
 ---
 
-## 0.8.11 Engineering Test Baseline (2026-12-10)
+## 0.8.12 Engineering Test Baseline (2026-12-11)
 
-Under Windows / Node.js `v24.19.0` (`v0.8.11` release):
+Under Windows / Node.js `v24.19.0` (`v0.8.12` release):
 
 | Verification gate | Scope & conditions | Result | Reference |
 | --- | --- | --- | --- |
-| **Static & DAG topology (`npm run check`)** | `407` release files, package `0.8.11`, relative links/images, personal-path gate, bundle SHA-256 sync | **94 non-client ESM modules, 0 cycles passed** | [../../scripts/check.mjs](../../scripts/check.mjs) |
-| **Offline unit suites (`npm test`)** | Separate child processes + isolated temp `DSH_HOME` (legacy prose regex specs archived in [`test/archived-regex/`](../../test/archived-regex/README.md)) | **131 suites, 1,846 checks passed, 0 failures** | [../test-results.json](../test-results.json), [../../test/v081-w2b-manual-retain-and-index-order.mjs](../../test/v081-w2b-manual-retain-and-index-order.mjs) |
-| **Real DSH host integration (`npm run test:host`)** | `--host-modules` against DSH host runtimes (`0.2.2-rc.1`, `0.2.2-rc.5`, and `0.2.3-alpha.4`) | **9 host suites + 131 offline = 140 suites, 1,982 checks passed across all 3 hosts, 0 failures** | [../test-results.json](../test-results.json), [../../.github/workflows/ci.yml](../../.github/workflows/ci.yml) |
-| **Automated release packaging (`release.yml`)** | Triggered on `v0.8.11` tag (`npm run pack:release`, OS/host matrix, OIDC publish) | **Verified & published by GitHub Actions** | [../../.github/workflows/release.yml](../../.github/workflows/release.yml) |
+| **Static & DAG topology (`npm run check`)** | `408` release files, package `0.8.12`, relative links/images, personal-path gate, bundle SHA-256 sync | **94 non-client ESM modules, 0 cycles passed** | [../../scripts/check.mjs](../../scripts/check.mjs) |
+| **Offline unit suites (`npm test`)** | Separate child processes + isolated temp `DSH_HOME` (legacy prose regex specs archived in [`test/archived-regex/`](../../test/archived-regex/README.md)) | **133 suites, 1,859 checks passed, 0 failures** | [../test-results.json](../test-results.json), [../../test/v081-w2b-manual-retain-and-index-order.mjs](../../test/v081-w2b-manual-retain-and-index-order.mjs) |
+| **Real DSH host integration (`npm run test:host`)** | `--host-modules` against local DSH host runtimes (`0.2.2-rc.5` and `0.2.3-alpha.4`; `0.2.2-rc.1` deferred to GitHub Actions CI) | **9 host suites + 133 offline = 142 suites, 1,995 checks passed across both hosts, 0 failures** | [../test-results.json](../test-results.json), [../../.github/workflows/ci.yml](../../.github/workflows/ci.yml) |
+| **Packaging & automated CI release (`pack:release` / `release.yml`)** | Local `npm run pack:release` plus `v0.8.12` tag matrix build & publish in GitHub Actions | **Local tarball verification passed (`216` runtime / `408` source files); CI handles release distribution** | [../../.github/workflows/release.yml](../../.github/workflows/release.yml) |
 
 ---
 
