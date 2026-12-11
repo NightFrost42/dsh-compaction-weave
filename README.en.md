@@ -55,33 +55,33 @@ When context reaches the trigger threshold, resumes after idle time, or receives
 > - **Mixed-engine issues are not accepted**: Any error, broken `/compact` command, or context anomaly caused by enabling multiple compaction plugins together, failing to **fully restart DSH** to clear leftover in-memory hooks and local proxy listeners, or mixing Weave with a third-party preset's built-in compaction engine will not be accepted.
 > - Existing legacy sessions can be backed up and safely converted afterwards via `/compact migrate` after switching back to single-engine Weave and restarting DSH.
 
-Supports **DeepSeek Harness `>=0.2.2-rc.1 <1.0.0-0`** (verified across multiple host releases and Desktop RPC setups on **Node.js 24.9+**). Stable releases are published to **[npm (`latest`)](https://www.npmjs.com/package/dsh-compaction-weave)** and [GitHub Releases](https://github.com/NightFrost42/dsh-compaction-weave/releases/latest): installing `dsh-compaction-weave` from npm is recommended, while manual installs via `dsh-compaction-weave.tgz` (versionless latest asset) or `dsh-compaction-weave-0.8.14.tgz` are also supported.
+Supports **DeepSeek Harness `>=0.2.2-rc.1 <1.0.0-0`** (verified across multiple host releases and Desktop RPC setups on **Node.js 24.9+**). Stable releases are published to **[npm (`latest`)](https://www.npmjs.com/package/dsh-compaction-weave)** and [GitHub Releases](https://github.com/NightFrost42/dsh-compaction-weave/releases/latest): installing `dsh-compaction-weave` from npm is recommended, while manual installs via `dsh-compaction-weave.tgz` (versionless latest asset) or `dsh-compaction-weave-0.8.15.tgz` are also supported.
 
-> **Upgrade notice (`0.7.0 / 0.7.1` -> `0.8.14`)**: If an in-place update fails in Plugin Manager, disable and uninstall the older Weave version -> fully restart DSH -> install `0.8.14`. Starting in `0.7.2`, Weave ships self-contained single-file runtime bundles (`bundle-index.mjs` / `bundle-engine.mjs`) to prevent HMR submodule cache mismatches on future in-place upgrades.
+> **Upgrade notice (`0.7.0 / 0.7.1` -> `0.8.15`)**: If an in-place update fails in Plugin Manager, disable and uninstall the older Weave version -> fully restart DSH -> install `0.8.15`. Starting in `0.7.2`, Weave ships self-contained single-file runtime bundles (`bundle-index.mjs` / `bundle-engine.mjs`) to prevent HMR submodule cache mismatches on future in-place upgrades.
 
 ### Desktop
 
-- **Install from npm / plugin market (recommended for automatic updates)**: install `dsh-compaction-weave` via `dsh-market` (or enter pinned `dsh-compaction-weave@0.8.14` under **Plugins → Add plugin**) to track the release channel.
+- **Install from npm / plugin market (recommended for automatic updates)**: install `dsh-compaction-weave` via `dsh-market` (or enter pinned `dsh-compaction-weave@0.8.15` under **Plugins → Add plugin**) to track the release channel.
 - **Manual offline `.tgz` install / upgrade**:
-  1. Download `dsh-compaction-weave.tgz` or `dsh-compaction-weave-0.8.14.tgz` from [Releases](https://github.com/NightFrost42/dsh-compaction-weave/releases/latest).
+  1. Download `dsh-compaction-weave.tgz` or `dsh-compaction-weave-0.8.15.tgz` from [Releases](https://github.com/NightFrost42/dsh-compaction-weave/releases/latest).
   2. When upgrading, uninstall the old Weave version on the **Plugins** page first (your archives and settings in the isolated plugin storage stay intact); skip this on a fresh install.
-  3. Open **Plugins → Add plugin**, enter the absolute path to the archive (for example `C:/Downloads/dsh-compaction-weave-0.8.14.tgz`), install, and enable.
-  4. **Restart DSH**, and confirm the plugin version shows `0.8.14` on the plugin details page.
+  3. Open **Plugins → Add plugin**, enter the absolute path to the archive (for example `C:/Downloads/dsh-compaction-weave-0.8.15.tgz`), install, and enable.
+  4. **Restart DSH**, and confirm the plugin version shows `0.8.15` on the plugin details page.
 
-> **Important version-pinning notice (`minimumReleaseAge=1440` silent downgrade risk)**: DSH's built-in `pnpm` enforces a default 24-hour release cooldown (`minimumReleaseAge=1440`). Within 24 hours of a new release, running an unpinned install or update can silently resolve to an older version (e.g., installing `0.8.13` instead of `0.8.14`). Always pin the version explicitly (`dsh-compaction-weave@0.8.14`) and verify the installed version in Plugin Details after restarting DSH.
+> **Important version-pinning notice (`minimumReleaseAge=1440` silent downgrade risk)**: DSH's built-in `pnpm` enforces a default 24-hour release cooldown (`minimumReleaseAge=1440`). Within 24 hours of a new release, running an unpinned install or update can silently resolve to an older version (e.g., installing `0.8.14` instead of `0.8.15`). Always pin the version explicitly (`dsh-compaction-weave@0.8.15`) and verify the installed version in Plugin Details after restarting DSH.
 
 ### Command line
 
 Stop the target profile, then install or upgrade from npm with an explicit version pin (prevents silent fallback under `minimumReleaseAge=1440` and skips `allowBuilds`):
 
 ```bash
-dsh plugin --profile web add dsh-compaction-weave@0.8.14
+dsh plugin --profile web add dsh-compaction-weave@0.8.15
 ```
 
 For offline or manual tarball installation, pass a local `.tgz` path instead:
 
 ```bash
-dsh plugin --profile web add /absolute/path/dsh-compaction-weave-0.8.14.tgz
+dsh plugin --profile web add /absolute/path/dsh-compaction-weave-0.8.15.tgz
 ```
 
 Replace `web` with your command-line profile name and restart that profile afterwards. Desktop users should follow the plugin manager steps above.
@@ -128,7 +128,7 @@ Three hot-savable experience presets (**Balanced** with `jit` single pre-warm at
 
 ## Tests and verification
 
-`v0.8.14` passes all static topology checks (`408` release source files, `94` non-client ESM modules, `0`-cycle DAG) and **133 offline unit suites (`1,872` checks) + 9 DSH host integration suites (`142` suites / `2,008` total passing checks across local DSH `0.2.2-rc.5` and `0.2.3-alpha.4`)**; paired `--strict-window` (`high`) live evaluation was collected on `v0.8.1` (whose core compaction selection, thresholds, and Stage-1/2 control flow remain unchanged in `v0.8.14`) via [**agent-compaction-bench**](https://github.com/NightFrost42/agent-compaction-bench) (MIT; independently open-sourced and maintained by the same author [`NightFrost42`](https://github.com/NightFrost42), spun out from this repo's early `benchmarks/` scaffold) across **`full` small-window (15 suites / all 7 arms)** and **`long-100k` 100K long-horizon (12 suites / 70 concatenated chains / all 8 arms including `billion-context`)** with all `390 + 352` pre-report paired self-checks passing:
+`v0.8.15` passes all static topology checks (`409` release source files, `94` non-client ESM modules, `0`-cycle DAG) and **133 offline unit suites (`1,875` checks) + 10 DSH host integration suites (`143` suites / `2,012` total passing checks across local DSH `0.2.2-rc.5`, `0.2.3-alpha.4`, and `0.3.0-alpha.1`)**; paired `--strict-window` (`high`) live evaluation was collected on `v0.8.1` (whose core compaction selection, thresholds, and Stage-1/2 control flow remain unchanged in `v0.8.15`) via [**agent-compaction-bench**](https://github.com/NightFrost42/agent-compaction-bench) (MIT; independently open-sourced and maintained by the same author [`NightFrost42`](https://github.com/NightFrost42), spun out from this repo's early `benchmarks/` scaffold) across **`full` small-window (15 suites / all 7 arms)** and **`long-100k` 100K long-horizon (12 suites / 70 concatenated chains / all 8 arms including `billion-context`)** with all `390 + 352` pre-report paired self-checks passing:
 
 > **Benchmark Provenance & Fair-Evaluation / Zero-Tuning Guarantee (Author's Pledge · Independent Testing Welcome)**:
 > - **Harness & dataset provenance**: The evaluation harness ([**`https://github.com/NightFrost42/agent-compaction-bench`**](https://github.com/NightFrost42/agent-compaction-bench), MIT) is maintained separately by `NightFrost42` as a model-agnostic, subprocess-isolated suite. It fetches 13 external public benchmarks verbatim at runtime from official HuggingFace / GitHub sources (`LongMemEval`, `Complex-IF`, `Compact-Bench`, `Terminal-Bench`, `SWE-bench Verified`, `Multi-SWE-bench`, `SWE-bench Pro`, `AppWorld`, `tau2-bench`, `LoCoMo`, `Ornn8`, `OpenAI MRCR`, `MemoryAgentBench`) alongside 2 built-in synthetic calibrators (`P0`, `B04`); `B02` (`Complex-IF`) adds long audit-log padding + format checks and is excluded from the `Official-Only` column below. See [Testing](docs/en/testing.md#open-reproducible-benchmark-harness--upstream-dataset-provenance-agent-compaction-bench) for full upstream URLs, licenses, and reproduction commands.

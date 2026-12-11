@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.8.15] - 2026-12-12
+
+- **DSH `0.3.0-alpha.1` 兼容适配（游离/未注册会话状态防御回退 + `@deepseek-ai/dsh-session-persistence-sqlite` 默认持久化支持；[meter.js](lib/meter.js)、[index.js](lib/index.js)、[session-backup.js](lib/session-backup.js)、[summary.js](lib/summary.js)、[routing-budget.js](lib/engine/routing-budget.js)、[parallel-fold.js](lib/engine/parallel-fold.js)、[span-commit.js](lib/engine/span-commit.js)、[session-memory.js](lib/session-memory.js)、[cache-health.js](lib/cache-health.js)、[region.js](lib/region.js)、[failure-diagnostics.js](lib/failure-diagnostics.js)、[dsh-session-compat.mjs](test/helpers/dsh-session-compat.mjs)、[session-backup.mjs](test/session-backup.mjs)、[native-sqlite-compat.mjs](test/integration/native-sqlite-compat.mjs)）**：
+  - 在 [`lib/meter.js`](lib/meter.js) 新增 [`safeSessionRequestHeader`](lib/meter.js)（捕获 `SESSION_STATE_UNREGISTERED` 或 `TypeError(...getState...)` 后从 `session.seq` 倒序回扫至 `seq === 0` 提取最近一条 `request/header`，其余错误原样抛出）与 [`safeSessionToolHistory`](lib/meter.js)，全面接入全仓 `requestHeader()` / `toolHistory()` 调用点，规避 `@deepseek-ai/dsh-session-data` / `dsh-session-store` `getState` 在游离或未注册会话上的崩溃；
+  - 在 [`lib/index.js`](lib/index.js) `ctx.inject(['sessionPersistence', 'sessions'])` 精准识别 `SqliteSessionPersistence`（缺失 `findLog`/`persistBatch` 且具备 `compactStorage`/`markerPath`/`selected`），输出 `info` 级别跳过日志替代未知宿主 `warn` 警告，沿用宿主原生会话提交；
+  - 在 [`lib/session-backup.js`](lib/session-backup.js) 为 SQLite 会话提供经 SHA-256 与 `verifySessionBackup` 校验的 `sqlite-snapshot` 逻辑快照备份（`session-snapshot.jsonl.zstd`，支持 `reuseIdentical` 去重）以支撑 `/compact migrate`，并在 `restoreSessionBackup` 遇 `source.kind === 'sqlite-snapshot'` 时以结构化错误 `{ code: 'SQLITE_RESTORE_UNSUPPORTED', backupPath }` 安全拒绝覆写共用 SQLite 数据库（同时 100% 保留原有 JSONL 逐字节备份/还原语义）；
+  - 更新 [`test/helpers/dsh-session-compat.mjs`](test/helpers/dsh-session-compat.mjs) 为 `ArraySessionData` 绑定兼容 `SessionDataService`（`requestHeader`/`requestContext`/`toolHistory`），新增 [`test/integration/native-sqlite-compat.mjs`](test/integration/native-sqlite-compat.mjs) 实测真实 `@deepseek-ai/dsh-session-persistence-sqlite` 挂载、压缩、冷重开与快照备份/恢复拒绝流程。
+- **工程验证与多宿主基线（`npm run check` / `npm test` / `npm run test:host` / `npm run pack:release`）**：
+  - `npm run check`（`409` 源文件 / `94` 非客户端 ESM 模块 `0` 环 DAG / 单文件 bundle SHA-256 同步）、`npm test`（**`133` 套、`1,875` 项通过，0 失败**）、真实 DSH **`0.2.2-rc.5`、`0.2.3-alpha.4` 与 `0.3.0-alpha.1`** 三套本地宿主运行时 `npm run test:host`（均达成 **`143` 套、`2,012` 项通过，0 失败**）及 `npm run pack:release` 本地发版打包校验全部通过；DSH `0.2.2-rc.1` 交由 GitHub Actions CI（[ci.yml](.github/workflows/ci.yml) / [release.yml](.github/workflows/release.yml)）覆盖。
+
 ## [0.8.14] - 2026-12-11
 
 - **修复普通工具输出命中 `BILI_CORROBORATION_RE` 触发 `billion-context` 误报，并在迁移卡新增按会话持久化的「忽略」关闭开关（[#63](https://github.com/NightFrost42/dsh-compaction-weave/issues/63)，感谢 `@ykoneee` 反馈；[foreign-fold.js](lib/foreign-fold.js)、[client.js](lib/client.js)、[bili-migration-e2e.mjs](test/bili-migration-e2e.mjs)、[client-progress.mjs](test/client-progress.mjs)）**：
