@@ -2452,6 +2452,83 @@ await test('settings-ui-collapses-advanced-and-archive-groups-by-default-while-p
   }
 });
 
+await test('issue63-bili-dismiss-persists-per-session-survives-count-growth-and-isolates-sessions', async () => {
+  for (const language of ['zh', 'en']) {
+    const storeMap = new Map();
+    const fakeStorage = {
+      getItem: key => (storeMap.has(key) ? storeMap.get(key) : null),
+      setItem: (key, val) => { storeMap.set(key, String(val)); },
+    };
+    let biliToolCount = 2;
+    const handler = payload => {
+      if (payload.method === 'status') {
+        return {
+          active: false,
+          phase: 'idle',
+          bili: {
+            detected: true,
+            variant: 'ranxianglei-proxy-raw',
+            foldCount: 0,
+            biliToolCount,
+            canConvert: true,
+            hasOpenTurn: false,
+          },
+          backup: { count: 0, items: [] },
+        };
+      }
+      return { active: false, phase: 'idle' };
+    };
+
+    let h = mountProgressCard({ language, handler, localStorage: fakeStorage });
+    h.render({ sessionId: `sess-bili-a-${language}` });
+    let tree = await h.settle();
+
+    assert.ok(find(tree, n => n.props?.['data-bili-compat'] === 'detected'));
+    assert.ok(h.byAction(tree, 'bili-convert'));
+    const dismissBtn = h.byAction(tree, 'bili-dismiss');
+    assert.ok(dismissBtn, 'bili-dismiss button must render when showBiliRow is true');
+    assert.equal(textOf(dismissBtn), language === 'zh' ? '忽略' : 'Ignore');
+    assert.equal(
+      dismissBtn.props.title,
+      language === 'zh' ? '不是 billion-context 会话，本会话不再提示' : 'Not a billion-context session; dismiss for this session',
+    );
+
+    // Open convert confirm bar, then dismiss -> hides both bili banner and confirm state
+    h.byAction(tree, 'bili-convert').props.onClick();
+    tree = h.render();
+    assert.ok(find(tree, n => n.props?.['data-confirm'] === 'bili-convert'));
+
+    h.byAction(tree, 'bili-dismiss').props.onClick();
+    tree = h.render();
+    assert.equal(find(tree, n => n.props?.['data-bili-compat'] !== undefined), null);
+    assert.equal(h.byAction(tree, 'bili-convert'), null);
+    assert.equal(find(tree, n => n.props?.['data-confirm'] === 'bili-convert'), null);
+
+    const persisted = JSON.parse(storeMap.get('dsh-compaction-weave:dismissed-bili-sessions:v1'));
+    assert.equal(persisted[`sess-bili-a-${language}`], true);
+
+    // Different sessionId is NOT dismissed and still renders bili row
+    h.render({ sessionId: `sess-bili-b-${language}` });
+    tree = await h.settle();
+    assert.ok(find(tree, n => n.props?.['data-bili-compat'] === 'detected'));
+    assert.ok(h.byAction(tree, 'bili-dismiss'));
+
+    // Switching back to dismissed session AND increasing biliToolCount keeps banner hidden
+    biliToolCount = 5;
+    h.render({ sessionId: `sess-bili-a-${language}` });
+    tree = await h.settle();
+    assert.equal(find(tree, n => n.props?.['data-bili-compat'] !== undefined), null);
+    h.unmount();
+
+    // Fresh remount on dismissed session stays hidden
+    h = mountProgressCard({ language, handler, localStorage: fakeStorage });
+    h.render({ sessionId: `sess-bili-a-${language}` });
+    tree = await h.settle();
+    assert.equal(find(tree, n => n.props?.['data-bili-compat'] !== undefined), null);
+    h.unmount();
+  }
+});
+
 console.log(JSON.stringify({
   passed: results.filter(r => r.pass).length,
   failed: results.filter(r => !r.pass).length,
