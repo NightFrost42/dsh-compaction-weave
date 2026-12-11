@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **体验与文案打磨（[client.js](lib/client.js)、[command-compact.js](lib/command-compact.js)、[README.md](README.md)、[README.en.md](README.en.md)、[live-feedback-fixes.mjs](test/live-feedback-fixes.mjs)）**：在中英文 `billion-context` 兼容迁移确认提示与 README 迁移说明中补充转换及转完首轮建立全新前缀将触发一次全价无缓存输入（uncached input）的费用预期提醒；并将 `/compact backups` 列表中的备份体积格式化为人类可读 `B` / `KB` / `MB`、创建时间格式化为本地时间 `YYYY-MM-DD HH:mm:ss`（不可解析时平滑回退原值或 `unknown`）。
+
 ## [0.8.12] - 2026-12-11
 
 - **支持多段 Prompt `[section]` 作用域边界与分号短禁令提取并补严防误报守卫（PR [#59](https://github.com/NightFrost42/dsh-compaction-weave/pull/59)，感谢 `@a1286743184` 贡献基础方案；[clauses.js](lib/audit/clauses.js)、[polarity.js](lib/audit/polarity.js)、[memory-policy.js](lib/memory-policy.js)、[scoped-constraint-extraction.mjs](test/scoped-constraint-extraction.mjs)）**：

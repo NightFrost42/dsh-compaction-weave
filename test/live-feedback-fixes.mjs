@@ -1039,6 +1039,79 @@ await test('legacy-bili-backups-without-isBaseline-still-pin-earliest-baseline',
   }
 });
 
+// 8. /compact backups formats bytes (B/KB/MB/? B) and local YYYY-MM-DD HH:mm:ss timestamps cleanly
+await test('compact-backups-formats-human-sizes-and-local-timestamps', async () => {
+  const isoValid = '2026-12-11T04:05:06.000Z';
+  const expectedDate = new Date(isoValid);
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const expectedLocal = `${expectedDate.getFullYear()}-${pad2(expectedDate.getMonth() + 1)}-${pad2(expectedDate.getDate())} ${pad2(expectedDate.getHours())}:${pad2(expectedDate.getMinutes())}:${pad2(expectedDate.getSeconds())}`;
+
+  const mockEngine = {
+    backupStore: {
+      list: () => [
+        {
+          backupId: 'bkp-mb',
+          isBaseline: true,
+          createdAt: isoValid,
+          encoding: 'zstd',
+          bytes: 2_621_440,
+          surfaceNodeCount: 42,
+          reason: 'bili-migration',
+          present: true,
+          backupPath: '/backups/bkp-mb.zstd',
+        },
+        {
+          backupId: 'bkp-kb',
+          createdAt: 'not-a-timestamp',
+          encoding: 'zstd',
+          bytes: 1_536,
+          surfaceNodeCount: 10,
+          reason: 'manual',
+          present: true,
+          backupPath: '/backups/bkp-kb.zstd',
+        },
+        {
+          backupId: 'bkp-bytes',
+          createdAt: null,
+          encoding: 'none',
+          bytes: 512,
+          reason: 'manual',
+          present: false,
+          backupDir: '/backups/bkp-bytes',
+        },
+        {
+          backupId: 'bkp-unknown',
+          createdAt: '   ',
+          encoding: 'none',
+          bytes: null,
+          reason: 'manual',
+          present: true,
+          backupPath: '/backups/bkp-unknown',
+        },
+      ],
+      summarize: () => ({ originalBackupId: 'bkp-mb' }),
+      readPendingRestore: () => null,
+    },
+  };
+
+  const decorated = decorateCompactCommand(
+    { name: 'compact', async handler() { return { kind: 'success', text: 'ok' }; } },
+    mockEngine,
+  );
+  const out = await decorated.handler({
+    rawInput: '/compact backups',
+    agent: { session: { id: 'sess-fmt-test' } },
+    signal: new AbortController().signal,
+  });
+
+  assert.equal(out.kind, 'success');
+  assert.match(out.text, /共有 4 份/);
+  assert.ok(out.text.includes(`- bkp-mb [原始基线] | ${expectedLocal} | zstd | 2.50 MB | 42 节点 | bili-migration | 可用`), out.text);
+  assert.ok(out.text.includes('- bkp-kb | not-a-timestamp | zstd | 1.5 KB | 10 节点 | manual | 可用'), out.text);
+  assert.ok(out.text.includes('- bkp-bytes | unknown | none | 512 B | manual | 缺失'), out.text);
+  assert.ok(out.text.includes('- bkp-unknown | unknown | none | ? B | manual | 可用'), out.text);
+});
+
 console.log(
   JSON.stringify(
     {
