@@ -1,8 +1,8 @@
 [简体中文](principles.md) · [English](en/principles.md)
 
-# DSH Compaction Weave 工作原理（0.8.12）
+# DSH Compaction Weave 工作原理（0.8.13）
 
-DSH Compaction Weave 用来解决长对话“越聊越长、旧要求容易忘、工具日志撑爆窗口”的问题。它以“热缓存零扰动、闲置零成本优先、滞回 Stage-1 减重与默认 `jit` 步末预热协同、确定性红线安检兜底”的分层思路整理上下文，通过统一编译管线（[checkpoint-compile.js](../lib/checkpoint-compile.js)）生成精简的 **v2 四节结构化检查点**，并在默认配置下先把被替换的原始消息与附件写入本地 `zstd` 归档，方便模型通过纯 JS BM25F 多字段批量检索（`history_search(queries[])`，含 `order: 'chronological'` 精确命中分层与 `totalMatches`）、统一 `[L#]` 行切片与 `history_read({ seqs: [...] })` 批量回查按需取证。本文完整介绍 `0.8.12` 的四层整理路径、双水位图片卸载、路由锁窗与设置页 `windowFallback`/`windowProviderMap` 热治理、单向 BPE 漂移校准与同轮未读回查保护、v2 四节检查点与手动 `/compact` 留尾/全量规则、A1 确定性审计瘦身、零正文思考自愈与条件性工具隔离，以及四类恢复边界。
+DSH Compaction Weave 用来解决长对话“越聊越长、旧要求容易忘、工具日志撑爆窗口”的问题。它以“热缓存零扰动、闲置零成本优先、滞回 Stage-1 减重与默认 `jit` 步末预热协同、确定性红线安检兜底”的分层思路整理上下文，通过统一编译管线（[checkpoint-compile.js](../lib/checkpoint-compile.js)）生成精简的 **v2 四节结构化检查点**，并在默认配置下先把被替换的原始消息与附件写入本地 `zstd` 归档，方便模型通过纯 JS BM25F 多字段批量检索（`history_search(queries[])`，含 `order: 'chronological'` 精确命中分层与 `totalMatches`）、统一 `[L#]` 行切片与 `history_read({ seqs: [...] })` 批量回查按需取证。本文完整介绍 `0.8.13` 的四层整理路径、双水位图片卸载、路由锁窗与设置页 `windowFallback`/`windowProviderMap` 热治理、单向 BPE 漂移校准与同轮未读回查保护、v2 四节检查点与手动 `/compact` 留尾/全量规则、A1 确定性审计瘦身、零正文思考自愈与条件性工具隔离，以及四类恢复边界。
 
 ---
 

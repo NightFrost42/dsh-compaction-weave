@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
-- **体验与文案打磨（[client.js](lib/client.js)、[command-compact.js](lib/command-compact.js)、[README.md](README.md)、[README.en.md](README.en.md)、[live-feedback-fixes.mjs](test/live-feedback-fixes.mjs)）**：在中英文 `billion-context` 兼容迁移确认提示与 README 迁移说明中补充转换及转完首轮建立全新前缀将触发一次全价无缓存输入（uncached input）的费用预期提醒；并将 `/compact backups` 列表中的备份体积格式化为人类可读 `B` / `KB` / `MB`、创建时间格式化为本地时间 `YYYY-MM-DD HH:mm:ss`（不可解析时平滑回退原值或 `unknown`）。
+## [0.8.13] - 2026-12-11
+
+- **修复归档超过缓存预算后 `history_search` 必超 15 秒不可用（[#60](https://github.com/NightFrost42/dsh-compaction-weave/issues/60)，感谢 `@MianBAIXP` 反馈；[history.js](lib/history.js)、[history-search.js](lib/history-search.js)、[tools.js](lib/tools.js)、[config.js](lib/config.js)、[settings-schema.js](lib/settings-schema.js)、[engine.js](lib/engine.js)、[index.js](lib/index.js)、[history-search-bm25f.mjs](test/history-search-bm25f.mjs)）**：
+  - 在 [`CompactionArchive`](lib/history.js) 实现单遍扫描批查 `searchBatch(sessionId, queries, options)` 并由 `search` 与 [`tools.js`](lib/tools.js) 的 `history_search` 复用，彻底消除多关键词并发查询时的 N 遍重复读盘与缓存踩踏；
+  - 超预算 `streaming` 路径在分词前改为基于 [`readSpan`](lib/history.js)（`includeRawLines: true`）解压后的原始 JSONL 行做全查询轻量大小写不敏感关键词预筛（[`prepareStreamingBatchFromRawSpan`](lib/history-search.js)，完整覆盖 `entry.blocks` 工具参数检索），仅对命中条目连同 `±4` 因果邻近行做局部准备与 BM25F 打分，未命中分片精确累加 `corpusStats`（`totalDocs` 与各字段长度），同时保留完整 SHA-256/校验和核验与 `unreadable` 诚实告警；
+  - 进入 `streaming === true` 后停止调用 `_setCachedSearchSpan` 消除 FIFO 驱逐抖动，并将 `_collectSpanInventory` 与 `readSpan` 改为并发度 `4` 的受控批量加载（保持确定排序）；在配置层透出并限幅 `maxSearchCacheSessionBytes`（默认 `16 MiB`、合法范围 `1–128 MiB`）同步传入全部 3 处 `CompactionArchive` 构造点，并将 `history_search` 的 `timeoutMs` 放宽至 `45000`（`history_list` / `history_read` 维持 `15000`）。
+- **修复独立摘要目标遇 HTTP `402` 或 DSH 归一化 `QUOTA` / `ACCOUNT_QUOTA` 时不切换下一健康目标（[#61](https://github.com/NightFrost42/dsh-compaction-weave/issues/61)，感谢 `@Alih-b` 反馈；[summary.js](lib/summary.js)、[summary-retry.js](lib/summary-retry.js)、[bili-conflict.js](lib/bili-conflict.js)、[failure-diagnostics.js](lib/failure-diagnostics.js)、[summary-retry.mjs](test/summary-retry.mjs)）**：
+  - 在 [`isUnavailableIndependentTarget`](lib/summary.js) 新增 HTTP `402` 与 `QUOTA` / `ACCOUNT_QUOTA` / `INSUFFICIENT_QUOTA` / `PAYMENT_REQUIRED` 识别（严格排除 `429` / `RATE_LIMIT`），并将 `402` 加入 [`EXPLICIT_HTTP_4XX_STATUSES`](lib/summary-retry.js)（保持不原地重试）；同步将 `402` 与上述额度码纳入 [`isNonSnippableCompactionError`](lib/bili-conflict.js) 不可裁剪红线防止预算墙附近误删消息，并在 [`failureExplanation`](lib/failure-diagnostics.js) 补充中文额度不足提示。
+- **优化续传断点源变更指引与孤立 `continuationPending` 一键清理体验（[failure-diagnostics.js](lib/failure-diagnostics.js)、[state.js](lib/state.js)、[progress-tracker.js](lib/progress-tracker.js)、[index.js](lib/index.js)、[client.js](lib/client.js)、[w4-resume-concurrency.mjs](test/w4-resume-concurrency.mjs)、[client-progress.mjs](test/client-progress.mjs)）**：
+  - 为 `CONTINUATION_PENDING_SOURCE_CHANGED` / `CONTINUATION_PENDING_RANGE` / `CONTINUATION_PENDING_INVALID` 补充明确中文指引，说明原对话历史完整保留未被破坏并指引通过 `/compact discard`、`/compact reset` 或界面「放弃断点」清理恢复；
+  - 在 [`index.js`](lib/index.js) `status` RPC 通过 [`publicOrphanedPendingSummary`](lib/state.js) 与实时 `assertPendingSource` 检测覆盖仅有孤立 `continuationPending` 的场景并附带 `sourceChanged` / `orphanedPending` / `seqRange`；前端横幅在源变更或孤立断点下隐藏误导性「继续」按钮、提供一键「放弃断点」（复用 `discard-resume` 同时清零两类断点）。
+- **体验与文案打磨（原 `c0c77bd`；[client.js](lib/client.js)、[command-compact.js](lib/command-compact.js)、[README.md](README.md)、[README.en.md](README.en.md)、[live-feedback-fixes.mjs](test/live-feedback-fixes.mjs)）**：
+  - 在中英文 `billion-context` 兼容迁移确认提示与 README 迁移说明中补充转换及转完首轮建立全新前缀将触发一次全价无缓存输入（uncached input）的费用预期提醒；并将 `/compact backups` 列表中的备份体积格式化为人类可读 `B` / `KB` / `MB`、创建时间格式化为本地时间 `YYYY-MM-DD HH:mm:ss`（不可解析时平滑回退原值或 `unknown`）。
+- **工程验证与本地宿主基线（`npm run check` / `npm test` / `npm run test:host` / `npm run pack:release`）**：
+  - `npm run check`（`408` 源文件 / `94` 非客户端 ESM 模块 `0` 环 DAG / 单文件 bundle SHA-256 同步）、`npm test`（**`133` 套、`1,867` 项通过，0 失败**）、真实 DSH **`0.2.2-rc.5` 与 `0.2.3-alpha.4`** 两套本地宿主运行时 `npm run test:host`（均达成 **`142` 套、`2,003` 项通过，0 失败**）及 `npm run pack:release` 本地发版打包校验全部通过；DSH `0.2.2-rc.1` 因本机沙箱权限限制未在本地重跑，交由 GitHub Actions CI（[ci.yml](.github/workflows/ci.yml) / [release.yml](.github/workflows/release.yml)）在跨平台矩阵中自动覆盖。
 
 ## [0.8.12] - 2026-12-11
 
