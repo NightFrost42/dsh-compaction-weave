@@ -678,6 +678,23 @@ await test('safe-session-state-readers-and-sqlite-adapter-info-log', async () =>
   assert.equal(infos.some((m) => m.includes('SQLite persistence')), true);
 });
 
+await test('safe-session-request-header-reads-seq-zero-header-on-detached-fallback', async () => {
+  const seqZeroEvents = [
+    { type: 'request/header', seq: 0, data: { header: { config: { provider: 'anthropic', model: 'claude-3-7' } } } },
+    { type: 'user/message', seq: 1, data: { id: 'u0', role: 'user', content: [] } },
+  ];
+  const detachedSeqZeroSession = {
+    seq: 1,
+    eventAt: (seq) => seqZeroEvents[seq],
+    requestHeader() {
+      throw new TypeError("Cannot read properties of undefined (reading 'getState')");
+    },
+  };
+  const header = safeSessionRequestHeader(detachedSeqZeroSession);
+  assert.equal(header?.config?.provider, 'anthropic');
+  assert.equal(header?.config?.model, 'claude-3-7');
+});
+
 console.log(
   JSON.stringify(
     {
