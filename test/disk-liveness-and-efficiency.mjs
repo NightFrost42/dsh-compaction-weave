@@ -1204,6 +1204,106 @@ await test('bulk-fold-thresholds-and-intermediate-target-chars', async () => {
   }
 });
 
+await test('disk-liveness-ellipsis-cli-commands-and-multiroot-relative-scoping', async () => {
+  const base = await mkdtemp(join(TEST_BASE, 'weave-dl-hardening-'));
+  try {
+    const wsA = join(base, 'ws-a');
+    const wsB = join(base, 'ws-b');
+    await mkdir(join(wsA, 'src'), { recursive: true });
+    await mkdir(join(wsB, 'docs'), { recursive: true });
+
+    const existingRel = join(wsA, 'src', 'kept.js');
+    const staleAbs = join(wsA, 'src', 'deleted-abs.js');
+    const archivedGone = join(wsA, 'src', 'archived-gone.js');
+    await writeFile(existingRel, 'export const kept = 1;\n');
+
+    // Backdate shadowed turn time vs current mtime so existingRel registers as modified
+    const tTurn = Date.now() - 120_000;
+    const tFuture = new Date(Date.now() - 5_000);
+    await utimes(existingRel, tFuture, tFuture);
+
+    const fSingle = await createEngineFixture({ cwd: wsA, eventsBaseTime: tTurn });
+    try {
+      const candidatesSingle = extractCandidatePaths({
+        summaryText: [
+          '- `…/subdir/real-file.md`',
+          '- `.../subdir/real-file.md`',
+          '- `foo.md…`',
+          '- `foo.md...`',
+          '- `C:\\work\\…\\file.md`',
+          '- `C:\\work\\...\\file.md`',
+          '- `/home/user/…/file.md`',
+          '- `/home/user/.../file.md`',
+          '- `cmd.exe /c xxx.bat`',
+          '- `node scripts/test.mjs --host`',
+          '- `a/b.sh && c/d.bat`',
+        ].join('\n'),
+        workspaceRoots: [wsA],
+      });
+      assert.deepEqual(candidatesSingle, []);
+
+      const probeSingle = probeDiskLiveness({
+        session: fSingle.session,
+        summaryText: [
+          '…/subdir/real-file.md .../subdir/real-file.md foo.md… foo.md...',
+          'C:\\work\\…\\file.md C:\\work\\...\\file.md',
+          '`cmd.exe /c xxx.bat` `node scripts/test.mjs --host` `a/b.sh && c/d.bat`',
+        ].join('\n'),
+        shadowedSeqs: [],
+      });
+      assert.deepEqual(probeSingle.missing, []);
+      assert.deepEqual(probeSingle.modified, []);
+    } finally {
+      await fSingle.dispose();
+    }
+
+    // Multi-root session: working-directory/change between wsA and wsB
+    const multiSession = {
+      id: `sess-${randomUUID()}`,
+      header: { version: 4, id: 'multi', createdAt: tTurn, isSeeded: false, cwd: wsA },
+      events: [
+        { seq: 0, type: 'working-directory/change', time: tTurn, data: { cwd: wsB } },
+        { seq: 1, type: 'user/message', time: tTurn, data: { text: 'check files' } },
+      ],
+      get seq() {
+        return this.events.length;
+      },
+      eventAt(s) {
+        return this.events[s];
+      },
+      deriveEventMessage: () => undefined,
+    };
+
+    const probeMulti = probeDiskLiveness({
+      session: multiSession,
+      shadowedSeqs: [0, 1],
+      archivedFiles: [archivedGone],
+      summaryText: [
+        'Prose mentioned `日记/2026-12-10.md` and `docs/other-workspace.md`,',
+        'edited `src/kept.js`, and previously touched',
+        `${staleAbs}.`,
+      ].join('\n'),
+    });
+
+    assert.ok(probeMulti.existing.includes('src/kept.js'), 'existing relative file must still be found across roots');
+    assert.ok(probeMulti.modified.includes('src/kept.js'), 'modified relative file must still be reported');
+    assert.ok(probeMulti.missing.includes('src/deleted-abs.js'), 'explicit missing absolute path must be flagged');
+    assert.ok(probeMulti.missing.includes('src/archived-gone.js'), 'missing archivedFiles path must be flagged');
+    assert.ok(
+      !probeMulti.missing.some((p) => p.includes('2026-12-10.md') || p.includes('other-workspace.md')),
+      `unanchored multi-root prose relative paths must not be flagged missing: ${JSON.stringify(probeMulti.missing)}`,
+    );
+
+    const rendered = renderDiskLivenessNotice(probeMulti);
+    assert.ok(rendered.includes('<disk-state-check') && rendered.includes('scope="local-workspace"'));
+    assert.ok(rendered.includes('bound local workspace roots'));
+    assert.ok(rendered.includes('- Missing on disk at compaction:'));
+    assert.ok(rendered.includes('- Modified on disk after compacted turns:'));
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
 console.log(
   JSON.stringify(
     {
