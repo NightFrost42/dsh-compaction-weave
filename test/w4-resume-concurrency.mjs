@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
 import { WeaveCompactionEngine } from '../lib/engine.js';
-import { diagnosticFor } from '../lib/failure-diagnostics.js';
+import { diagnosticFor, failureExplanation } from '../lib/failure-diagnostics.js';
 import { resolveConfig } from '../lib/config.js';
 import { approxTokens, blocksToText } from '../lib/meter.js';
 import { buildCompactionInstruction } from '../lib/prompt.js';
@@ -1420,6 +1420,55 @@ await test('w4-12-resume-cancel-and-abort-emit-zero-diagnostics-and-zero-failure
     assert.equal(readResumableCompaction(fCancel.engine.sessionState, fCancel.session.id)?.interruptReason, 'cancelled');
   } finally {
     await fCancel.dispose();
+  }
+});
+
+// ── CONTINUATION_PENDING_SOURCE_CHANGED explanation & orphaned pending status/discard RPC ──
+await test('continuation-pending-source-changed-explanation-and-orphaned-pending-status-discard', async () => {
+  for (const code of [
+    'CONTINUATION_PENDING_SOURCE_CHANGED',
+    'CONTINUATION_PENDING_RANGE',
+    'CONTINUATION_PENDING_INVALID',
+  ]) {
+    const msg = failureExplanation({ code });
+    assert.match(msg, /原对话历史完整保留未被破坏/);
+    assert.match(msg, /\/compact discard/);
+    assert.match(msg, /\/compact reset/);
+    assert.match(msg, /放弃/);
+  }
+
+  const f = await createFixture({ groups: 3, groupSize: 10000 });
+  try {
+    const harness = createRpcHarness(f.root, f.engine, f.session);
+    const targetSeqs = f.session.surface.nodes.slice(1, -1);
+    freezeContinuation(f.engine.sessionState, f.session, targetSeqs, 8000);
+    assert.ok(readPendingContinuation(f.engine.sessionState, f.session));
+    assert.equal(readResumableCompaction(f.engine.sessionState, f.session.id), null);
+
+    // Mutate source message so assertPendingSource fails live in status RPC
+    f.session.eventAt(targetSeqs[0]).data.content[0].text += ' (mutated)';
+
+    const st1 = await harness.rpc('status', { sessionId: f.session.id });
+    assert.equal(st1.ok, true);
+    const res1 = st1.body?.resumable;
+    assert.ok(res1, 'status must expose orphaned continuationPending summary');
+    assert.equal(res1.orphanedPending, true);
+    assert.equal(res1.sourceChanged, true);
+    assert.equal(res1.canAutoResume, false);
+    assert.equal(res1.remainingNodes, targetSeqs.length);
+    assert.deepEqual(res1.seqRange, [targetSeqs[0], targetSeqs[targetSeqs.length - 1]]);
+    assert.equal(res1.lastErrorCode, 'CONTINUATION_PENDING_SOURCE_CHANGED');
+
+    const cleared = await harness.rpc('discard-resume', { sessionId: f.session.id, confirmDiscard: true });
+    assert.equal(cleared.ok, true);
+    assert.equal(cleared.body.clearedContinuation, true);
+    assert.equal(readPendingContinuation(f.engine.sessionState, f.session), null);
+
+    const st2 = await harness.rpc('status', { sessionId: f.session.id });
+    assert.equal(st2.ok, true);
+    assert.equal(st2.body?.resumable, null);
+  } finally {
+    await f.dispose();
   }
 });
 

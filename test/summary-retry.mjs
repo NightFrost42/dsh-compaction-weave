@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import {isOutputTokenTruncationError,summarizeWithChain} from '../lib/summary.js';
-import {retryableSummaryError,waitForSummaryRetry} from '../lib/summary-retry.js';
+import {isNonSnippableCompactionError} from '../lib/bili-conflict.js';
+import {failureExplanation} from '../lib/failure-diagnostics.js';
+import {isOutputTokenTruncationError,isUnavailableIndependentTarget,summarizeWithChain} from '../lib/summary.js';
+import {isExplicitHttp4xxError,retryableSummaryError,waitForSummaryRetry} from '../lib/summary-retry.js';
 import {WeaveCompactionEngine} from '../lib/engine.js';
 const results=[];async function test(name,fn){try{await fn();results.push({name,pass:true});}catch(error){results.push({name,pass:false,error:error.message,stack:error.stack});}}
 const err=(code,extras={})=>Object.assign(new Error(code),{code,...extras});
@@ -114,5 +116,93 @@ await test('non-truncation-incomplete-reasons-excluded-and-fail-without-retry',a
  assert.equal(f.calls.length,1);
  assert.equal(e?.recoverable,false);
  assert.equal(WeaveCompactionEngine.prototype._isRecoverable.call({},e),false);
+});
+await test('http-402-and-quota-failover-non-snippable-and-429-retry-preserved',async()=>{
+ assert.equal(isUnavailableIndependentTarget({status:402}),true);
+ assert.equal(isUnavailableIndependentTarget({code:'QUOTA'}),true);
+ assert.equal(isUnavailableIndependentTarget({failureCode:'ACCOUNT_QUOTA'}),true);
+ assert.equal(isUnavailableIndependentTarget({failure:{code:'INSUFFICIENT_QUOTA'}}),true);
+ assert.equal(isUnavailableIndependentTarget({code:'PAYMENT_REQUIRED'}),true);
+ assert.equal(isUnavailableIndependentTarget({status:429}),false);
+ assert.equal(isUnavailableIndependentTarget({code:'RATE_LIMIT'}),false);
+ assert.equal(isUnavailableIndependentTarget({status:429,code:'RATE_LIMIT'}),false);
+
+ assert.equal(isExplicitHttp4xxError({status:402}),true);
+ assert.equal(retryableSummaryError({status:402}),false);
+ assert.equal(retryableSummaryError({code:'QUOTA'}),false);
+ assert.equal(retryableSummaryError({status:429}),true);
+ assert.equal(retryableSummaryError({code:'RATE_LIMIT'}),true);
+
+ assert.equal(isNonSnippableCompactionError({status:402}),true);
+ assert.equal(isNonSnippableCompactionError({code:'QUOTA'}),true);
+ assert.equal(isNonSnippableCompactionError({failureCode:'ACCOUNT_QUOTA'}),true);
+ assert.equal(isNonSnippableCompactionError({failure:{code:'INSUFFICIENT_QUOTA'}}),true);
+ assert.equal(isNonSnippableCompactionError({code:'PAYMENT_REQUIRED'}),true);
+ assert.equal(isNonSnippableCompactionError({status:429}),false);
+ assert.equal(isNonSnippableCompactionError({code:'RATE_LIMIT'}),false);
+
+ assert.equal(
+  failureExplanation(Object.assign(new Error('billing'),{status:402})),
+  '摘要服务额度或余额不足（402/QUOTA），请检查计费额度或更换摘要模型。',
+ );
+ assert.equal(
+  failureExplanation(Object.assign(new Error('quota'),{code:'ACCOUNT_QUOTA'})),
+  '摘要服务额度或余额不足（402/QUOTA），请检查计费额度或更换摘要模型。',
+ );
+
+ for(const primaryErr of [
+  Object.assign(new Error('Payment Required'),{status:402}),
+  Object.assign(new Error('Insufficient quota'),{code:'QUOTA'}),
+  Object.assign(new Error('Account quota exceeded'),{failure:{code:'ACCOUNT_QUOTA'}}),
+ ]){
+  const calls=[];
+  const res=await summarizeWithChain({
+   ctx:{llm:{async *stream(o){calls.push(o.provider);if(o.provider==='aux-quota')throw primaryErr;yield {type:'text-delta',text:'fallback summary ok'};yield {type:'finish',kind:'stop'};}}},
+   agent:{session:{id:'sess-402'}},
+   input:{messages:[{role:'user',content:[{type:'text',text:'Keep rule X.'}]}]},
+   chain:{targets:[{provider:'aux-quota',model:'m1'},{provider:'conv-main',model:'m2'}]},
+   options:{maxTokens:512,timeoutMs:5000,retryCount:2,retryDelayMs:0,language:'zh'},
+   signal:new AbortController().signal,
+  });
+  assert.equal(res.rawText,'fallback summary ok');
+  assert.deepEqual(calls,['aux-quota','conv-main']);
+ }
+
+ for(const singleErr of [
+  Object.assign(new Error('Payment Required'),{status:402}),
+  Object.assign(new Error('Quota exhausted'),{code:'QUOTA'}),
+ ]){
+  const calls=[];let caught=null;
+  try{
+   await summarizeWithChain({
+    ctx:{llm:{async *stream(o){calls.push(o.provider);throw singleErr;}}},
+    agent:{session:{id:'sess-402-single'}},
+    input:{messages:[{role:'user',content:[{type:'text',text:'Keep rule X.'}]}]},
+    chain:{targets:[{provider:'only-target',model:'m1'}]},
+    options:{maxTokens:512,timeoutMs:5000,retryCount:2,retryDelayMs:0,singleTarget:true},
+    signal:new AbortController().signal,
+   });
+  }catch(error){caught=error;}
+  assert.ok(caught);
+  assert.equal(calls.length,1);
+  assert.equal(isNonSnippableCompactionError(caught),true);
+ }
+
+ for(const rateErr of [
+  Object.assign(new Error('Too Many Requests'),{status:429}),
+  Object.assign(new Error('Rate limit'),{code:'RATE_LIMIT'}),
+ ]){
+  let calls=0;
+  const res=await summarizeWithChain({
+   ctx:{llm:{async *stream(){calls++;if(calls===1)throw rateErr;yield {type:'text-delta',text:'retried ok'};yield {type:'finish',kind:'stop'};}}},
+   agent:{session:{id:'sess-429'}},
+   input:{messages:[{role:'user',content:[{type:'text',text:'Keep rule X.'}]}]},
+   chain:{targets:[{provider:'p1',model:'m1'}]},
+   options:{maxTokens:512,timeoutMs:5000,retryCount:2,retryDelayMs:0},
+   signal:new AbortController().signal,
+  });
+  assert.equal(res.rawText,'retried ok');
+  assert.equal(calls,2);
+ }
 });
 console.log(JSON.stringify({passed:results.filter(x=>x.pass).length,failed:results.filter(x=>!x.pass).length,results},null,2));if(results.some(x=>!x.pass))process.exitCode=1;

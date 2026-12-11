@@ -1630,6 +1630,78 @@ for (const language of ['zh', 'en']) {
     h.unmount();
   });
 
+  await test(`${language}-resumable-source-changed-and-orphaned-pending-one-click-discard`, async () => {
+    let resumable = {
+      jobId: 'pending-orphan-1',
+      trigger: 'pressure',
+      status: 'paused_failure',
+      interruptReason: 'source_changed',
+      overallPercent: 0,
+      completedChunks: 0,
+      remainingNodes: 6,
+      remainingTokens: 12000,
+      initialTotalTokens: 12000,
+      completedTokens: null,
+      updatedAt: null,
+      canAutoResume: false,
+      lastErrorCode: 'CONTINUATION_PENDING_SOURCE_CHANGED',
+      lastErrorMessage: 'source changed',
+      sourceChanged: true,
+      orphanedPending: true,
+      seqRange: [1, 6],
+    };
+
+    const h = mountProgressCard({
+      language,
+      handler: payload => {
+        if (payload.method === 'discard-resume') {
+          assert.deepEqual(payload.params, { sessionId: 'sess-orphan', confirmDiscard: true });
+          resumable = null;
+          return { discarded: false, clearedContinuation: true };
+        }
+        return {
+          active: false,
+          phase: 'idle',
+          elapsedMs: 0,
+          bili: { detected: false },
+          backup: { count: 0, items: [] },
+          resumable,
+          lastFailureCode: resumable ? 'CONTINUATION_PENDING_SOURCE_CHANGED' : null,
+        };
+      },
+    });
+
+    h.render({ sessionId: 'sess-orphan' });
+    let tree = await h.settle();
+    const banner = find(tree, n => n.props?.['data-compaction-resumable'] === 'pending-orphan-1');
+    assert.ok(banner);
+    assert.equal(banner.props['data-source-changed'], 'true');
+    assert.equal(banner.props['data-orphaned-pending'], 'true');
+    assert.equal(h.byAction(banner, 'resume-compaction'), null, 'misleading Continue button must be hidden on source mismatch');
+
+    const discardBtn = h.byAction(banner, 'discard-resume');
+    assert.ok(discardBtn);
+    const bannerText = textOf(banner);
+    if (language === 'zh') {
+      assert.match(bannerText, /会话源已变更/);
+      assert.match(bannerText, /原对话历史完整保留/);
+      assert.match(bannerText, /节点 #1–#6/);
+      assert.equal(textOf(discardBtn), '放弃断点');
+    } else {
+      assert.match(bannerText, /source changed/i);
+      assert.match(bannerText, /Original conversation history is intact/i);
+      assert.match(bannerText, /nodes #1–#6/);
+      assert.equal(textOf(discardBtn), 'Discard checkpoint');
+    }
+
+    // One-click discard immediately dispatches discard-resume with confirmDiscard: true and clears banner
+    discardBtn.props.onClick();
+    tree = await h.settle();
+    assert.equal(h.requests.filter(r => r.method === 'discard-resume').length, 1);
+    assert.equal(find(tree, n => n.props?.['data-compaction-resumable'] !== undefined), null);
+    h.unmount();
+  });
+
   await test(`${language}-p2-polish-local-time-dedup-banner-restart-wording-and-copy-path`, async () => {
     const origIso = '2026-11-22T01:05:00.000Z';
     const d = new Date(origIso);
