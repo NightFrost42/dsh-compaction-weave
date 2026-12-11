@@ -1237,6 +1237,7 @@ await test('disk-liveness-ellipsis-cli-commands-and-multiroot-relative-scoping',
           '- `cmd.exe /c xxx.bat`',
           '- `node scripts/test.mjs --host`',
           '- `a/b.sh && c/d.bat`',
+          '- `日记/2026-12-10.md`',
         ].join('\n'),
         workspaceRoots: [wsA],
       });
@@ -1248,11 +1249,12 @@ await test('disk-liveness-ellipsis-cli-commands-and-multiroot-relative-scoping',
           '…/subdir/real-file.md .../subdir/real-file.md foo.md… foo.md...',
           'C:\\work\\…\\file.md C:\\work\\...\\file.md',
           '`cmd.exe /c xxx.bat` `node scripts/test.mjs --host` `a/b.sh && c/d.bat`',
+          'Mentioned `日记/2026-12-10.md` and edited `src/kept.js`.',
         ].join('\n'),
         shadowedSeqs: [],
       });
       assert.deepEqual(probeSingle.missing, []);
-      assert.deepEqual(probeSingle.modified, []);
+      assert.ok(probeSingle.existing.includes('src/kept.js'));
     } finally {
       await fSingle.dispose();
     }
