@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.8.14] - 2026-12-11
+
+- **修复普通工具输出命中 `BILI_CORROBORATION_RE` 触发 `billion-context` 误报，并在迁移卡新增按会话持久化的「忽略」关闭开关（[#63](https://github.com/NightFrost42/dsh-compaction-weave/issues/63)，感谢 `@ykoneee` 反馈；[foreign-fold.js](lib/foreign-fold.js)、[client.js](lib/client.js)、[bili-migration-e2e.mjs](test/bili-migration-e2e.mjs)、[client-progress.mjs](test/client-progress.mjs)）**：
+  - 在 [`detectBiliSession`](lib/foreign-fold.js) 新增 `callToolNameById`（从 `assistant/message` 与独立 `tool/call` 收集工具名而不改动 `runningDelta`/`openCallIds` 配对语义）、[`toolResultToolName`](lib/foreign-fold.js)（读取 `toolName` / `source.toolName` / `name`）及 `event.sourceEventSeqs` 回查，当 `tool/result` 已确认来自已知非 `bili` 普通工具（不在 `BILI_UNIQUE_TOOLS` 与 `BILI_GENERIC_TOOLS` 中，例如 `read`、`read_file`、`bash`、`grep` 等）时跳过 `bili_tool_result_marker` 兜底分支，不再因读取代码/日志文本包含 `[acp-stored #m...]`、`[acp-crush: ...]` 等字符串触发误报；同时完整保留 `BILI_UNIQUE_TOOLS`、受佐证的 `BILI_GENERIC_TOOLS`、真正缺失前置调用的孤儿结果（`orphan-bili-call`）、`isExternalFoldEvent` 与 `acp/block` 检测；
+  - 在 [`client.js`](lib/client.js) 为兼容迁移卡「兼容转换为 Weave」旁新增「`忽略` / `Ignore`」次按钮（`data-action="bili-dismiss"`，迁移执行中禁用），点击后立即隐藏迁移提示并清理确认态，同时通过仅以 `sessionId` 为键的 LRU `localStorage`（`dsh-compaction-weave:dismissed-bili-sessions:v1`，上限 `128` 条）按会话持久化，后续 `biliToolCount` 变化亦不重复弹窗，且不影响手动 `/compact migrate` 命令与共存冲突弹窗。
+- **工程验证与本地宿主基线（`npm run check` / `npm test` / `npm run test:host` / `npm run pack:release`）**：
+  - `npm run check`（`408` 源文件 / `94` 非客户端 ESM 模块 `0` 环 DAG / 单文件 bundle SHA-256 同步）、`npm test`（**`133` 套、`1,872` 项通过，0 失败**）、真实 DSH **`0.2.2-rc.5` 与 `0.2.3-alpha.4`** 两套本地宿主运行时 `npm run test:host`（均达成 **`142` 套、`2,008` 项通过，0 失败**）及 `npm run pack:release` 本地发版打包校验全部通过；DSH `0.2.2-rc.1` 交由 GitHub Actions CI（[ci.yml](.github/workflows/ci.yml) / [release.yml](.github/workflows/release.yml)）在跨平台矩阵中自动覆盖。
+
 ## [0.8.13] - 2026-12-11
 
 - **修复超长会话手动压缩进度更新与归档/引用扫描阻塞 DSH 事件循环（[#62](https://github.com/NightFrost42/dsh-compaction-weave/issues/62)，感谢 `@TTtheresaA` 反馈；[resumable.js](lib/engine/resumable.js)、[provenance.js](lib/audit/provenance.js)、[compaction.js](lib/audit/compaction.js)、[constraint-scope.js](lib/constraint-scope.js)、[span-commit.js](lib/engine/span-commit.js)、[parallel-fold.js](lib/engine/parallel-fold.js)、[fallback-guards.js](lib/engine/fallback-guards.js)、[session-memory.js](lib/session-memory.js)、[continuation.js](lib/continuation.js)、[summary-budget.js](lib/summary-budget.js)、[engine.js](lib/engine.js)、[live-feedback-fixes.mjs](test/live-feedback-fixes.mjs)）**：
