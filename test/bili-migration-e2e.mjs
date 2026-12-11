@@ -1784,6 +1784,100 @@ await test('e2e-issue38c-cachePreservePrefix-rpc-inheritance-and-live-hot-toggle
   }
 });
 
+// 8. Issue #63: ordinary paired/attributed tools quoting ACP/bili markers do NOT trigger false positives,
+// while true orphan bili results, unique tools, corroborated generic tools, snapshots, and acp/block still detect.
+await test('detectBiliSession-ignores-known-non-bili-tools-quoting-acp-markers-and-preserves-true-bili', () => {
+  // A. Ordinary paired tools (`read`, `read_file`, `bash`, `grep`) and standalone tool/call + source.toolName
+  const ordinary = makeSessionFixture({ id: 'sess-ordinary-acp-text' });
+  ordinary.addSystem('System.');
+  ordinary.addUser('Inspect compaction docs and logs.');
+  ordinary.addToolPair('read', { path: 'README.md' }, 'Example marker: [acp-stored #m00042]');
+  ordinary.addToolPair('read_file', { path: 'docs/bili.md' }, 'Contains [acp-crush: compressed block]');
+  ordinary.addToolPair('bash', { cmd: 'rg acp' }, '[ACP] acp_status result: quoted from repo fixture');
+  ordinary.addToolPair('grep', { pattern: 'acp-retrieved' }, '<acp-retrieved ref="m00001">snippet</acp-retrieved>');
+  // Standalone surface tool/call paired by callId to a tool/result without toolName
+  const standaloneCall = ordinary.session.append(
+    'tool/call',
+    { callId: 'call-standalone-read', name: 'read_file', arguments: '{}' },
+    { surfaceOp: 'append' },
+  );
+  ordinary.session.append(
+    'tool/result',
+    { message: { role: 'tool', toolCallId: standaloneCall.data.callId, content: [{ type: 'text', text: '[acp-stored #m00099]' }] } },
+    { surfaceOp: 'append' },
+  );
+  // Off-surface tool/call linked via sourceEventSeqs to a tool/result without toolName
+  const offSurfaceCall = ordinary.session.append('tool/call', { callId: 'call-offsurface-bash', name: 'bash', arguments: '{}' });
+  ordinary.session.append(
+    'tool/result',
+    { message: { role: 'tool', toolCallId: offSurfaceCall.data.callId, content: [{ type: 'text', text: '[acp-retrieved #m00100]' }] } },
+    { surfaceOp: 'append', sourceEventSeqs: [offSurfaceCall.seq] },
+  );
+  // Direct tool/result carrying non-bili source.toolName without preceding call on surface
+  ordinary.session.append(
+    'tool/result',
+    {
+      message: {
+        role: 'tool',
+        toolCallId: 'call-archived-grep',
+        content: [{ type: 'text', text: '[acp-crush: quoted output from tool]' }],
+        source: { kind: 'tool-result', callId: 'call-archived-grep', toolName: 'grep' },
+      },
+    },
+    { surfaceOp: 'append' },
+  );
+  const detOrdinary = detectBiliSession(ordinary.session);
+  assert.equal(detOrdinary.detected, false, 'known non-bili tools quoting ACP markers must not trigger detection');
+  assert.equal(detOrdinary.biliToolSeqs.length, 0);
+  assert.equal(detOrdinary.foldSeqs.length, 0);
+
+  // B. True orphan bili tool result (no preceding call and no toolName) MUST still detect
+  const orphan = makeSessionFixture({ id: 'sess-orphan-bili-result' });
+  orphan.addSystem('System.');
+  orphan.addUser('Continue.');
+  orphan.session.append(
+    'tool/result',
+    { message: { role: 'tool', toolCallId: 'orphan-bili-call', content: [{ type: 'text', text: '[acp-stored #m00042] summary' }] } },
+    { surfaceOp: 'append' },
+  );
+  const detOrphan = detectBiliSession(orphan.session);
+  assert.equal(detOrphan.detected, true);
+  assert.ok(detOrphan.reasons.includes('bili_tool_result_marker'));
+
+  // C. Tier-1 unique tool (`acp_status`) MUST still detect
+  const uniqueTool = makeSessionFixture({ id: 'sess-unique-acp-status' });
+  uniqueTool.addSystem('System.');
+  uniqueTool.addToolPair('acp_status', {}, '[ACP] acp_status result: active=true');
+  const detUnique = detectBiliSession(uniqueTool.session);
+  assert.equal(detUnique.detected, true);
+  assert.ok(detUnique.reasons.includes('bili_unique_tool_call'));
+
+  // D. Tier-2 generic tool (`compress`) with bili args / corroboration MUST still detect
+  const genericTool = makeSessionFixture({ id: 'sess-generic-compress' });
+  genericTool.addSystem('System.');
+  genericTool.addToolPair('compress', { startRef: 'm0001', endRef: 'm0010' }, '[acp-stored #m0001]');
+  const detGeneric = detectBiliSession(genericTool.session);
+  assert.equal(detGeneric.detected, true);
+  assert.ok(detGeneric.reasons.includes('bili_generic_tool_corroborated'));
+
+  // E. `<bili-snapshot>` checkpoint MUST still detect
+  const snap = makeSessionFixture({ id: 'sess-bili-snap' });
+  snap.addSystem('System.');
+  snap.addUser('<bili-snapshot v1 />\nSnapshot body.', { kind: 'compact-checkpoint' });
+  const detSnap = detectBiliSession(snap.session);
+  assert.equal(detSnap.detected, true);
+  assert.ok(detSnap.reasons.includes('bili_snapshot_checkpoint'));
+
+  // F. Durable `acp/block` event MUST still detect
+  const acpBlock = makeSessionFixture({ id: 'sess-acp-block' });
+  acpBlock.addSystem('System.');
+  acpBlock.session.append('acp/block', { blockId: 'b1' });
+  acpBlock.addUser('Follow-up.');
+  const detAcpBlock = detectBiliSession(acpBlock.session);
+  assert.equal(detAcpBlock.detected, true);
+  assert.ok(detAcpBlock.reasons.includes('bili_acp_block_event'));
+});
+
 console.log(JSON.stringify({
   passed: results.filter((r) => r.pass).length,
   failed: results.filter((r) => !r.pass).length,
