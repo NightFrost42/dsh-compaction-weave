@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { CompactionArchive } from '../lib/history.js';
+import { collectClampedConfigWarnings, DEFAULT_CONFIG, resolveConfig } from '../lib/config.js';
+import { WeaveCompactionEngine } from '../lib/engine.js';
 import {
   CompactBM25FIndex,
   lightEnglishStem,
@@ -11,7 +13,7 @@ import {
   searchPreparedSpans,
   tokenizeForSearch,
 } from '../lib/history-search.js';
-import { __test as tools } from '../lib/tools.js';
+import { registerHistoryTools, __test as tools } from '../lib/tools.js';
 
 const results = [];
 async function test(name, fn) {
@@ -687,6 +689,205 @@ await test('B3-five-gate-cross-span-two-hop-positive-and-negative-controls-with-
   const flatIdx = new CompactBM25FIndex([flatSpan0, flatSpan1]);
   const flatRes = flatIdx.search('zirconia shard overloaded', { limit: 8, debug: true });
   assert.equal(flatRes.funnel.secondHopDocIds.length, 0, 'flat score plateau must suppress 2-hop');
+});
+
+// ── 12. Issue #60: maxSearchCacheSessionBytes clamping/forwarding, searchBatch & streaming raw JSONL prescreen ──
+
+await test('config-maxSearchCacheSessionBytes-clamping-forwarding-and-search-timeout', async () => {
+  assert.equal(DEFAULT_CONFIG.maxSearchCacheSessionBytes, 16 * 1024 * 1024);
+
+  const lowRaw = { maxSearchCacheSessionBytes: 128 };
+  const lowRes = resolveConfig(lowRaw);
+  assert.equal(lowRes.config.maxSearchCacheSessionBytes, 1024 * 1024);
+  assert.ok(
+    collectClampedConfigWarnings(lowRaw, lowRes.config).some((w) => w.key === 'maxSearchCacheSessionBytes'),
+  );
+
+  const highRaw = { maxSearchCacheSessionBytes: 512 * 1024 * 1024 };
+  const highRes = resolveConfig(highRaw);
+  assert.equal(highRes.config.maxSearchCacheSessionBytes, 128 * 1024 * 1024);
+  assert.ok(
+    collectClampedConfigWarnings(highRaw, highRes.config).some((w) => w.key === 'maxSearchCacheSessionBytes'),
+  );
+
+  const root = await mkdtemp(join(TEST_BASE, 'weave-bm25f-cfg-'));
+  try {
+    const customBudget = 24 * 1024 * 1024;
+    const engCfg = resolveConfig({ archiveDir: join(root, 'eng-arch'), maxSearchCacheSessionBytes: customBudget }).config;
+    const engine = new WeaveCompactionEngine(
+      { provide() {}, on() {}, get() { return undefined; }, logger: { info() {}, warn() {}, error() {} } },
+      engCfg,
+    );
+    assert.equal(engine.archive.maxSearchCacheSessionBytes, customBudget);
+    engine.dispose();
+
+    const registered = [];
+    const ok = registerHistoryTools(
+      {
+        tools: { register: (spec) => registered.push(spec) },
+        logger: { info() {}, warn() {} },
+      },
+      { archiveEnabled: true, archiveDir: join(root, 'tool-arch'), maxSearchCacheSessionBytes: customBudget },
+    );
+    assert.equal(ok, true);
+    const byName = new Map(registered.map((r) => [r.name, r]));
+    assert.equal(byName.get('history_search')?.timeoutMs, 45000);
+    assert.equal(byName.get('history_list')?.timeoutMs, 15000);
+    assert.equal(byName.get('history_read')?.timeoutMs, 15000);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+await test('searchBatch-multi-query-reads-once-per-span-and-stops-cache-eviction-thrashing', async () => {
+  const root = await mkdtemp(join(TEST_BASE, 'weave-bm25f-batch-'));
+  try {
+    const budget = 16 * 1024;
+    const archive = new CompactionArchive({
+      root: join(root, 'arch'),
+      maxSearchCacheSessionBytes: budget,
+    });
+    const sid = 'sess-batch-1';
+    const filler = 'routine diagnostic output log line without target keyword '.repeat(60);
+
+    for (let i = 1; i <= 8; i += 1) {
+      const entries = [
+        { seq: i * 10 - 9, role: 'user', text: `Turn ${i}: ${filler}` },
+        { seq: i * 10 - 5, role: 'assistant', text: `Reply ${i}: ${filler}` },
+      ];
+      if (i === 2) {
+        entries.push({ seq: 19, role: 'user', text: 'Critical alphaNeedleToken configuration must stay pinned.' });
+      }
+      if (i === 7) {
+        entries.push({ seq: 69, role: 'assistant', text: 'Confirmed betaNeedleToken migration step finished.' });
+      }
+      await archive.writeSpan({ sessionId: sid, compactionId: `cmp-${String(i).padStart(2, '0')}`, entries });
+    }
+
+    const readCounts = new Map();
+    const origReadSpan = archive.readSpan.bind(archive);
+    archive.readSpan = async (s, cid, opts) => {
+      readCounts.set(cid, (readCounts.get(cid) ?? 0) + 1);
+      return origReadSpan(s, cid, opts);
+    };
+
+    let setCacheCalls = 0;
+    const origSetCache = archive._setCachedSearchSpan.bind(archive);
+    archive._setCachedSearchSpan = (...args) => {
+      setCacheCalls += 1;
+      return origSetCache(...args);
+    };
+
+    const registered = [];
+    registerHistoryTools(
+      {
+        tools: { register: (spec) => registered.push(spec) },
+        logger: { info() {}, warn() {} },
+      },
+      { archiveEnabled: true, archiveDir: join(root, 'arch'), maxSearchCacheSessionBytes: budget },
+      archive,
+    );
+    const searchTool = registered.find((r) => r.name === 'history_search');
+    const out = await searchTool.execute(
+      { queries: ['alphaNeedleToken', 'betaNeedleToken', 'gammaAbsentToken'] },
+      { session: { id: sid, surface: { replaceGeneration: 1 } } },
+    );
+
+    assert.equal(typeof out, 'string');
+    assert.ok(out.includes('alphaNeedleToken'));
+    assert.ok(out.includes('betaNeedleToken'));
+    for (let i = 1; i <= 8; i += 1) {
+      const cid = `cmp-${String(i).padStart(2, '0')}`;
+      assert.equal(readCounts.get(cid), 1, `${cid} must be read exactly once across 3 queries`);
+    }
+    assert.ok(setCacheCalls <= 2, `streaming must stop calling _setCachedSearchSpan (got ${setCacheCalls})`);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+await test('streaming-raw-jsonl-prescreens-blocks-tool-args-keeps-deictic-and-unreadable', async () => {
+  const root = await mkdtemp(join(TEST_BASE, 'weave-bm25f-stream-'));
+  try {
+    const budget = 16 * 1024;
+    const archive = new CompactionArchive({
+      root: join(root, 'arch'),
+      maxSearchCacheSessionBytes: budget,
+    });
+    const sid = 'sess-stream-raw';
+    const bigNoise = 'unmatched background telemetry line 0123456789abcdef '.repeat(120);
+
+    for (let i = 1; i <= 6; i += 1) {
+      const entries = [];
+      for (let k = 0; k < 6; k += 1) {
+        const seq = i * 20 + k;
+        entries.push({ seq, role: 'assistant', text: bigNoise });
+      }
+      if (i === 3) {
+        entries.push({
+          seq: 70,
+          role: 'assistant',
+          text: '',
+          blocks: [
+            {
+              type: 'tool-call',
+              id: 'tc_vault_99',
+              name: 'read_file',
+              arguments: JSON.stringify({ path: 'src/vault_needle_token_99.mjs' }),
+            },
+          ],
+        });
+        entries.push({
+          seq: 71,
+          role: 'user',
+          text: '同意，按这个路径处理',
+        });
+      }
+      if (i === 5) {
+        entries.push({
+          seq: 110,
+          role: 'user',
+          text: 'Direct prose match: PostgreSQL connection pool size 32.',
+        });
+        entries.push({
+          seq: 111,
+          role: 'user',
+          text: '确认，就这样。',
+        });
+      }
+      await archive.writeSpan({ sessionId: sid, compactionId: `cmp-${String(i).padStart(2, '0')}`, entries });
+    }
+
+    await unlink(join(archive.dirFor(sid), 'cmp-04.jsonl.zstd'));
+
+    const t0 = performance.now();
+    const outcomes = await archive.searchBatch(sid, ['vault_needle_token_99', 'PostgreSQL', 'never_exists_xyz'], {
+      limit: 10,
+    });
+    const elapsedMs = performance.now() - t0;
+
+    assert.ok(elapsedMs < 5000, `streaming searchBatch should be fast, took ${elapsedMs.toFixed(1)}ms`);
+
+    const blocksRes = outcomes[0].result;
+    assert.ok(
+      blocksRes.hits.some((h) => h.seq === 70),
+      `tool-call blocks argument needle must be found in streaming mode: ${JSON.stringify(blocksRes.hits)}`,
+    );
+    assert.ok(
+      blocksRes.unreadable.some((u) => u.compactionId === 'cmp-04' && u.reason === 'missing'),
+      'missing span must still be surfaced in unreadable',
+    );
+
+    const pgRes = outcomes[1].result;
+    assert.ok(pgRes.hits.some((h) => h.seq === 110));
+    assert.ok(pgRes.unreadable.some((u) => u.compactionId === 'cmp-04' && u.reason === 'missing'));
+
+    const missRes = outcomes[2].result;
+    assert.equal(missRes.hits.length, 0);
+    assert.ok(missRes.unreadable.some((u) => u.compactionId === 'cmp-04' && u.reason === 'missing'));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 console.log(JSON.stringify({
