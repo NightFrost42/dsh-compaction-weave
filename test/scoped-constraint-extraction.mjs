@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { auditCompaction, extractConstraintLines, sourceConstraintEvidence } from '../lib/audit.js';
+import { hasExplicitShortProhibitionFlip } from '../lib/audit/polarity.js';
 import { memoryPolicyInstruction, memoryRequirements } from '../lib/memory-policy.js';
 
 let passed = 0;
@@ -163,6 +164,91 @@ test('auditCompaction respects carried inline [section] prefix from prior memory
   });
   const polarityIssues = report.lost.filter((item) => item.reason === 'polarity');
   assert.deepEqual(polarityIssues, []);
+});
+
+test('extractConstraintLines and sourceConstraintEvidence keep [section] scope opt-in by default', () => {
+  const prompt = [
+    '## 一、背景',
+    '先阅读配置。',
+    '',
+    '## 三、分段控制器动效优化（只出方案，不实施）',
+    '不要修改代码。',
+  ].join('\n');
+
+  const defaultLines = extractConstraintLines(prompt);
+  assert.ok(defaultLines.some((line) => line.includes('不要修改代码')));
+  assert.ok(defaultLines.every((line) => !line.startsWith('[')));
+
+  const defaultEvidence = sourceConstraintEvidence(prompt);
+  assert.ok(defaultEvidence.some((line) => line.includes('不要修改代码')));
+  assert.ok(defaultEvidence.every((line) => !line.startsWith('[')));
+
+  const scopedEvidence = sourceConstraintEvidence(prompt, { includeSectionScope: true });
+  assert.ok(scopedEvidence.some((line) => line.startsWith('[三、分段控制器动效优化') && line.includes('不要修改代码')));
+
+  const reqs = memoryRequirements([{ seq: 1, text: prompt }]);
+  assert.equal(reqs.length, 1);
+  assert.ok(reqs[0].text.includes('[三、分段控制器动效优化') && reqs[0].text.includes('不要修改代码'));
+});
+
+test('summaryPreservesProhibition requires section token overlap when sectionTokens is non-empty', () => {
+  const opts = { section: '三、分段控制器动效优化（只出方案，不实施）' };
+
+  // Unscoped or wrong-section negation must NOT count as preserving the section-3 prohibition,
+  // so an affirmative flip elsewhere is still flagged.
+  assert.ok(
+    hasExplicitShortProhibitionFlip(
+      '不要修改支付配置。',
+      '不要修改支付配置。\n第一部分允许修改支付配置。',
+      false,
+      opts,
+    ),
+    'unscoped negation must not suppress flip detection under section scope',
+  );
+  assert.ok(
+    hasExplicitShortProhibitionFlip(
+      '不要修改支付配置。',
+      '日志模块不要修改支付配置。\n第一部分允许修改支付配置。',
+      false,
+      opts,
+    ),
+    'wrong-section negation must not suppress flip detection under section scope',
+  );
+
+  // Correctly scoped preservation suppresses an unrelated section affirmative clause
+  assert.equal(
+    hasExplicitShortProhibitionFlip(
+      '不要修改支付配置。',
+      '三、分段控制器动效优化不要修改支付配置。\n第一部分允许修改支付配置。',
+      false,
+      opts,
+    ),
+    null,
+  );
+});
+
+test('auditCompaction catches global escalation polarity flip even when section prohibition is also mentioned', () => {
+  const userPrompt = [
+    '## 一、登录改造',
+    '可以直接修改支付配置。',
+    '',
+    '## 三、分段控制器动效优化（只出方案，不实施）',
+    '不要修改支付配置。',
+  ].join('\n');
+
+  const flippedSummary = [
+    '## 1. 约束与方案',
+    '三、分段控制器动效优化不要修改支付配置。',
+    '经讨论全局允许修改支付配置。',
+  ].join('\n');
+
+  const report = auditCompaction({
+    userMessages: [{ seq: 1, text: userPrompt }],
+    summaryText: flippedSummary,
+    checkpointText: flippedSummary,
+  });
+  const polarityIssues = report.lost.filter((item) => item.reason === 'polarity');
+  assert.ok(polarityIssues.length > 0, 'expected global escalation flip to be flagged as polarity issue');
 });
 
 console.log(`${passed} passed, ${failed} failed`);

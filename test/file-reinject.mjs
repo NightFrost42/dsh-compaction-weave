@@ -127,7 +127,7 @@ await test('disk-liveness-strips-active-workspace-files-tag', async () => {
           path: 'src/real.js',
           bytes: 80,
           truncated: true,
-          content: '```md\nCheck `src/only-inside-reinjected-missing.js`\n[... truncated ...]',
+          content: `\`\`\`md\nCheck ${join(ws, 'src', 'only-inside-reinjected-missing.js')}\n[... truncated ...]\`\`\``,
         },
       ],
       totalBytes: 80,
@@ -136,7 +136,7 @@ await test('disk-liveness-strips-active-workspace-files-tag', async () => {
     const summaryText = [
       'Verified `src/real.js`.',
       reinjected,
-      'Still track `src/summary-missing.js` outside block.',
+      `Still track ${join(ws, 'src', 'summary-missing.js')} outside block.`,
     ].join('\n\n');
 
     const candidates = extractCandidatePaths({ session, summaryText });
