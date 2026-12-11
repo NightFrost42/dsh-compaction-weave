@@ -4,6 +4,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { zstdDecompressSync } from 'node:zlib';
 import {
   SessionBackupStore,
   createSessionBackup,
@@ -18,6 +19,8 @@ import { SessionStateStore } from '../lib/state.js';
 import { CompactionJournal } from '../lib/journal.js';
 import { ContinuationProgressStore } from '../lib/continuation-progress.js';
 import { StockTransactionAdapter } from '../lib/transaction.js';
+import { safeSessionRequestHeader, safeSessionToolHistory } from '../lib/meter.js';
+import { apply as applyWeavePlugin } from '../lib/index.js';
 
 const results = [];
 async function test(name, fn) {
@@ -521,6 +524,158 @@ await test('summarizeBackups-pins-baseline-reuses-identical-sha-and-defaults-res
   const restored = await restoreSessionBackup(ws.backupStore, { sessionId, logPath });
   assert.equal(restored.backupId, b1.backupId);
   assert.deepEqual(fs.readFileSync(logPath), bytesOriginal);
+});
+
+await test('sqlite-snapshot-backup-creation-reuse-and-structured-restore-refusal', async () => {
+  const ws = makeTempWorkspace('sqlite-snapshot-');
+  const sessionId = 'sqlite-sess-1';
+  const header = { version: 4, id: sessionId, createdAt: 1000, isSeeded: false, delegationDepth: 0 };
+  const events = [
+    { type: 'turn/start', seq: 0, time: 1001, data: { turn: 1 } },
+    {
+      type: 'user/message',
+      seq: 1,
+      time: 1002,
+      data: { id: 'u1', role: 'user', content: [{ type: 'text', text: 'Keep SQLite safe.' }], source: { kind: 'user' } },
+    },
+    { type: 'turn/end', seq: 2, time: 1003, data: { turn: 1 } },
+  ];
+  const fakeSession = {
+    id: sessionId,
+    seq: events.length,
+    header,
+    surface: { nodes: [1], replaceGeneration: 2 },
+    eventAt: (seq) => events[seq],
+    snapshotEvents: () => events,
+  };
+  const fakePersistence = {
+    async stat(id) {
+      if (id !== sessionId) return null;
+      return { header, revision: 1 };
+    },
+  };
+
+  const created = await createSessionBackup(ws.backupStore, {
+    session: fakeSession,
+    sessionPersistence: fakePersistence,
+    stateStore: ws.stateStore,
+    reason: 'manual',
+    reuseIdentical: true,
+  });
+  assert.equal(created.ok, true);
+  assert.equal(created.manifest.source.kind, 'sqlite-snapshot');
+  assert.equal(created.manifest.source.rawLogFilename, 'session-snapshot.jsonl.zstd');
+  assert.equal(created.manifest.source.encoding, 'zstd');
+  assert.equal(created.manifest.source.logPath, null);
+  assert.ok(fs.existsSync(created.backupPath));
+
+  const lines = zstdDecompressSync(fs.readFileSync(created.backupPath))
+    .toString('utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  assert.equal(lines.length, 1 + events.length);
+  assert.equal(lines[0].id, sessionId);
+  assert.equal(lines[2].data.id, 'u1');
+
+  const verified = verifySessionBackup(ws.backupStore, sessionId, created.backupId);
+  assert.equal(verified.ok, true);
+
+  const reused = await createSessionBackup(ws.backupStore, {
+    session: fakeSession,
+    sessionPersistence: fakePersistence,
+    stateStore: ws.stateStore,
+    reason: 'manual',
+    reuseIdentical: true,
+  });
+  assert.equal(reused.reused, true);
+  assert.equal(reused.backupId, created.backupId);
+
+  await assert.rejects(
+    restoreSessionBackup(ws.backupStore, {
+      sessionId,
+      backupId: created.backupId,
+      sessionPersistence: fakePersistence,
+    }),
+    (err) => {
+      assert.equal(err.code, 'SQLITE_RESTORE_UNSUPPORTED');
+      assert.equal(err.backupPath, created.backupPath);
+      return true;
+    },
+  );
+});
+
+await test('safe-session-state-readers-and-sqlite-adapter-info-log', async () => {
+  const events = [
+    { type: 'turn/start', seq: 0, data: { turn: 1 } },
+    { type: 'request/header', seq: 1, data: { header: { config: { provider: 'deepseek', model: 'deepseek-chat' }, tools: [{ name: 'read_file' }] } } },
+    { type: 'user/message', seq: 2, data: { id: 'u1', role: 'user', content: [] } },
+  ];
+  const detachedTypeErrorSession = {
+    seq: 2,
+    baseSeq: 0,
+    eventAt: (seq) => events[seq],
+    requestHeader() {
+      throw new TypeError("Cannot read properties of undefined (reading 'getState')");
+    },
+    toolHistory() {
+      throw new TypeError("Cannot read properties of undefined (reading 'getState')");
+    },
+  };
+  const headerFromFallback = safeSessionRequestHeader(detachedTypeErrorSession);
+  assert.equal(headerFromFallback.config.provider, 'deepseek');
+  assert.equal(headerFromFallback.tools[0].name, 'read_file');
+  assert.equal(safeSessionToolHistory(detachedTypeErrorSession), undefined);
+
+  const unregisteredSession = {
+    seq: 0,
+    requestHeader() {
+      throw Object.assign(new Error('unregistered'), { code: 'SESSION_STATE_UNREGISTERED' });
+    },
+    toolHistory() {
+      throw Object.assign(new Error('unregistered'), { code: 'SESSION_STATE_UNREGISTERED' });
+    },
+  };
+  assert.equal(safeSessionRequestHeader(unregisteredSession), undefined);
+  assert.equal(safeSessionToolHistory(unregisteredSession), undefined);
+
+  const unrelatedErrorSession = {
+    requestHeader() {
+      throw new Error('unrelated bug');
+    },
+    toolHistory() {
+      throw new Error('unrelated tool bug');
+    },
+  };
+  assert.throws(() => safeSessionRequestHeader(unrelatedErrorSession), /unrelated bug/);
+  assert.throws(() => safeSessionToolHistory(unrelatedErrorSession), /unrelated tool bug/);
+
+  const infos = [];
+  const warns = [];
+  let injectCb = null;
+  const fakeCtx = {
+    scope: { runtime: {} },
+    on() {},
+    provide() {},
+    logger: { info: (m) => infos.push(String(m)), warn: (m) => warns.push(String(m)) },
+    inject(deps, cb) {
+      if (Array.isArray(deps) && deps[0] === 'sessionPersistence' && deps[1] === 'sessions') {
+        injectCb = cb;
+      }
+    },
+  };
+  applyWeavePlugin(fakeCtx, {});
+  assert.equal(typeof injectCb, 'function');
+  let providedTx = false;
+  injectCb({
+    sessionPersistence: { compactStorage() {}, markerPath() {} },
+    sessions: { get() {}, list() { return []; } },
+    logger: fakeCtx.logger,
+    provide() { providedTx = true; },
+  });
+  assert.equal(providedTx, false);
+  assert.equal(warns.some((m) => m.includes('stock transaction support unavailable')), false);
+  assert.equal(infos.some((m) => m.includes('SQLite persistence')), true);
 });
 
 console.log(

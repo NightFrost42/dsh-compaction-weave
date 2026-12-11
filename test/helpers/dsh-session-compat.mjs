@@ -26,6 +26,7 @@ export async function loadDshSessionCompat(modulesDir = process.env.DSH_TEST_NOD
   let validateSessionEventData;
   let PersistedSessionDataService = null;
   let ArraySessionData = null;
+  let inMemorySessionDataService = null;
 
   if (isSplitStore) {
     const storeMod = await import(pathToFileURL(storeEntry).href);
@@ -37,9 +38,79 @@ export async function loadDshSessionCompat(modulesDir = process.env.DSH_TEST_NOD
     PersistedSessionDataService = persistedMod.PersistedSessionDataService;
     validateSessionEventData = dshSession.validateSessionEventData;
 
+    const canonicalHeader = storeMod.canonicalHeader;
+    const readHeaderEntry = (data) => {
+      let header = null;
+      const endSeq = typeof data?.seq === 'number' ? data.seq : 0;
+      const minSeq = typeof data?.inheritedEventCount === 'number' ? data.inheritedEventCount : 0;
+      for (let seq = Math.max(0, endSeq - 1); seq >= minSeq; seq -= 1) {
+        const event = typeof data.eventAt === 'function' ? data.eventAt(seq) : data.events?.[seq];
+        if (event?.type === 'request/header' && event.data?.header) {
+          header = typeof canonicalHeader === 'function' ? canonicalHeader(event.data.header) : event.data.header;
+          break;
+        }
+      }
+      return { value: header, meta: { registered: true, asOfSeq: endSeq, error: false } };
+    };
+    const readContextEntry = (data) => {
+      let context = null;
+      const endSeq = typeof data?.seq === 'number' ? data.seq : 0;
+      const minSeq = typeof data?.inheritedEventCount === 'number' ? data.inheritedEventCount : 0;
+      for (let seq = Math.max(0, endSeq - 1); seq >= minSeq; seq -= 1) {
+        const event = typeof data.eventAt === 'function' ? data.eventAt(seq) : data.events?.[seq];
+        if (event?.type === 'request/context' && event.data) {
+          context = { ...event.data };
+          break;
+        }
+      }
+      return { value: context, meta: { registered: true, asOfSeq: endSeq, error: false } };
+    };
+    const readToolHistoryEntry = (data) => {
+      const headerEntry = readHeaderEntry(data);
+      const tools = Array.isArray(headerEntry.value?.tools) ? [...headerEntry.value.tools] : [];
+      const ids = tools.map((_, i) => i);
+      const declared = Object.create(null);
+      const available = [];
+      tools.forEach((tool, i) => {
+        if (tool?.name) {
+          declared[tool.name] = i;
+          if (!available.includes(tool.name)) available.push(tool.name);
+        }
+      });
+      return {
+        value: {
+          pool: tools,
+          headers: undefined,
+          declared,
+          active: ids,
+          available,
+          baselineSeq: undefined,
+          history: { tools: ids, updates: [] },
+        },
+        meta: { registered: true, asOfSeq: headerEntry.meta.asOfSeq, error: false },
+      };
+    };
+    inMemorySessionDataService = {
+      getState(data, key) {
+        if (key === 'requestHeader') return readHeaderEntry(data);
+        if (key === 'requestContext') return readContextEntry(data);
+        if (key === 'toolHistory') return readToolHistoryEntry(data);
+        return { value: undefined, meta: { registered: false, asOfSeq: data?.seq ?? 0, error: false } };
+      },
+      getStates(data, keys) {
+        const targetKeys = Array.isArray(keys) ? keys : ['requestHeader', 'requestContext', 'toolHistory'];
+        const entries = {};
+        for (const key of targetKeys) entries[key] = this.getState(data, key);
+        return { asOfSeq: data?.seq ?? 0, entries };
+      },
+    };
+
     const probeHeader = dshSession.buildSessionHeader('surface-probe', { cwd: process.cwd(), isSeeded: false });
     const probeLog = dshSession.checkSessionLog('surface-probe', probeHeader, [], 0, 'snapshot');
-    const probeSess = Session.fromData(new ArraySessionData(probeLog), { mode: 'create', projections: [] });
+    const probeSess = Session.fromData(new ArraySessionData(probeLog, inMemorySessionDataService), {
+      mode: 'create',
+      projections: [],
+    });
     SurfaceManager = probeSess.surface.constructor;
   } else {
     Session = dshSession.Session;
@@ -83,7 +154,7 @@ export async function loadDshSessionCompat(modulesDir = process.env.DSH_TEST_NOD
     const resolvedHeader = makeHeader(id, { header });
     const emptyHeader = { ...resolvedHeader, isSeeded: false };
     const emptyLog = dshSession.checkSessionLog(id, emptyHeader, [], 0, 'snapshot');
-    const data = new ArraySessionData(emptyLog);
+    const data = new ArraySessionData(emptyLog, inMemorySessionDataService);
     const session = Session.fromData(data, { mode: 'create', projections });
     session.header = resolvedHeader;
     session.inheritedEventCount = inheritedEventCount;
@@ -102,7 +173,7 @@ export async function loadDshSessionCompat(modulesDir = process.env.DSH_TEST_NOD
       return Session.fromRestore(id, events, header, inheritedEventCount, 'detached', projections);
     }
     const log = dshSession.checkSessionLog(id, header, events, inheritedEventCount, 'restore');
-    const data = new ArraySessionData(log);
+    const data = new ArraySessionData(log, inMemorySessionDataService);
     return Session.fromData(data, { mode: 'restore', projections });
   }
 
@@ -144,7 +215,7 @@ export async function loadDshSessionCompat(modulesDir = process.env.DSH_TEST_NOD
     }
     const resolvedHeader = makeHeader(id, { header, cwd });
     const log = dshSession.checkSessionLog(id, resolvedHeader, [], 0, 'snapshot');
-    const data = new ArraySessionData(log);
+    const data = new ArraySessionData(log, ctx?.sessionData ?? inMemorySessionDataService);
     const session = store.prepare(data, { mode: 'create' });
     store.enter(session);
     store.announce(session);
