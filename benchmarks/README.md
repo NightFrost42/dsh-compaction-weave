@@ -2,7 +2,7 @@
 
 > **Legacy in-repo snapshot (`P0 + B01–B11`, excluded from release tarballs)**: The actively maintained standalone **MIT** benchmark harness (`P0 + B01–B14` + `long-100k` chained multi-task runs, multi-arm subprocess isolation, and official HuggingFace/GitHub dataset fetching, spun out from this directory and maintained by the same author `NightFrost42`) lives at [**https://github.com/NightFrost42/agent-compaction-bench**](https://github.com/NightFrost42/agent-compaction-bench). Backed by the open source code and full Git history of both repositories, the author guarantees **zero benchmark-specific tuning or cheating** and warmly welcomes independent audits and `--sampling random --seed <seed>` blind testing.
 
-See [release validation and historical results](../docs/en/testing.md) for the exact version behind each score. The `v0.8.16` maintenance release used offline regression and local host tests. Live benchmark results retain their original version labels.
+See [release validation and historical results](../docs/en/testing.md) for the exact version behind each score. The `v0.8.17` maintenance release used offline regression and local host tests. Live benchmark results retain their original version labels.
 
 Reproducible, model-agnostic agent & context-compaction benchmark harness (`P0` smoke calibration + `B01–B11` suite) supporting arbitrary OpenAI-compatible APIs, deterministic sampling, controlled dual concurrency, hardened Docker Tier-2 toolchains, and distortion-free **Metrics v2** reporting.
 
