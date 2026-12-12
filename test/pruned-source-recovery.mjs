@@ -11,6 +11,7 @@ import { historySourceSeqs } from '../lib/history-source.js';
 import { __test as tools } from '../lib/tools.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
 import { resolveConfig } from '../lib/config.js';
+import { EN_V2_SECTION_TITLES } from '../lib/validate.js';
 import { approxTokens, blocksToText } from '../lib/meter.js';
 
 const results = [];
@@ -106,7 +107,7 @@ async function hostPruner() {
   });
 }
 
-async function engineRecovery({ continuation, createSession }) {
+async function engineRecovery({ continuation, createSession, hostVersion = null }) {
   const root = await mkdtemp(join(tmpdir(), 'weave-pruned-engine-'));
   let engine;
   try {
@@ -132,10 +133,9 @@ async function engineRecovery({ continuation, createSession }) {
       message: { id: randomUUID(), role: 'tool', toolCallId: id, source: { kind: 'tool', callId: id }, isError: id === 'B', content: text(bodies[id]) },
       ...(id === 'B' ? { error: { name: 'DiagnosticError', code: 'FIXTURE_ERROR' } } : {}),
     }, { surfaceOp: 'append', sourceEventSeqs: [calls.find(call => call.data.callId === id).seq] }));
-    const headings = ['Primary Request and Intent', 'Key Technical Concepts', 'Files and Code Sections', 'Errors and Fixes', 'Problem Solving', 'All User Messages', 'Pending Tasks', 'Work Completed', 'Context for Continuing Work'];
     const summary = continuation
       ? '## Goal\nReview the archived diagnostics.\n## State\nHistorical output is retained in the archive.\n## Next\nReview the source evidence.\n## Uncertain\nNo independent verification.'
-      : headings.map((heading, i) => `## ${i + 1}. ${heading}\n${i === 0 ? 'Review the archived diagnostics.' : i === 5 ? '[filled by engine]' : '(none)'}`).join('\n\n');
+      : EN_V2_SECTION_TITLES.map((heading, i) => `## ${i + 1}. ${heading}\n${i === 0 ? 'Review the archived diagnostics.' : i === 3 ? '[filled by engine]' : '(none)'}`).join('\n\n');
     const modelCalls = [];
     const ctx = { on() {}, provide() {}, logger: { info() {}, warn() {} }, sessions: { async flush() {} },
       tokenMeter: { measure(s) { const nodes = s.surface.nodes.map(seq => ({ seq, tokens: approxTokens(blocksToText(s.deriveEventMessage(s.eventAt(seq))?.content)) })); return { nodes, totalTokens: nodes.reduce((total, node) => total + node.tokens, 0) }; } },
@@ -181,7 +181,7 @@ async function engineRecovery({ continuation, createSession }) {
     const summaryEvent = active.snapshotEvents().findLast(current => current.type === 'compaction/summary');
     assert.deepEqual(summaryEvent.data.shadowedSeqs, selected);
     assert.ok(!summaryEvent.data.shadowedSeqs.includes(originals[0].seq));
-    return { hostVersion: '0.2.2-rc.3', nativeSession: Boolean(createSession), continuation, modelCalls: modelCalls.length, selectedSeqs: selected, archivedSeqs: span.entries.map(entry => entry.seq), originals: originals.map(current => current.seq), originalEventsUnchanged: true, exactMiddleRecovered: true };
+    return { prunerVersion: '0.2.2-rc.3', hostVersion, nativeSession: Boolean(createSession), continuation, modelCalls: modelCalls.length, selectedSeqs: selected, archivedSeqs: span.entries.map(entry => entry.seq), originals: originals.map(current => current.seq), originalEventsUnchanged: true, exactMiddleRecovered: true };
   } finally {
     engine?.dispose();
     await rm(root, { recursive: true, force: true });
@@ -394,8 +394,9 @@ if (auditSource) for (const continuation of [false, true]) {
 if (hostModules && auditSource) {
   const { loadDshSessionCompat } = await import('./helpers/dsh-session-compat.mjs');
   const { createDetachedSession } = await loadDshSessionCompat(hostModules);
+  const { version: hostVersion } = JSON.parse(await readFile(join(hostModules, '@deepseek-ai/dsh-session/package.json'), 'utf8'));
   for (const continuation of [false, true]) {
-    await test(`rc3-native-session-pruner-and-production-engine-${continuation ? 'continuation' : 'ordinary'}`, () => engineRecovery({ continuation, createSession: id => createDetachedSession({ id }) }));
+    await test(`rc3-native-session-pruner-and-production-engine-${continuation ? 'continuation' : 'ordinary'}`, () => engineRecovery({ continuation, hostVersion, createSession: id => createDetachedSession({ id }) }));
   }
 }
 
