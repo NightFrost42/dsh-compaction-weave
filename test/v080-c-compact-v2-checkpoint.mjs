@@ -242,6 +242,65 @@ async function createHarness({ extraConfig = {}, windowTokens = 160000, streamHa
   return { root, session, events, surface, calls, engine, agent, addSystem, addUser, addAssistant, measure, cleanup };
 }
 
+await test('goal-rounds-deferred-pressure-does-not-persist-a-false-breaker-or-retry-indefinitely', async () => {
+  const f = await createHarness({
+    windowTokens: 65000,
+    // Isolate the hard refusal from the independent emergency archive rescue.
+    extraConfig: { summaryRetryCount: 0, retainTokens: null, summaryRetryDelayMs: 0, snipEnabled: false },
+    streamHandler: async function* () {
+      yield { type: 'reasoning-delta', text: 'no summary text' };
+      yield { type: 'finish', kind: 'stop', usage: { inputTokens: 120, outputTokens: 4096, reasoningTokens: 4096 } };
+    },
+  });
+  try {
+    const { engine, session, agent, calls } = f;
+    f.addSystem('Sys');
+    f.addUser('Keep strict audit trail.');
+    for (let i = 0; i < 33; i++) {
+      f.addAssistant('Diagnostic execution output chunk '.repeat(180));
+      f.addUser('Step ' + i);
+    }
+    const queued = [];
+    agent.inbox = { nextStep: queued, nextTurn: [], prepend: (_, msg) => queued.unshift(msg) };
+    let preStep;
+    engine._registerPreStepHook({ on(name, fn) { if (name === 'agent/pre-step') preStep = fn; } });
+    let entered = 0;
+    const step = async round => {
+      const message = { id: 'goal-' + round, role: 'user',
+        source: { kind: 'goal', goalId: 'fixture', revision: 1, round },
+        content: [{ type: 'text', text: '<goal_round>\nObjective: "Continue on task B"\nRound: ' + round +
+          '/20\n' + 'continue working toward objective. '.repeat(10) + '</goal_round>' }] };
+      session.append('turn/start', { turn: round });
+      const signal = new AbortController().signal;
+      await preStep({ agent, messages: [message], signal }, async () => {
+        entered++;
+        session.append('user/message', message, { surfaceOp: 'append' });
+        f.addAssistant('more tool evidence. '.repeat(64));
+      });
+      session.append('turn/end', { turn: round, reason: { kind: 'completed' } });
+    };
+    for (let round = 1; round <= 13; round++) await step(round);
+    assert.equal(entered, 13);
+    assert.equal(calls.length, engine.config.failureThreshold, 'soft retries remain bounded as the tail grows');
+    assert.equal(engine.sessionState.read(session.id).failures, 0);
+    assert.equal(engine.sessionState.read(session.id).stopped, false);
+    assert.equal(session.surface.replaceGeneration, 0);
+    assert.equal(queued.length, 0);
+    f.addUser('Any progress on B?');
+    f.addAssistant('A is already verified. '.repeat(80));
+    const continued = await engine.compactIfNeeded(agent, 'pressure', new AbortController().signal);
+    assert.equal(continued?.reusedCooldown, true, 'appending a human message does not reset the retry limit');
+    assert.equal(calls.length, engine.config.failureThreshold);
+    f.addAssistant('hard wall '.repeat(3000));
+    await assert.rejects(step(14));
+    assert.equal(entered, 13);
+    assert.equal(engine.sessionState.read(session.id).failures, 1, 'the hard failure still counts');
+    assert.deepEqual(queued.map(m => m.id), ['goal-14']);
+  } finally {
+    await f.cleanup();
+  }
+});
+
 // ── Group 1: v2 defaults, EN/ZH strict 4-section writes & Section 4 caps ─────
 
 await test('group1-v2-contracts-and-en-zh-compact-section4-quotas', async () => {

@@ -260,7 +260,40 @@ await test('deferred-auto-does-not-report-recovery-or-100-percent', async ({ eng
   const report = JSON.parse(await readFile(join(engine.diagnostics.root, files[0]), 'utf8'));
   assert.equal(report.outcome, 'deferred');
   assert.equal(report.attempts[0].outcome, 'failed');
+  // The resolved model can change without a window or plugin settings change.
+  session.requestHeader = () => ({ config: { provider: 'p', model: 'new-model' } });
+  agent.options.model = 'new-model';
+  const retry = await engine.compactIfNeeded(agent, 'pressure', signal());
+  assert.equal(retry.deferred, true);
+  assert.notEqual(retry.reusedCooldown, true);
+  assert.equal(calls.length, 2);
+  assert.equal(engine.sessionState.read(session.id).failures, 0);
 }, { continuationEnabled: false, cachePreservePrefix: false });
+
+await test('pressure-empty-summary-then-billing-failure-still-counts', async ({ engine, agent, ctx, session, add, calls }) => {
+  add('user', 'Read the files.');
+  add('assistant', 'Earlier output '.repeat(2100));
+  add('user', 'Continue.');
+  session.append('turn/start', { turn: 1 });
+  const measured = await engine._measure(session);
+  engine._resolveSpec = async () => ({
+    thresholdTokens: measured.totalTokens - 1000, messageBudgetTokens: measured.totalTokens + 1000,
+    retainTokens: 1, policy: engine.config,
+  });
+  ctx.llm.stream = async function* (req) {
+    calls.push(req);
+    if (calls.length > 1) throw Object.assign(new Error('Insufficient balance'), { code: 'INSUFFICIENT_BALANCE', status: 402 });
+    yield { type: 'finish', kind: 'stop' };
+  };
+  await assert.rejects(engine.compactIfNeeded(agent, 'pressure', signal()), error => {
+    const chain = error.cause?.failures ?? error.failures;
+    assert.deepEqual(chain?.map(f => f.code), ['EMPTY_SUMMARY', 'INSUFFICIENT_BALANCE']);
+    return true;
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(engine.sessionState.read(session.id).failures, 1);
+  assert.equal(engine._deferredCompactions.has(session.id), false);
+}, { continuationEnabled: false, cachePreservePrefix: false, summaryRetryCount: 1, summaryRetryDelayMs: 0 });
 
 await test('v2-inline-user-bytes-are-counted-once', async ({ engine, session, agent, add }) => {
   const text = '保留项目说明。🙂';
