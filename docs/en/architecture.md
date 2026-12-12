@@ -69,7 +69,7 @@ To eliminate in-place HMR upgrade collisions inside DSH's Plugin Manager, `scrip
 
 > **Third-party accounting / audit plugin contract (`surfaceOp: replace` vs append-only JSONL)**: Every Weave compaction updates the visible conversation view through DSH `surfaceOp: replace` while leaving the underlying JSONL log strictly append-only. External accounting or auditing plugins must subscribe to `surface` replacement events (or read the active `surface` snapshot) instead of assuming incremental 1:1 raw JSONL line appends.
 
-The `lib/` runtime comprises `94` `lib/**/*.js` source files (**`93` non-client ESM modules enforced at 0 cycles** by `scripts/check.mjs`) compiled into `2` self-contained single-file entry bundles (`bundle-index.mjs`, `bundle-engine.mjs`):
+The `lib/` runtime comprises `95` `lib/**/*.js` source files (**`94` non-client ESM modules enforced at 0 cycles** by `scripts/check.mjs`) compiled into `2` self-contained single-file entry bundles (`bundle-index.mjs`, `bundle-engine.mjs`):
 
 | Module | Responsibility |
 | --- | --- |
@@ -87,4 +87,4 @@ The `lib/` runtime comprises `94` `lib/**/*.js` source files (**`93` non-client 
 | `transaction*.js`, `journal.js`, `state.js`, `session-backup.js`, `bili-conflict.js` | Transactions, worker-safe locks, full backups, and `billion-context` migration |
 | `failure-diagnostics.js`, `audit-reject.js`, `audit-fallback.js`, `reconstruct.js` | Redacted diagnostics, `missing-window` / `sourceKind` surfacing, instant pinned fallback, and deterministic line repair |
 | `settings-schema.js`, `summary-config.js`, `client.js` | Settings SSOT, hot storage, and localized UI |
-| `test/` | Offline regression suites (`132`; legacy prose regex specs archived in `test/archived-regex/`) and DSH host integration suites (`9`) |
+| `test/` | Offline regression suites (`136`; legacy prose regex specs archived in `test/archived-regex/`) and DSH host integration suites (`10`) |
