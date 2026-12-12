@@ -923,7 +923,7 @@ await test('dsh-0.2.3-alpha4-reference-policy-first-party-kinds-and-im-boundary'
   assert.equal(auditRes.lost.length, 0);
 });
 
-function createRpcHarness(root) {
+function createRpcHarness(root, base = {}) {
   let configHook = null;
   let routeHandler = null;
   let runtimeRef = null;
@@ -965,7 +965,7 @@ function createRpcHarness(root) {
       },
       logger: { info() {}, warn() {} },
     },
-    { engine: { archiveDir: join(root, 'archive') } },
+    { engine: { archiveDir: join(root, 'archive'), ...base } },
   );
   const invokeRpc = async (payload) => {
     const req = makeRpcRequest({
@@ -987,12 +987,13 @@ function createRpcHarness(root) {
   };
 }
 
-async function withRpcHarness(fn) {
+async function withRpcHarness(fn, base = {}) {
   const root = mkdtempSync(join(tmpdir(), 'weave-self-check-'));
   const priorHome = process.env.DSH_HOME;
   process.env.DSH_HOME = root;
   try {
-    const harness = createRpcHarness(root);
+    const harness = createRpcHarness(root, base);
+    harness.base = base;
     try {
       await fn(harness);
     } finally {
@@ -1004,6 +1005,41 @@ async function withRpcHarness(fn) {
     rmSync(root, { recursive: true, force: true });
   }
 }
+
+await test('status-uses-one-state-snapshot-and-honors-persisted-and-in-memory-breakers', () => withRpcHarness(async h => {
+  const id = 'reopen-session';
+  const job = {
+    version: 1, jobId: 'resume-1', trigger: 'manual', status: 'interrupted', interruptReason: 'crash',
+    createdAt: '2026-12-01T01:00:00.000Z', updatedAt: '2026-12-01T01:01:00.000Z',
+    remainingSeqs: [10, 11], remainingSourceSha256: 'a'.repeat(64),
+    initialTotalNodes: 4, completedNodes: 2, initialTotalTokens: 8000, completedTokens: 4000,
+    completedChunks: 1, waveCount: 1, batchCheckpointSeqs: [5], consecutiveFailures: 1,
+    allowForeignFallback: false, checkpointMeta: {},
+  };
+  let diskStopped = false, reads = 0;
+  const engine = {
+    config: { failureThreshold: 3 }, _stopped: new Map(),
+    sessionState: { read(sid) { assert.equal(sid, id); reads++; return { stopped: diskStopped, resumableCompaction: job }; } },
+  };
+  h.runtime.registerEngine(engine);
+  for (const [onDisk, inMemory, expected] of [[true, false, false], [false, true, false], [false, false, true]]) {
+    diskStopped = onDisk;
+    engine._stopped.set(id, inMemory);
+    reads = 0;
+    const { value } = await h.invokeRpc({ method:'status', params:{ sessionId:id } });
+    assert.equal(value.resumable?.remainingNodes, 2);
+    assert.equal(value.resumable.canAutoResume, expected);
+    assert.equal(value.stopped, !expected);
+    assert.equal(reads, 1);
+  }
+}));
+
+await test('settings-inherit-custom-ratios-and-attachment-limits-without-creating-overrides', () => withRpcHarness(async h => {
+  const result = (await h.invokeRpc({method:'get'})).value;
+  for (const [key, value] of Object.entries(h.base)) assert.equal(result.inheritedPolicyConfig[key], value, key);
+  assert.equal(result.config, null);
+}, { thresholdRatio:0.73, minimumReductionRatio:0.28, summaryReasoningEffort:'low', maxVisibleImages:0,
+  maxVisibleAttachmentBytes: 4194304, archiveWarnBytes:0, summaryCjkTokensPerChar:0.85 }));
 
 await test('settings-get-reports-loaded-versions-and-tracks-isolated-engines', () => withRpcHarness(async h => {
   const installedVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;

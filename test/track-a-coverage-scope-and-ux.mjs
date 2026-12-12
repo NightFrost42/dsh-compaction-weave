@@ -1056,6 +1056,25 @@ for (const language of ['zh', 'en']) {
   });
 }
 
+await test('settings-display-inherited-limits-without-saving-them-as-local-overrides', async () => {
+  const inheritedPolicyConfig = {
+    thresholdRatio: 0.73, minimumReductionRatio: 0.28, summaryReasoningEffort:'low',
+    maxVisibleImages: 0, maxVisibleAttachmentBytes: 4 * 1024 * 1024, archiveWarnBytes: 0,
+    summaryCjkTokensPerChar: 0.85,
+  };
+  const h = mountClientSettings({language:'en', rpcHandler: ({method}) => method === 'models'
+    ? {providers:[]} : {config:null, inheritedPolicyConfig}});
+  const tree = await h.settle();
+  for (const [key, value] of Object.entries({
+    'summary-threshold':73, 'minimum-reduction':28, 'summary-reasoning-effort':'low',
+    'max-visible-images':0, 'max-visible-attachment-mb':4, 'archive-warn-mb':0,
+    'summary-cjk-tokens-per-char':0.85,
+  })) assert.equal(String(h.field(tree,'weave-'+key).props.value), String(value), key);
+  await h.button(tree,'Save').props.onClick();
+  const params = h.requests.find(r=>r.method==='set').params;
+  for (const key of Object.keys(inheritedPolicyConfig)) assert(!Object.hasOwn(params, key), key);
+});
+
 await test('a3-prompt-neutral-guidance-and-provenance-redlines', () => {
   const zhInstr = buildCompactionInstruction('zh');
   const enInstr = buildCompactionInstruction('en');
