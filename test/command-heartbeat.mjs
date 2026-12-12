@@ -29,7 +29,32 @@ await test('final-response-stops-heartbeats-before-handler-retires',async()=>{co
 await test('writeProcessing-error-does-not-replace-native-outcome',async()=>{const f=fixture();f.response.writeProcessing=()=>{throw new Error('socket closed');};assert.equal(await f.run(()=>19),19);assert.equal(f.response.listenerCount('close'),0);});
 for(const request of [{method:'GET'},{url:'/api/commands/other'},{url:'/other/api/commands/execute'}])await test('unrelated-request-bypasses-scope-'+JSON.stringify(request),async()=>{const f=fixture(request);await f.run(async()=>sleep(12));assert.equal(f.response.pulses,0);});
 await test('ordinary-command-on-same-endpoint-has-no-opt-in',async()=>{const f=fixture();await f.scope.handle(f.request,f.response,async()=>sleep(15));assert.equal(f.response.pulses,0);});
-await test('concurrent-requests-do-not-share-response-state',async()=>{const a=fixture(),b=fixture();await Promise.all([a.run(async()=>{await sleep(8);a.response.emit('close');}),b.run(async()=>sleep(30))]);assert.ok(b.response.pulses>a.response.pulses);});
+await test('concurrent-requests-do-not-share-response-state',async()=>{
+  const a=fixture(),b=fixture();
+  const bothRunning=Promise.withResolvers(),received=Promise.withResolvers();
+  let afterClose;
+  const write=b.response.writeProcessing;
+  b.response.writeProcessing=function(){
+    write.call(this);
+    if(afterClose && this.pulses>afterClose.b && this.pulses>afterClose.a) received.resolve();
+  };
+  const timeout=setTimeout(()=>received.reject(new Error('no independent heartbeat after close')),2000);
+  try {
+    await Promise.all([
+      a.run(async()=>{
+        await bothRunning.promise;
+        a.response.emit('close');
+        afterClose={a:a.response.pulses,b:b.response.pulses};
+        await received.promise;
+      }),
+      b.run(async()=>{bothRunning.resolve();await received.promise;}),
+    ]);
+    assert.ok(afterClose.a>0 && afterClose.b>0);
+    assert.equal(a.response.pulses,afterClose.a);
+    assert.ok(b.response.pulses>a.response.pulses);
+    assert.ok(b.response.pulses>afterClose.b);
+  } finally {clearTimeout(timeout);}
+});
 await test('scope-disposal-stops-active-and-future-pulses',async()=>{const f=fixture();await f.run(async()=>{await sleep(10);f.scope.dispose();const n=f.response.pulses;await sleep(18);assert.equal(f.response.pulses,n);});const n=f.response.pulses;await f.run(()=>null);assert.equal(f.response.pulses,n);});
 await test('native-compact-wrapper-retains-identity-and-outcome',async()=>{const f=fixture();const result={kind:'success',text:'done',sourceEventSeq:9};const definition=decorateCompactCommand({name:'compact',definitionId:'native',handler:async i=>{assert.equal(i,f.invocation);await sleep(15);return result;}});assert.equal(await f.scope.handle(f.request,f.response,()=>definition.handler(f.invocation)),result);assert.ok(f.response.pulses>0);assert.equal(definition.definitionId,'native');});
 await test('non-compact-definition-remains-untouched',()=>{const d={name:'other',handler(){}};assert.equal(decorateCompactCommand(d),d);});
