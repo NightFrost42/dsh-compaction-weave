@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { auditCompaction } from '../lib/audit.js';
 import { compileAndValidateCheckpoint, validateContinuationAuditGate } from '../lib/checkpoint-compile.js';
 import { selectMemoryMessages } from '../lib/memory-policy.js';
 import { ZH_V2_SECTION_TITLES } from '../lib/validate.js';
@@ -21,6 +22,11 @@ function audit(source, candidate) {
 }
 
 const results = [];
+const observation = auditCompaction({
+  userMessages: [{ seq: 1, text: 'This video is 5s in production.' }],
+  summaryText: 'Discussed the video.', checkpointText: 'Discussed the video.',
+});
+assert.equal(observation.checked, 0, 'an observation is not a scoped instruction');
 for (const [name, source, candidate, rejection] of [
   ['quoted-flag-preserved', 'Do not use `--force`.', 'Do not use --force.'],
   ['quoted-flag-reversed', 'Do not pass `--force`.', 'Pass --force.', 'polarity'],
@@ -56,6 +62,12 @@ for (const [name, source, candidate, rejection] of [
   ['milliseconds-to-seconds', 'timeout=1000 milliseconds', 'timeout=1s'],
   ['wrong-milliseconds', 'timeout=1s', 'timeout=1 milliseconds', 'value'],
   ['wrong-seconds', 'timeout=1000 msec', 'timeout=1000s', 'value'],
+  ['prod-timeout-changed', 'Retry timeout must stay 30s in production.', 'Retry timeout is 10s in production.', 'value'],
+  ['prod-timeout-equivalent', 'Retry timeout must stay 30s in production.', 'Retry timeout is 30000ms in prod.'],
+  ['staging-independent', 'Retry timeout must stay 30s in production.', 'Retry timeout is 10s in staging.'],
+  ['prod-not-superseded-by-dev', 'Retry timeout must stay 30s in production.\nRetry timeout must stay 10s in dev.',
+    'Retry timeout is 10s in production.', 'value'],
+  ['timing-observation', 'I waited 30s in production.', 'I waited 10s in production.'],
 ]) {
   try {
     for (const [gate, verdict] of Object.entries(audit(source, candidate))) {

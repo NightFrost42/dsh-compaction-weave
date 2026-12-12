@@ -1178,8 +1178,13 @@ await test('v060-release-gate-p1-1-2-3-and-p2-1-8-security-locks-and-client-regr
           ],
         }),
       );
-      await new Promise((r) => setTimeout(r, 80));
-      const receiptTxt = await readFile(receiptPath, 'utf8');
+      // The configuration hook returns before the asynchronous rotation finishes.
+      const deadline = Date.now() + 5000;
+      let receiptTxt = await readFile(receiptPath, 'utf8');
+      while (Buffer.byteLength(receiptTxt) > 256 * 1024 && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 25));
+        receiptTxt = await readFile(receiptPath, 'utf8');
+      }
       assert.equal(receiptTxt.includes(siblingSecret), false, 'P1-1 must not leak sibling secret');
       assert.equal(receiptTxt.includes('some-llm-plugin'), false, 'P1-1 must not dump plugins tree');
       const lastLine = JSON.parse(receiptTxt.trim().split('\n').pop());
@@ -2122,6 +2127,13 @@ await test('ee09f93-audit-remediation-all-verified-p1-p2', async () => {
           const event = { seq: events.length, time: Date.now() + events.length, type, data };
           events.push(event);
           if (options.surfaceOp === 'append') surface.nodes.push(event.seq);
+          if (options.surfaceOp?.op === 'replace') {
+            const start = surface.nodes.indexOf(options.surfaceOp.startSeq);
+            const end = surface.nodes.indexOf(options.surfaceOp.endSeq);
+            assert.ok(start >= 0 && end >= start);
+            surface.nodes.splice(start, end - start + 1, event.seq);
+            surface.replaceGeneration++;
+          }
           return event;
         },
         replace(nextSurface) {
@@ -2133,16 +2145,14 @@ await test('ee09f93-audit-remediation-all-verified-p1-p2', async () => {
       sess.append('user/message', { id: 'u1', role: 'user', content: [{ type: 'text', text: 'Retry timeout must stay 30s in production.' }], source: { kind: 'user' } }, { surfaceOp: 'append' });
       sess.append('assistant/message', { message: { id: 'a2', role: 'assistant', content: [{ type: 'text', text: 'Noted. ' + 'Verbose deploy log entry '.repeat(800) }], source: { kind: 'model', provider: 'p', model: 'm' } } }, { surfaceOp: 'append' });
       sess.append('user/message', { id: 'u3', role: 'user', content: [{ type: 'text', text: 'Continue with database setup.' }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+      sess.append('assistant/message', { message: { id: 'a4', role: 'assistant', content: [{ type: 'text', text: 'Recent status. '.repeat(80) }], source: { kind: 'model' } } }, { surfaceOp: 'append' });
 
       const enHeadings = EN_V2_SECTION_TITLES.map((t, i) => `## ${i + 1}. ${t}`);
       const forgedBadSummary = [
-        `${enHeadings[0]} Database setup`,
-        `${enHeadings[1]} Deployment log review`,
-        `${enHeadings[2]} Retry timeout is 10s in production.`,
-        `${enHeadings[3]} Deploy pipeline verification`,
-        `${enHeadings[4]} Resume setup`,
-        `${enHeadings[5]} [corrupted-section-6]`,
-        `${enHeadings[6]} Pending database setup`,
+        `${enHeadings[0]}\nRetry timeout is 10s in production.`,
+        `${enHeadings[1]}\nDeployment log review`,
+        `${enHeadings[2]}\nResume database setup`,
+        `${enHeadings[3]}\n[filled by engine]`,
       ].join('\n\n');
       const fakeStream = async function* () {
         yield { type: 'text-delta', text: forgedBadSummary };
@@ -2154,6 +2164,13 @@ await test('ee09f93-audit-remediation-all-verified-p1-p2', async () => {
           logger: { info() {}, warn() {}, error() {} },
           emit() {},
           config: {},
+          sessions: { async flush() {} },
+          tokenMeter: { measure() {
+            const nodes = surface.nodes.map(seq => ({
+              seq, tokens: Math.ceil(JSON.stringify(sess.deriveEventMessage(events[seq]).content).length / 4),
+            }));
+            return { nodes, totalTokens: nodes.reduce((sum, node) => sum + node.tokens, 0) };
+          } },
           llm: {
             resolveModelInfo: async () => ({ contextWindow: 128000 }),
             stream: () => fakeStream(),
@@ -2180,8 +2197,18 @@ await test('ee09f93-audit-remediation-all-verified-p1-p2', async () => {
     const p11Res = await p11.engine
       .compactNow(p11.fakeAgent, new AbortController().signal, 'cmd-1', false, { focusInstruction: 'focus on db' })
       .catch((err) => ({ rejected: err }));
-    const p11SummaryText = p11Res?.rejected ? '' : p11.sess.snapshotEvents().filter((e) => e.type === 'compaction/end' || e.type === 'compaction/checkpoint').map((e) => JSON.stringify(e)).join('\n');
-    assert.ok(p11Res?.rejected || !p11SummaryText.includes('10s'), 'P1-1: /compact <focus> under fallback exhaustion must NEVER commit un-repaired 10s conflict');
+    const checkpoints = p11.sess.snapshotEvents().filter(e => e.type === 'user/message' && e.data.source?.kind === 'compact-checkpoint');
+    if (p11Res?.rejected) {
+      const error = p11Res.rejected;
+      assert.match(error.cause?.code ?? error.code, /^CONSTRAINT_(POLARITY_)?LOST$/, error.message);
+      assert.equal(checkpoints.length, 0);
+    } else {
+      assert.ok(p11Res?.compactionId);
+      assert.equal(checkpoints.length, 1);
+      const text = checkpoints[0].data.content.map(block => block.text).join('\n');
+      assert.match(text, /30s/);
+      assert.doesNotMatch(text, /10s/);
+    }
 
     // 2. P1-2: validateResumableCompaction preserves focusInstruction/softenCoverageForFocus AND /compact <focus> rejects overwriting checkpoints
     const p12Store = new SessionStateStore(join(root, 'p12-state'));
