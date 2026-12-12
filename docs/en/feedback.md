@@ -6,6 +6,12 @@ Choose the English or Chinese template in [GitHub Issues](https://github.com/Nig
 
 For a budget error, include the physical window reported by DSH, the matching `windowProviderMap` value, the main reply limit and whether the problem persists after reopening the session. Use “unknown” for missing values. Keep credentials and full request headers private.
 
+## Reporting without logs
+
+- For upgrades and settings, expand the runtime panel and choose **Copy redacted report**. It includes versions, engine counts, selected base settings and sources, and summary and cache counts.
+- On a failure or circuit breaker card, use **Copy redacted diagnostics**. It includes selected error categories, checkpoint progress and warm-up counts. It excludes chat text, session and diagnostic IDs, local paths and raw errors. Unknown error codes are left blank.
+- **Copy local details** includes a diagnostic path for locating files on your machine. Keep it private. Review the clipboard before sharing. Copying never posts or uploads anything.
+
 ## Finding the relevant files
 
 When a compaction fails or stops, the notice in chat shows the path to the diagnostic file for that operation. Locate that file locally and drag a reviewed, redacted copy into the issue editor—there is no need to upload your entire storage directory or full session history.

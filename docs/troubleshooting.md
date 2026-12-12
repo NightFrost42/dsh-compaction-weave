@@ -8,6 +8,8 @@
 
 若重试次数耗尽仍未通过，对话界面会显示失败原因与诊断文件路径。尚未提交替换的原始上下文保持不变；后台分页接续中已完成校验的页面会保存在本地，供后续继续处理。
 
+**部分完成后中断**　先看已提交段数和待处理消息数。遇到额度不足请核对计费，限流时等待后再试。出现 `RECOVERY_REQUIRED` 时保留记录并重启 DSH，重新打开原会话后等待恢复。若续压没有推进（`RESUME_NO_PROGRESS`），检查断点和会话状态，避免连续重试。收到暂停请求不等于工作已经停止。仅在存在可用任务断点时使用 `/compact resume`，单独的分页记录可能需要用 `/compact` 重新核验并产生摘要费用。
+
 `MEMORY_SOURCE_UNAVAILABLE` / `sha_mismatch` 不属于摘要模型重试。有些首屏加速插件会让运行中的旧事件只剩空文本。Weave 仅在当前会话的标准 JSONL 日志仍能提供与旧检查点哈希一致的原始用户消息时回读；非空正文不匹配、磁盘也缺原文或未获支持的存储仍会停止压缩。若报错持续，请先保留日志备份，关闭相关瘦身插件并冷重开会话，勿手改哈希。`command.list` / `session/not-found` 则发生在 DSH 激活会话时，压缩还没有开始。
 
 | 提示类型 | 处理方式 |
@@ -18,7 +20,7 @@
 | 摘要并发触发 429 限流、耗时偏慢或 `UNSUPPORTED_REASONING_EFFORT` | 默认并发 `summaryConcurrency: 2` 且推理力度为 `auto`（非 Anthropic 路由有思考时压到 `low`，Anthropic 同路由跟随主会话以复用缓存，主会话未开思考时不强行开启），遇 HTTP 429 时会自动将并发降至 1 并冷却重试；直接选择 `low` / `minimal` / `medium` / `high` / `xhigh` / `max` 时若模型不支持也会自动沿阶梯向下回退并省略。若仍被拒，请在 **设置 → 上下文压缩（Weave） → 摘要推理强度** 设为 `none` 或该模型支持的档位 |
 | 摘要结构不完整或输出截断 | 调高摘要输出上限（`maxTokens`），或更换更适合长文本归纳的摘要模型 |
 | 要求、极性或指令来源审计未通过（`CONSTRAINT_LOST` / `CONSTRAINT_POLARITY_LOST` / `reason=provenance`） | `0.8.0` 已物理切除自由散文正则并清零超长老会话历史叙述误报（Issue `#37`），仅保留开关、`--flag`、精确标量/单位、硬极性与来源溯源确定性红线。报错时查看诊断中点名的 `source.kind`、触发摘要句与 `auditReports` / `audit-reject/` 记录：若为第三方插件注入通道（如 `source.kind="memory-surface"`），添加 `extraReferenceSourceKinds: ["memory-surface"]`（或 `extraReferencePrefixes`）；`auditBlockOnLoss: false` **仅**放宽纯 `coverage` 缺失，**绝不放行**极性反转、硬数值与授权溯源红线（无依据归纳可按需设 `auditProvenanceBlock: false`）。超大老会话迁移反复卡在旧约束时，可先临时将 `auditEnabled` 设为 `false` 完成迁移后**立即恢复为 `true`** |
-| 自动压缩连续失败触发熔断（`COMPACTION_STOPPED`） | 失败后输入框上方卡片会显示最近根因错误码、诊断 ID 与高成本大上下文计费提示：排查设置或切换模型后点击「手动重试压缩」（成功率清除所有熔断计数与放行标记）；如需在预算安全线内先继续对话，可通过设置页「自动压缩熔断后策略」（`confirm` / `degrade` / `block`，默认 `confirm`）或在卡片中二次确认放行，也可随时「恢复拦截」或复制脱敏诊断摘要反馈问题；注意 `RECOVERY_REQUIRED`、待续传与超出 `messageBudgetTokens` 红线永远不会放行 |
+| 自动压缩连续失败触发熔断（`COMPACTION_STOPPED`） | 失败后输入框上方卡片会显示最近根因错误码、诊断 ID 与高成本大上下文计费提示：排查设置或切换模型后点击「手动重试压缩」（成功后清除熔断计数与放行标记）；如需在预算安全线内先继续对话，可通过设置页「自动压缩熔断后策略」（`confirm` / `degrade` / `block`，默认 `confirm`）或在卡片中二次确认放行，也可随时「恢复拦截」或复制脱敏诊断摘要反馈问题；注意 `RECOVERY_REQUIRED`、待续传与超出 `messageBudgetTokens` 红线永远不会放行 |
 | 同时安装 `dsh-world` 后 Weave 静默未挂载 | 若 `dsh-world` 开启了压缩接管（`compactionSwapped` / `dsh-world/compaction`），会覆盖官方 `@deepseek-ai/dsh-compaction-basic` 行导致 Weave 无法挂载。预设模式请在 World Console 点击 **概览 → 会话预设 → 还原 DSH 预设**；非预设模式设置 `replaceCompaction: false`（`dsh-world` 的日记、`memory_find` 与记忆注入均完整保留），也可搭配 `extraReferenceSourceKinds` / `extraReferencePrefixes` 隔离自定义注入，详见 [配置指南](configuration.md) |
 | 发消息或执行 `/compact` 报 `COMPACTION_INVALID_BUDGET` 或 `COMPACTION_REQUEST_BUDGET_EXCEEDED` | 先核对插件版本、适配器上报的真实窗口、实际命中的 `windowProviderMap` 和主回答 `maxTokens`。`0.8.17` 下，宿主上报 1M、封顶 `196608`、预留 `256000` 时，仍有 `147456` 个消息 token。真实窗口未知时先检查宿主模型信息。若预留耗尽真实窗口，请调低主回答输出上限。参见[窗口设置](configuration.md)。 |
 | `missing-window` 未知窗口回退、1M 大窗口波次分块或单组工具消息过大 | 若适配器返回空对象 `{}` 且未命中映射，引擎按 Fail-Safe 回退到 `windowFallback`（`200000`），仅在**同会话+路由首次回退时**记录去重日志、`/compact` 回执附简短回退提示，并在 `CONTEXT_WINDOW_EXCEEDED` / `SUMMARY_GROUP_TOO_LARGE` 报错与诊断里显式标出 `missing-window` 与配置指引（非主摘要目标仅作诊断隔离，不污染主容量）。自 `v0.8.1`（Issue `#36` Tier 3）起，除了在 `cordis.patch.yml` 中配置外，也可直接在 **设置 → 上下文压缩（Weave） → 上下文窗口与回退** 表单热编辑 `windowFallback` 与 `windowProviderMap` 精准键或显式 `provider/*` 通配（不支持 `*` / `*/*` / 局部 glob）：<br>`windowProviderMap:`<br>`  "anthropic/*": 200000`<br>`  "anthropic/claude-opus-4": 1000000`<br>注：1M 级超大窗口（`thresholdTokens > 160000`）按波次限制每块最多 `160k` tokens 与 `48` 条用户消息属于正常防单块爆炸保护（普通 `≤ 160k` 窗口已取消 `48` 条误切） |

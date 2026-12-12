@@ -8,6 +8,8 @@ This concise reference ships inside the `dsh-compaction-weave` npm package so se
 
 **Read-only checks**　A copied `scope=host` report describes this installation and the engines mounted on the host. Use `/weave-status` in the target session. Host integrations can call the existing owner-authenticated RPC with `{"method":"self-check","params":{"sessionId":"…"}}`. Only `binding=weave` confirms that the current agent’s compaction service matches an active Weave instance. Treat `unknown` as insufficient evidence. The command does not compact, change settings or call a model. DSH still records command execution and its result. Do not probe with `/compact status`.
 
+Settings RPC methods `get`, `set` and `clear` can return `runtimeDetails`. Use the base settings only when `state=ready`. A `source=mixed` row varies across mounted engines. Review settings for `invalid` and treat `unknown` as unverified. Counters cover mounted engines, and `readReports=0` means no cache-read reports. Prefer the [redacted copy](feedback.md) for feedback. Keep the full RPC response private.
+
 For `COMPACTION_INVALID_BUDGET` or `COMPACTION_REQUEST_BUDGET_EXCEEDED`, check [the model window and reply reserve](troubleshooting.md) first. Compare the reported physical window with the active cap and the main reply limit. Leave the reference-source allowlist and audit settings unchanged.
 
 ## 1. Three-step triage decision tree for AI assistants
