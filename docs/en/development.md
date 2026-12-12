@@ -4,7 +4,7 @@
 
 ## Environment
 
-Use Node.js 24.9+ and npm. The plugin declares DSH compatibility as `>=0.2.2-rc.1 <1.0.0-0` (`0.2.x–0.x`); host integration uses runtime dependencies from a verified DSH host release (`0.2.2-rc.1`, `0.2.2-rc.2`, `0.2.2-rc.3`, or `0.2.3-alpha.2`). The plugin uses JavaScript ES modules (`95` source files, zero external runtime dependencies), and builds self-contained single-file HMR entry bundles (`lib/bundle-index.mjs`, `lib/bundle-engine.mjs`) via `scripts/build-bundles.mjs` to eliminate in-place Plugin Manager reload races.
+Use Node.js 24.9+ and npm. The plugin declares DSH compatibility as `>=0.2.2-rc.1 <1.0.0-0` (`0.2.x–0.x`). Local integration tests use DSH `0.2.2-rc.5`, `0.2.3-alpha.4` and `0.3.0-alpha.1`. The plugin uses JavaScript ES modules (`95` source files, zero external runtime dependencies), and builds self-contained single-file HMR entry bundles (`lib/bundle-index.mjs`, `lib/bundle-engine.mjs`) via `scripts/build-bundles.mjs` to eliminate in-place Plugin Manager reload races.
 
 ```bash
 npm run build:bundles
@@ -36,7 +36,7 @@ Or supply the directory directly:
 node scripts/test.mjs --host-modules /path/to/dsh/node_modules
 ```
 
-This runs all offline suites (counts depend on the current version) plus host session, surface, capacity, proactive-compaction, multi-generation prefix-preservation, range admission, native durable commit, rollback, post-decision failure, cold recovery, batch `append`, and unknown-method refusal tests (see the current testing record). Model output is supplied by fixtures without paid model calls, and temporary storage is isolated. See [rc3-host-compatibility.json](../benchmarks/rc3-host-compatibility.json) for the host compatibility and test records.
+This runs all offline suites (counts depend on the current version) plus host session, surface, capacity, proactive-compaction, multi-generation prefix-preservation, range admission, native durable commit, rollback, post-decision failure, cold recovery, batch `append`, and unknown-method refusal tests (see the current testing record). Model output is supplied by fixtures without paid model calls, and temporary storage is isolated. See the [current test results](testing.md) and [archived rc3 compatibility report](../benchmarks/rc3-host-compatibility.json).
 
 ## Layout
 
@@ -57,7 +57,7 @@ cordis.patch.yml         DSH plugin bundle entry
 
 `.local/`, `dist/`, and `benchmarks/.cache/` (runtime-downloaded upstream datasets) are ignored by Git, and `benchmarks/` is excluded from `npm run pack:release` archives. See the standalone MIT open-source benchmark repository [**https://github.com/NightFrost42/agent-compaction-bench**](https://github.com/NightFrost42/agent-compaction-bench) (spun out from this repo's early `benchmarks/` scaffold and maintained by the same author `NightFrost42`, fetching 13 official HuggingFace/GitHub datasets verbatim + 2 built-in calibrators) and [Testing](testing.md) for full **`v0.8.1` dual-regime (`full` 15-suite 7-arm + `long-100k` 12-suite 8-arm)** results, upstream dataset sources, licenses, and Metrics v2 invariants.
 
-The CI workflow runs offline tests, source checks, packaging, and an isolated host matrix against DSH `0.2.2-rc.1` and `0.2.2-rc.3` on Windows and Linux using Node.js 24 (and maintainers verify both `0.2.2-rc.3` and `0.2.3-alpha.2` locally via `--host-modules`), and pushing a matching `v<version>` tag triggers the automated npm + GitHub Release workflow.
+GitHub Actions runs checks, offline tests, packaging and isolated DSH `0.2.2-rc.1` and `0.2.2-rc.3` tests on Windows and Linux under Node.js 24. A push to `main` runs CI. Pushing the matching `v<version>` tag also starts Release, which publishes to npm, creates a GitHub Release and mirrors the package to GitHub Packages after verification.
 
 ## Artifacts
 
@@ -99,7 +99,7 @@ Final dispositions from the `v0.7.0` observation pool through `v0.8.0` and `v0.8
 5. If publishing to npm manually from a local machine, publish the verified tarball (keep the leading `./` on npm 11+ so relative tarball paths are not parsed as GitHub `owner/repo` shorthand):
 
 ```bash
-npm publish ./dist/dsh-compaction-weave-0.8.15.tgz --tag latest --access public
+npm publish ./dist/dsh-compaction-weave-0.8.16.tgz --tag latest --access public
 ```
 
 Stable releases publish under the `latest` npm tag (prereleases honor `publishConfig.tag` such as `next` or `hotfix`).

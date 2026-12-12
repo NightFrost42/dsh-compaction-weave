@@ -6,6 +6,8 @@ This concise reference ships inside the `dsh-compaction-weave` npm package so se
 
 ---
 
+For `COMPACTION_INVALID_BUDGET` or `COMPACTION_REQUEST_BUDGET_EXCEEDED`, check [the model window and reply reserve](troubleshooting.md) first. Compare the reported physical window with the active cap and the main reply limit. Leave the reference-source allowlist and audit settings unchanged.
+
 ## 1. Three-step triage decision tree for AI assistants
 
 When a user hits `CONSTRAINT_LOST`, `CONSTRAINT_POLARITY_LOST`, or `reason=provenance` (`untrusted-source` / `revoked`) and suspects a memory or IM-bridge plugin triggered it:

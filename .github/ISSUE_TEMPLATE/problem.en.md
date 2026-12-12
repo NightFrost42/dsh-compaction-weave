@@ -27,6 +27,7 @@ title: "[Issue] "
 <summary>Fill in more information when no log is available, or if helpful</summary>
 
 - Plugin version, operating system, conversation and summary models:
+- Budget errors only — reported physical window, matched `windowProviderMap` value, main reply `maxTokens` and behavior after reopening (omit request headers and credentials)
 - Final status / error code (completed, failed, partial, skipped, or only queued):
 - Active source requirement or latest state, including later revisions / cancellations:
 - Corresponding candidate / rejection reason / incorrect subsequent answer:

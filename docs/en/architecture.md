@@ -17,6 +17,8 @@ Weave runs during DSH session maintenance:
 
 Ordinary chunks commit individually, so earlier chunks may remain committed when a later one fails. Continuation saves accepted pages for recovery but replaces main history only after the complete candidate passes.
 
+**Window and reserve.** `window.js` can return `config` for an exact mapping, `adapter` for a wildcard cap and `locked` on reopen. In `engine/routing-budget.js`, `resolveSpec` checks that the matched map value still equals the safety window and verifies the physical capacity before adjusting the reserve for both budget paths. The [budget formulas](principles.md) apply without changing the outgoing request.
+
 ## Prefix preservation
 
 `cache-policy.js` first considers history after the latest checkpoint. Existing checkpoints and the retained prefix keep their content while new notes are added after them.

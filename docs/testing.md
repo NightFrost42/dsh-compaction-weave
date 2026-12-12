@@ -1,6 +1,21 @@
 [简体中文](testing.md) · [English](en/testing.md)
 
-# DSH Compaction Weave 测试记录（0.8.1）
+# DSH Compaction Weave 测试记录（0.8.16）
+
+## 0.8.16 工程测试基线（2026-12-12）
+
+`v0.8.16` 在 Windows 上使用 Node.js `v24.19.0` 验证。
+
+| 验证维度 | 范围与条件 | 结果 | 数据记录 |
+| --- | --- | --- | --- |
+| **静态与拓扑校验 (`npm run check`)** | `409` 个发布源文件、`package.json` `0.8.16`、Markdown 相对链接/图片、个人路径检查、单文件 bundle SHA-256 同步 | **94 个非客户端 ESM 模块 `0` 环 DAG 全部通过** | [../scripts/check.mjs](../scripts/check.mjs) |
+| **全量离线单元测试 (`npm test`)** | 独立进程 + 隔离临时 `DSH_HOME`（旧散文正则测试归档至 [`test/archived-regex/`](../test/archived-regex/README.md)） | **133 套、1,906 项用例全部通过，0 失败** | [test-results.json](test-results.json)、[../test/v081-w2b-manual-retain-and-index-order.mjs](../test/v081-w2b-manual-retain-and-index-order.mjs) |
+| **真实 DSH 宿主集成测试 (`npm run test:host`)** | `--host-modules` 实测本地 DSH 宿主运行时（`0.2.2-rc.5`、`0.2.3-alpha.4` 与 `0.3.0-alpha.1` 三版本；`0.2.2-rc.1` 和 `0.2.2-rc.3` 由 GitHub Actions CI 覆盖） | **10 套宿主集成套件连同离线共 143 套、2,043 项用例三版本全绿，0 失败** | [test-results.json](test-results.json)、[../.github/workflows/ci.yml](../.github/workflows/ci.yml) |
+| **本地打包与自动发布校验 (`pack:release` / `release.yml`)** | 本地 `npm run pack:release` 与 `v0.8.16` 标签 GitHub Actions CI 矩阵构建发布 | **本地打包校验通过（`216` 运行文件 / `409` 源文件），远端由 CI 自动分发** | [../.github/workflows/release.yml](../.github/workflows/release.yml) |
+
+每套宿主测试都包含同一批离线用例。[机器可读报告](test-results.json)记录 `0.3.0-alpha.1` 这一次运行。[窗口预算回归](../test/v080-issue36-window-fallback.mjs)覆盖两档封顶、显式请求头、重开会话和真实预算不足。下方真机成绩均归属于各自的实测版本。
+
+---
 
 ## 0.8.1 双工况 7/8 臂双模型同源开放基准评测（2026-12-05，agent-compaction-bench）
 
@@ -104,19 +119,6 @@
 > **100K 稳定性与版本权衡披露**：
 > - `compaction-weave-v081` 在两模型合计 **140 条 100K 长链 100.00% 完成（`0` 失败、`0` 阈值漂移）**；对比 `v0.7.1` 共 **`38` 次失败** 与 `billion-context` 共 **`38` 次 `CONTEXT_LENGTH_EXCEEDED`**。
 > - **与同台 `v0.8.0` 对比**：`v0.8.1` 在 GPT 侧提速 `-21.6%`（`406.9s` vs `519.1s`）、总费 `-5.0%`（`$29.98` vs `$31.55`，优于未压缩裸跑 `-3.4%`），DeepSeek 侧提速 `-46.3%`（`288.3s` vs `537.1s`）、压缩率略升至 `5.23×`；质量保持率仅波动 `-0.72 pp / -0.40 pp`（仍在 `92.79%` / `98.76%` 前沿高位）。信息级 `AUDIT_RETRY` 共 `31` 条（GPT `14` + DS `17`，对比 `v0.8.0` `36` 条、`v0.7.1` `33` 条）。
-
----
-
-## 0.8.15 工程测试基线（2026-12-12）
-
-在 Windows / Node.js `v24.19.0` 环境下（对应 `v0.8.15` 合并收口版本）：
-
-| 验证维度 | 范围与条件 | 结果 | 数据记录 |
-| --- | --- | --- | --- |
-| **静态与拓扑校验 (`npm run check`)** | `409` 个发布源文件、`package.json` `0.8.15`、Markdown 相对链接/图片、个人路径检查、单文件 bundle SHA-256 同步 | **94 个非客户端 ESM 模块 `0` 环 DAG 全部通过** | [../scripts/check.mjs](../scripts/check.mjs) |
-| **全量离线单元测试 (`npm test`)** | 独立进程 + 隔离临时 `DSH_HOME`（旧散文正则测试归档至 [`test/archived-regex/`](../test/archived-regex/README.md)） | **133 套、1,875 项用例全部通过，0 失败** | [test-results.json](test-results.json)、[../test/v081-w2b-manual-retain-and-index-order.mjs](../test/v081-w2b-manual-retain-and-index-order.mjs) |
-| **真实 DSH 宿主集成测试 (`npm run test:host`)** | `--host-modules` 实测本地 DSH 宿主运行时（`0.2.2-rc.5`、`0.2.3-alpha.4` 与 `0.3.0-alpha.1` 三版本；`0.2.2-rc.1` 留待 GitHub Actions CI 覆盖） | **10 套宿主集成套件连同离线共 143 套、2,012 项用例三版本全绿，0 失败** | [test-results.json](test-results.json)、[../.github/workflows/ci.yml](../.github/workflows/ci.yml) |
-| **本地打包与自动发布校验 (`pack:release` / `release.yml`)** | 本地 `npm run pack:release` 与 `v0.8.15` 标签 GitHub Actions CI 矩阵构建发布 | **本地打包校验通过（`216` 运行文件 / `409` 源文件），远端由 CI 自动分发** | [../.github/workflows/release.yml](../.github/workflows/release.yml) |
 
 ---
 

@@ -19,6 +19,7 @@
 | 要求、极性或指令来源审计未通过（`CONSTRAINT_LOST` / `CONSTRAINT_POLARITY_LOST` / `reason=provenance`） | `0.8.0` 已物理切除自由散文正则并清零超长老会话历史叙述误报（Issue `#37`），仅保留开关、`--flag`、精确标量/单位、硬极性与来源溯源确定性红线。报错时查看诊断中点名的 `source.kind`、触发摘要句与 `auditReports` / `audit-reject/` 记录：若为第三方插件注入通道（如 `source.kind="memory-surface"`），添加 `extraReferenceSourceKinds: ["memory-surface"]`（或 `extraReferencePrefixes`）；`auditBlockOnLoss: false` **仅**放宽纯 `coverage` 缺失，**绝不放行**极性反转、硬数值与授权溯源红线（无依据归纳可按需设 `auditProvenanceBlock: false`）。超大老会话迁移反复卡在旧约束时，可先临时将 `auditEnabled` 设为 `false` 完成迁移后**立即恢复为 `true`** |
 | 自动压缩连续失败触发熔断（`COMPACTION_STOPPED`） | 失败后输入框上方卡片会显示最近根因错误码、诊断 ID 与高成本大上下文计费提示：排查设置或切换模型后点击「手动重试压缩」（成功率清除所有熔断计数与放行标记）；如需在预算安全线内先继续对话，可通过设置页「自动压缩熔断后策略」（`confirm` / `degrade` / `block`，默认 `confirm`）或在卡片中二次确认放行，也可随时「恢复拦截」或复制脱敏诊断摘要反馈问题；注意 `RECOVERY_REQUIRED`、待续传与超出 `messageBudgetTokens` 红线永远不会放行 |
 | 同时安装 `dsh-world` 后 Weave 静默未挂载 | 若 `dsh-world` 开启了压缩接管（`compactionSwapped` / `dsh-world/compaction`），会覆盖官方 `@deepseek-ai/dsh-compaction-basic` 行导致 Weave 无法挂载。预设模式请在 World Console 点击 **概览 → 会话预设 → 还原 DSH 预设**；非预设模式设置 `replaceCompaction: false`（`dsh-world` 的日记、`memory_find` 与记忆注入均完整保留），也可搭配 `extraReferenceSourceKinds` / `extraReferencePrefixes` 隔离自定义注入，详见 [配置指南](configuration.md) |
+| 发消息或执行 `/compact` 报 `COMPACTION_INVALID_BUDGET` 或 `COMPACTION_REQUEST_BUDGET_EXCEEDED` | 先核对插件版本、适配器上报的真实窗口、实际命中的 `windowProviderMap` 和主回答 `maxTokens`。`0.8.16` 下，宿主上报 1M、封顶 `196608`、预留 `256000` 时，仍有 `147456` 个消息 token。真实窗口未知时先检查宿主模型信息。若预留耗尽真实窗口，请调低主回答输出上限。参见[窗口设置](configuration.md)。 |
 | `missing-window` 未知窗口回退、1M 大窗口波次分块或单组工具消息过大 | 若适配器返回空对象 `{}` 且未命中映射，引擎按 Fail-Safe 回退到 `windowFallback`（`200000`），仅在**同会话+路由首次回退时**记录去重日志、`/compact` 回执附简短回退提示，并在 `CONTEXT_WINDOW_EXCEEDED` / `SUMMARY_GROUP_TOO_LARGE` 报错与诊断里显式标出 `missing-window` 与配置指引（非主摘要目标仅作诊断隔离，不污染主容量）。自 `v0.8.1`（Issue `#36` Tier 3）起，除了在 `cordis.patch.yml` 中配置外，也可直接在 **设置 → 上下文压缩（Weave） → 上下文窗口与回退** 表单热编辑 `windowFallback` 与 `windowProviderMap` 精准键或显式 `provider/*` 通配（不支持 `*` / `*/*` / 局部 glob）：<br>`windowProviderMap:`<br>`  "anthropic/*": 200000`<br>`  "anthropic/claude-opus-4": 1000000`<br>注：1M 级超大窗口（`thresholdTokens > 160000`）按波次限制每块最多 `160k` tokens 与 `48` 条用户消息属于正常防单块爆炸保护（普通 `≤ 160k` 窗口已取消 `48` 条误切） |
 | 后台分页调用额度耗尽 | 排查提示原因后，输入 `/compact` 为剩余未完成页面续批一轮调用额度 |
 | 从 `billion-context` 切到 Weave 后无法自动压缩或遇到旧折叠块（含子智能体兼容转换） | **从插件市场安装或升级 Weave 后不会自动迁移旧会话**：须先停用或卸载 `billion-context` / `billion-context-dsh`、确认模型供应商 `baseUrl` 已恢复直连并**彻底重启一次 DSH**；随后打开需要迁移的历史会话，点击进度卡片「兼容转换为 Weave」或执行 `/compact migrate`（Weave 接管官方压缩行时会自动清除残留的 `disabled: true`，若日志提示继承了 `auto: false` 请在 profile patch 移除或显式设为 `engine.auto: true`）。转换前会自动备份并校验 SHA-256，用 `/compact backups` 查看路径。SQLite 快照仅供导出，不支持原地还原。JSONL 备份可通过「还原备份」或 `/compact restore [backupId]` 回滚（已打开会话会先锁定写入并在重开或重载 DSH 后原子还原，并发重复恢复会安全拒绝并返回 `busy` / `STATE_LOCKED`）。另：**后台无界面子智能体（subagent）无法直接在主窗口点击转换横幅**；如需迁移子智能体独立会话，请先切入该子会话界面后再运行 `/compact migrate` |
@@ -69,7 +70,7 @@
 - `diagnostics/`：采用白名单字段记录失败阶段、错误码、每次尝试状态、耗时、返回用量、有效配置、输入估算、脱敏 `windowLookupFailure`（含后台 `session-memory` 失败路径查窗降级观测，且零失败直接重建成功不再误写 `outcome: "recovered"`）、分页进度及关联的 `auditReports` 索引，不包含来源事件序号、会话原话或候选摘要正文。其中 `context` 下的模型路由反映会话与摘要配置路由，不代表供应商最终实际响应的模型名；`actualDshVersion` 记为 `null` 表示未可靠采集到实际运行的宿主版本（排查或反馈时可手动补充实际版本），`supportedDshVersion` 则记录插件声明的宿主兼容范围字符串（`">=0.2.2-rc.1 <1.0.0-0"`）。
 - `audit-reject/`：保存未通过要求或进度校验的候选摘要、实际审计文本、`summaryChars` / `trigger`、`audit` 字段（`coverageThreshold`、`softCoverageCount`、`auditFallbackSkippedReason`、`lostCount`、`lost`）、来源事件序号及对应源片段，可由诊断文件中的 `auditReports` 字段定位。
 - `sessions/`：按会话保存已归档的原始历史事件与附件。
-- `backups/`：按会话保存兼容转换前的原始字节完整会话备份（保留 `.v4.jsonl.zstd` / `.v4.jsonl` 原编码与 SHA-256 校验清单）、`pending-restore.json` 待还原标记与还原前安全副本，不向 DSH 原始会话目录写入额外文件。
+- `backups/` 保存经校验的 JSONL 原始备份、`pending-restore.json` 标记与还原前安全副本。SQLite 仅导出单会话 `session-snapshot.jsonl.zstd`，界面隐藏还原按钮，执行还原命令会返回 `SQLITE_RESTORE_UNSUPPORTED`。
 - `state/`：按会话持久化熔断计数、安全窗口观测值与可恢复状态（带 SHA-256 校验和及工作线程锁保护）。
 - `journal/`：保存替换提交期间的事务进度账本、并发锁与恢复状态记录。
 - `continuation-progress/`：保存后台容量分页接续及分块中断的已接受页面、源哈希与调用账本，支持暂停或崩退后恢复。
@@ -98,7 +99,7 @@
 
 ```bash
 dsh plugin --profile web add dsh-compaction-weave
-dsh plugin --profile web add /absolute/path/dsh-compaction-weave-0.8.15.tgz
+dsh plugin --profile web add /absolute/path/dsh-compaction-weave-0.8.16.tgz
 dsh plugin --profile web remove dsh-compaction-weave
 ```
 

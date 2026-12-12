@@ -32,7 +32,7 @@ Incremental compaction · Requirement retention · History lookup · Audit check
 
 ## Why Weave?
 
-Long sessions accumulate tool outputs, logs, superseded plans, and repeated discussion. Out of the box in `v0.8.1`, DSH Compaction Weave runs a **hysteretic tiered compaction strategy**—first shrinking oversized older tool outputs, idempotent read-only commands, and unsigned reasoning blocks with zero LLM calls (while sparing the sole/newest unread open-turn recall output under high-threshold regimes), pre-warming read-only snapshots at `≥ 90%` capacity with **`sessionMemoryMode: 'jit'` enabled by default**, then compiling a **compact v2 4-section checkpoint** via `checkpoint-compile.js` (deterministically engine-filled `## 4` verbatim user anchors, bidirectional support for legacy v1 9-section checkpoints, zero-text reasoning self-healing, and conditional tool isolation), enforced by **A1 slim deterministic redlines + instant verbatim pinning** with lossless `zstd` archiving and stratified `queries[]` / `chronological` BM25F lookup:
+Long sessions accumulate tool outputs, logs, superseded plans, and repeated discussion. Out of the box in `v0.8.16`, DSH Compaction Weave runs a **hysteretic tiered compaction strategy**—first shrinking oversized older tool outputs, idempotent read-only commands, and unsigned reasoning blocks with zero LLM calls (while sparing the sole/newest unread open-turn recall output under high-threshold regimes), pre-warming read-only snapshots at `≥ 90%` capacity with **`sessionMemoryMode: 'jit'` enabled by default**, then compiling a **compact v2 4-section checkpoint** via `checkpoint-compile.js` (deterministically engine-filled `## 4` verbatim user anchors, bidirectional support for legacy v1 9-section checkpoints, zero-text reasoning self-healing, and conditional tool isolation), enforced by **A1 slim deterministic redlines + instant verbatim pinning** with lossless `zstd` archiving and stratified `queries[]` / `chronological` BM25F lookup:
 
 - **Frontier across both extreme small-window and 100K regimes**: Ranked **#1 ★ Frontier (Quality Leader)** on both models in small-window `full` (7 arms / `15` suites)—GPT **`100.00%` zero failures**, `86.63%` Pooled Acc / **`101.71%`** Ret. / `$13.84` (vs `dsh-basic`: `ΔAcc +34.64 pp`, Cost **`-20.8%`**) and DeepSeek **`99.52%`**, `78.12%` / **`97.29%`** Ret. / E2E **`-36.0%`**; and **`100.00%` (70/70) zero-failure `★ Frontier (Balanced)`** on both models in 100K `long-100k` (8 arms)—GPT `81.43% / 92.79% Ret / R=5.12× / $29.98` (**-3.4% vs uncompressed**, E2E **`-21.1%`**) and DeepSeek `78.43% / 98.76% Ret / R=5.23×` (E2E **`-49.0%`**).
 - **Compact v2 compile, A1 deterministic audit & isolation**: Retires `audit-verifier.js` (and `auditSemanticVerifier`) and trims bloated prose regexes by >72% into high-signal machine redlines (boolean `key=val`, CLI `--flag`, exact scalars/units, hard polarity flips, and `[seq N]` provenance), isolates external references via host channels and XML wrappers, strips sensitive paths and redacts secrets before re-injecting workspace files, and supports Settings UI governance for `windowFallback` / `windowProviderMap` (`provider/*` wildcards + `missing-window` observability) plus `160k` / `48`-message wave caps on 1M migrations.
@@ -55,33 +55,33 @@ When context reaches the trigger threshold, resumes after idle time, or receives
 > - **Mixed-engine issues are not accepted**: Any error, broken `/compact` command, or context anomaly caused by enabling multiple compaction plugins together, failing to **fully restart DSH** to clear leftover in-memory hooks and local proxy listeners, or mixing Weave with a third-party preset's built-in compaction engine will not be accepted.
 > - Existing legacy sessions can be backed up and safely converted afterwards via `/compact migrate` after switching back to single-engine Weave and restarting DSH.
 
-Supports **DeepSeek Harness `>=0.2.2-rc.1 <1.0.0-0`** (verified across multiple host releases and Desktop RPC setups on **Node.js 24.9+**). Stable releases are published to **[npm (`latest`)](https://www.npmjs.com/package/dsh-compaction-weave)** and [GitHub Releases](https://github.com/NightFrost42/dsh-compaction-weave/releases/latest): installing `dsh-compaction-weave` from npm is recommended, while manual installs via `dsh-compaction-weave.tgz` (versionless latest asset) or `dsh-compaction-weave-0.8.15.tgz` are also supported.
+Supports **DeepSeek Harness `>=0.2.2-rc.1 <1.0.0-0`** (verified across multiple host releases and Desktop RPC setups on **Node.js 24.9+**). Stable releases are published to **[npm (`latest`)](https://www.npmjs.com/package/dsh-compaction-weave)** and [GitHub Releases](https://github.com/NightFrost42/dsh-compaction-weave/releases/latest): installing `dsh-compaction-weave` from npm is recommended, while manual installs via `dsh-compaction-weave.tgz` (versionless latest asset) or `dsh-compaction-weave-0.8.16.tgz` are also supported.
 
-> **Upgrade notice (`0.7.0 / 0.7.1` -> `0.8.15`)**: If an in-place update fails in Plugin Manager, disable and uninstall the older Weave version -> fully restart DSH -> install `0.8.15`. Starting in `0.7.2`, Weave ships self-contained single-file runtime bundles (`bundle-index.mjs` / `bundle-engine.mjs`) to prevent HMR submodule cache mismatches on future in-place upgrades.
+> **Upgrade notice (`0.7.0 / 0.7.1` -> `0.8.16`)**: If an in-place update fails in Plugin Manager, disable and uninstall the older Weave version -> fully restart DSH -> install `0.8.16`. Starting in `0.7.2`, Weave ships self-contained single-file runtime bundles (`bundle-index.mjs` / `bundle-engine.mjs`) to prevent HMR submodule cache mismatches on future in-place upgrades.
 
 ### Desktop
 
-- **Install from npm / plugin market (recommended for automatic updates)**: install `dsh-compaction-weave` via `dsh-market` (or enter pinned `dsh-compaction-weave@0.8.15` under **Plugins → Add plugin**) to track the release channel.
+- **Install from npm / plugin market (recommended for automatic updates)**: install `dsh-compaction-weave` via `dsh-market` (or enter pinned `dsh-compaction-weave@0.8.16` under **Plugins → Add plugin**) to track the release channel.
 - **Manual offline `.tgz` install / upgrade**:
-  1. Download `dsh-compaction-weave.tgz` or `dsh-compaction-weave-0.8.15.tgz` from [Releases](https://github.com/NightFrost42/dsh-compaction-weave/releases/latest).
+  1. Download `dsh-compaction-weave.tgz` or `dsh-compaction-weave-0.8.16.tgz` from [Releases](https://github.com/NightFrost42/dsh-compaction-weave/releases/latest).
   2. When upgrading, uninstall the old Weave version on the **Plugins** page first (your archives and settings in the isolated plugin storage stay intact); skip this on a fresh install.
-  3. Open **Plugins → Add plugin**, enter the absolute path to the archive (for example `C:/Downloads/dsh-compaction-weave-0.8.15.tgz`), install, and enable.
-  4. **Restart DSH**, and confirm the plugin version shows `0.8.15` on the plugin details page.
+  3. Open **Plugins → Add plugin**, enter the absolute path to the archive (for example `C:/Downloads/dsh-compaction-weave-0.8.16.tgz`), install, and enable.
+  4. **Restart DSH**, and confirm the plugin version shows `0.8.16` on the plugin details page.
 
-> **Important version-pinning notice (`minimumReleaseAge=1440` silent downgrade risk)**: DSH's built-in `pnpm` enforces a default 24-hour release cooldown (`minimumReleaseAge=1440`). Within 24 hours of a new release, running an unpinned install or update can silently resolve to an older version (e.g., installing `0.8.14` instead of `0.8.15`). Always pin the version explicitly (`dsh-compaction-weave@0.8.15`) and verify the installed version in Plugin Details after restarting DSH.
+> **Important version-pinning notice (`minimumReleaseAge=1440` silent downgrade risk)**: DSH's built-in `pnpm` enforces a default 24-hour release cooldown (`minimumReleaseAge=1440`). Within 24 hours of a new release, running an unpinned install or update can silently resolve to an older version (e.g., installing `0.8.15` instead of `0.8.16`). Always pin the version explicitly (`dsh-compaction-weave@0.8.16`) and verify the installed version in Plugin Details after restarting DSH.
 
 ### Command line
 
 Stop the target profile, then install or upgrade from npm with an explicit version pin (prevents silent fallback under `minimumReleaseAge=1440` and skips `allowBuilds`):
 
 ```bash
-dsh plugin --profile web add dsh-compaction-weave@0.8.15
+dsh plugin --profile web add dsh-compaction-weave@0.8.16
 ```
 
 For offline or manual tarball installation, pass a local `.tgz` path instead:
 
 ```bash
-dsh plugin --profile web add /absolute/path/dsh-compaction-weave-0.8.15.tgz
+dsh plugin --profile web add /absolute/path/dsh-compaction-weave-0.8.16.tgz
 ```
 
 Replace `web` with your command-line profile name and restart that profile afterwards. Desktop users should follow the plugin manager steps above.
@@ -90,7 +90,7 @@ Replace `web` with your command-line profile name and restart that profile after
 
 Once enabled, chat normally. By default, Weave uses the active conversation model for summarization and automatically plans compaction as context approaches the trigger threshold (targeting at least a **20%** input reduction on automatic runs).
 
-- **Manual compaction**: Type `/compact` (incremental compaction preserving the configured tail), `/compact --all` (compact all eligible surface history), or pass `/compact <focus>` for a one-off focus instruction; `/compact resume`, `/compact cancel`, `/compact discard`, and `/compact reset` control breakpoints and breaker counters directly.
+- **Manual compaction**: Type `/compact` (incremental compaction preserving the configured tail), `/compact --all` (include the last completed reply while protecting unanswered messages and pending tools), or pass `/compact <focus>` for a one-off focus instruction; `/compact resume`, `/compact cancel`, `/compact discard`, and `/compact reset` control breakpoints and breaker counters directly.
 - **Live progress & resumable compaction**: While compacting or migrating, a composer-aligned progress card above the input box displays monotonic total progress, active chunk counts, and concurrency, with an immediate **`[Pause]`** button. Pausing or crashing persists checkpoints safely—reopening the session shows **`[Resume]`** / **`[Discard]`**, and sending your next message automatically resumes from the checkpoint without redoing committed chunks (pausing cleanly with `CONTINUATION_PENDING_POLICY_CHANGED` for explicit confirmation if compaction policy changed in the meantime so paid pages and call budgets are never silently reset).
 - **`billion-context` backup & migration**: Installing or upgrading Weave **does NOT auto-migrate** legacy compressed sessions: first disable/uninstall the old compaction plugin, restore direct provider `baseUrl`, and **fully restart DSH**, then open the session and click **Convert to Weave** or run `/compact migrate` (Weave verifies the backup with SHA-256 before conversion. `/compact restore` supports JSONL backups. SQLite snapshots are export-only. Conversion and the first post-migration pass establish a fresh prefix, incurring one full uncached input billing pass before prefix cache hits resume). Headless background subagents cannot click the main-window conversion banner—to migrate a standalone subagent session, switch into that subagent session view first and run `/compact migrate`.
 - **Third-party preset coexistence**: Third-party presets shipping their own compaction engine (e.g., `dsh-claude-preset`, `dsh-world`) are **automatically skipped without forcing a takeover**; never let an AI modify preset directories directly—always back up first or enable Weave only when the preset officially supports switching back to official DSH compaction.
@@ -107,6 +107,8 @@ Once enabled, chat normally. By default, Weave uses the active conversation mode
 ## Basic settings
 
 Three hot-savable experience presets (**Balanced** with `jit` single pre-warm at `>= 90%` enabled by default / **Cost Control** disabling background pre-warm / **Fast Long-Horizon**, switching presets never alters your summary model/route or relaxes provenance/requirement audits) and visual **`windowFallback` / `windowProviderMap`** governance controls sit at the top of **Settings → Context Compaction (Weave)**. **Saving applies immediately to subsequent operations without restarting DSH; an in-flight compaction keeps its original settings.**
+
+**Using a smaller window on a 1M model?** With a reported window of `1048576`, a `windowProviderMap` cap of `196608` and an output limit of `256000`, Weave now reserves `49152` for compaction planning. Sending messages and running `/compact` work after reopening the session. The requested output limit stays unchanged. See [window settings](docs/en/configuration.md#low-level-window--debugging) and the [changelog](CHANGELOG.md#0816---2026-12-12).
 
 | Setting | Default | Description |
 | --- | --- | --- |
@@ -128,7 +130,9 @@ Three hot-savable experience presets (**Balanced** with `jit` single pre-warm at
 
 ## Tests and verification
 
-`v0.8.15` passes all static topology checks (`409` release source files, `94` non-client ESM modules, `0`-cycle DAG) and **133 offline unit suites (`1,875` checks) + 10 DSH host integration suites (`143` suites / `2,012` total passing checks across local DSH `0.2.2-rc.5`, `0.2.3-alpha.4`, and `0.3.0-alpha.1`)**; paired `--strict-window` (`high`) live evaluation was collected on `v0.8.1` (whose core compaction selection, thresholds, and Stage-1/2 control flow remain unchanged in `v0.8.15`) via [**agent-compaction-bench**](https://github.com/NightFrost42/agent-compaction-bench) (MIT; independently open-sourced and maintained by the same author [`NightFrost42`](https://github.com/NightFrost42), spun out from this repo's early `benchmarks/` scaffold) across **`full` small-window (15 suites / all 7 arms)** and **`long-100k` 100K long-horizon (12 suites / 70 concatenated chains / all 8 arms including `billion-context`)** with all `390 + 352` pre-report paired self-checks passing:
+`v0.8.16` passed [release checks](docs/en/testing.md) across 409 source files and 94 non-client ESM modules with zero cycles. **All 1,906 offline checks passed in 133 suites.** Including 10 host suites, each of DSH `0.2.2-rc.5`, `0.2.3-alpha.4` and `0.3.0-alpha.1` passed 2,043 checks in 143 suites.
+
+The live results below come from **`v0.8.1` (`b469113`)**. This patch used offline fixtures without paid model calls. [**agent-compaction-bench**](https://github.com/NightFrost42/agent-compaction-bench) ran the original paired `--strict-window` evaluation at `high` on **`full`** (15 suites, 7 arms) and **`long-100k`** (12 suites, 70 chains, 8 arms including `billion-context`). All `390 + 352` pre-report checks passed.
 
 > **Benchmark Provenance & Fair-Evaluation / Zero-Tuning Guarantee (Author's Pledge · Independent Testing Welcome)**:
 > - **Harness & dataset provenance**: The evaluation harness ([**`https://github.com/NightFrost42/agent-compaction-bench`**](https://github.com/NightFrost42/agent-compaction-bench), MIT) is maintained separately by `NightFrost42` as a model-agnostic, subprocess-isolated suite. It fetches 13 external public benchmarks verbatim at runtime from official HuggingFace / GitHub sources (`LongMemEval`, `Complex-IF`, `Compact-Bench`, `Terminal-Bench`, `SWE-bench Verified`, `Multi-SWE-bench`, `SWE-bench Pro`, `AppWorld`, `tau2-bench`, `LoCoMo`, `Ornn8`, `OpenAI MRCR`, `MemoryAgentBench`) alongside 2 built-in synthetic calibrators (`P0`, `B04`); `B02` (`Complex-IF`) adds long audit-log padding + format checks and is excluded from the `Official-Only` column below. See [Testing](docs/en/testing.md#open-reproducible-benchmark-harness--upstream-dataset-provenance-agent-compaction-bench) for full upstream URLs, licenses, and reproduction commands.

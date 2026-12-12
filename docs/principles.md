@@ -1,8 +1,8 @@
 [简体中文](principles.md) · [English](en/principles.md)
 
-# DSH Compaction Weave 工作原理（0.8.15）
+# DSH Compaction Weave 工作原理（0.8.16）
 
-DSH Compaction Weave 用来解决长对话“越聊越长、旧要求容易忘、工具日志撑爆窗口”的问题。它以“热缓存零扰动、闲置零成本优先、滞回 Stage-1 减重与默认 `jit` 步末预热协同、确定性红线安检兜底”的分层思路整理上下文，通过统一编译管线（[checkpoint-compile.js](../lib/checkpoint-compile.js)）生成精简的 **v2 四节结构化检查点**，并在默认配置下先把被替换的原始消息与附件写入本地 `zstd` 归档，方便模型通过纯 JS BM25F 多字段批量检索（`history_search(queries[])`，含 `order: 'chronological'` 精确命中分层与 `totalMatches`）、统一 `[L#]` 行切片与 `history_read({ seqs: [...] })` 批量回查按需取证。本文完整介绍 `0.8.15` 的四层整理路径、双水位图片卸载、路由锁窗与设置页 `windowFallback`/`windowProviderMap` 热治理、单向 BPE 漂移校准与同轮未读回查保护、v2 四节检查点与手动 `/compact` 留尾/全量规则、A1 确定性审计瘦身、零正文思考自愈与条件性工具隔离，以及四类恢复边界。
+DSH Compaction Weave 用来解决长对话“越聊越长、旧要求容易忘、工具日志撑爆窗口”的问题。它以“热缓存零扰动、闲置零成本优先、滞回 Stage-1 减重与默认 `jit` 步末预热协同、确定性红线安检兜底”的分层思路整理上下文，通过统一编译管线（[checkpoint-compile.js](../lib/checkpoint-compile.js)）生成精简的 **v2 四节结构化检查点**，并在默认配置下先把被替换的原始消息与附件写入本地 `zstd` 归档，方便模型通过纯 JS BM25F 多字段批量检索（`history_search(queries[])`，含 `order: 'chronological'` 精确命中分层与 `totalMatches`）、统一 `[L#]` 行切片与 `history_read({ seqs: [...] })` 批量回查按需取证。本文完整介绍 `0.8.16` 的四层整理路径、双水位图片卸载、路由锁窗与设置页 `windowFallback`/`windowProviderMap` 热治理、单向 BPE 漂移校准与同轮未读回查保护、v2 四节检查点与手动 `/compact` 留尾/全量规则、A1 确定性审计瘦身、零正文思考自愈与条件性工具隔离，以及四类恢复边界。
 
 ---
 
@@ -81,6 +81,13 @@ $$D = \min(T - 1,\ \lfloor \text{currentInput} \times 0.8 \rfloor)$$
 3. 自动触发线：$W \times 0.8 = 160000$，与 $P = 158808$ 取较小值，实际触发线为 $T = 158808$ tokens。
 4. 近期尾部保留量：$R = \lfloor 191808 \times 0.16 \rfloor = 30689$ tokens。
 5. 自动压缩目标总输入：当 `currentInput = 170000` 超过 $T$ 时，$D = \min(158807,\ \lfloor 170000 \times 0.8 \rfloor) = 136000$ tokens，即本次自动压缩以至少释放 20% 的输入空间为规划目标。
+
+**虚拟封顶示例。** 设适配器上报的真实窗口为 `A`，主回答原始预留为 `O₀`。当命中的 `windowProviderMap` 值等于 `W`、`A` 有限、`A > W`、`A > O₀` 且 `O₀ > W / 2` 时，压缩按 `O = min(O₀, floor(W / 4))` 计算。其他情况沿用 `O₀`。取 `A = 1048576`、`O₀ = 256000`，其余设置保持默认。
+
+| 封顶 W | 生效预留 O | 消息预算 M | 触发线 T |
+| ---: | ---: | ---: | ---: |
+| 196608 | 49152 | 147456 | 114456 |
+| 200000 | 50000 | 150000 | 117000 |
 
 ### 2.3 主上下文计量、同路由前缀复用与摘要字节预算
 
@@ -197,6 +204,8 @@ $$D = \min(T - 1,\ \lfloor \text{currentInput} \times 0.8 \rfloor)$$
 ---
 
 ## 6. 事务保护与四类故障恢复边界
+
+下文涉及文件回滚的步骤适用于 JSONL 事务适配器。DSH SQLite 由宿主原生提交，迁移时仅导出经校验的单会话快照，插件不会覆盖共享数据库。
 
 故障发生的位置决定了上下文与磁盘状态的处理方式，其中事务日志是否已写入持久提交决定是核心分界线：
 

@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.8.16] - 2026-12-12
+
+- **修复大窗口模型提前封顶后无法发送消息或执行 `/compact` 的问题。** 例如真实窗口为 `1048576`、输出上限为 `256000`，通过 `windowProviderMap` 封顶到 `196608` 时，压缩按 `49152` 预留，消息预算为 `147456`。重开会话后同样生效。模型实际输出上限不变，真实窗口未知或本身容不下预留时仍保留预算校验。详见[计算示例](docs/principles.md)。
+- **手动压缩与续传。** `/compact --all` 可纳入已完成的末条助手回复，仍保护待答问题和未闭合工具调用。若本次只完成旧断点，回执会说明范围。并行分页中已完成的乱序页面纳入断点，达到压缩目标后保留后续原文。修正进度起始量、闲置触发标记与过期断点提示。
+- **要求保留与摘要。** 修复同名标题、独立开关和同条消息内更正的识别，补齐数值冲突和授权对象被替换的检查。修复中文摘要语言判断、超长重试格式、空响应及断流重试、相同模型的推理设置继承和预热容量增大后仍退避的问题。图片能力探测支持取消和超时，显式图片数量上限按配置生效。
+- **历史回查。** 同轮查询临时失败后可以重试。纠正分页范围、多词流式搜索和超长单行的命中片段，保留密集日志尾部的失败信息。切换目录后按工具执行时的目录核验同名文件。
+- **迁移与设置。** 避免已迁移会话重复提示和普通兼容代理误报。JSONL 落盘请求明确未处理时，阻止以旧日志创建新备份。SQLite 快照仅供导出，界面隐藏不可用的还原操作。改进预热失败提示和设置加载失败时的保护。
+- **验证。** [测试记录](docs/testing.md)涵盖 133 套离线测试和 10 套宿主集成测试。历史模型评测仍标注原始版本，本次未调用付费模型。
+
 ## [0.8.15] - 2026-12-12
 
 - **DSH `0.3.0-alpha.1` 兼容适配（游离/未注册会话状态防御回退 + `@deepseek-ai/dsh-session-persistence-sqlite` 默认持久化支持；[meter.js](lib/meter.js)、[index.js](lib/index.js)、[session-backup.js](lib/session-backup.js)、[summary.js](lib/summary.js)、[routing-budget.js](lib/engine/routing-budget.js)、[parallel-fold.js](lib/engine/parallel-fold.js)、[span-commit.js](lib/engine/span-commit.js)、[session-memory.js](lib/session-memory.js)、[cache-health.js](lib/cache-health.js)、[region.js](lib/region.js)、[failure-diagnostics.js](lib/failure-diagnostics.js)、[dsh-session-compat.mjs](test/helpers/dsh-session-compat.mjs)、[session-backup.mjs](test/session-backup.mjs)、[native-sqlite-compat.mjs](test/integration/native-sqlite-compat.mjs)）**：

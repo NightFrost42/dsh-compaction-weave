@@ -63,6 +63,7 @@
 - **`auditBlockOnLoss`（默认开启）与 `auditExhaustionPolicy`（默认 `'fallback'`）**：在摘要或分页接续漏掉有效用户约束时自动重试并阻止提交。插件已自动识别并过滤 `<system-reminder>`、`AGENTS.md` 以及宿主第一方上下文注入（保留同一消息中的真实用户正文），自 `0.8.0` 起将审计收敛为 A1 确定性机器级红线（开关、`--flag`、精确标量/单位、硬极性、授权溯源），并在重试阶段按需执行局部行重构；若存在可恢复的纯 `coverage` 或软 `missing-source` 缺口且残余项不超过 3 处、全部可逐字回溯至纯用户原话、总开销 ≤ 2048 字节且仍严格缩小 token 与字节数，默认 `auditExhaustionPolicy: 'fallback'` 会即时将经核验的用户原话外挂于 `<pinned-source-rules priority="verbatim-user-override">`（在 `<compacted-summary>` 外前置，二次压缩时自动剥离不滚雪球）并记录在 `auditFallback` 与进度卡片“受控兜底”提示中；硬极性反转（`CONSTRAINT_POLARITY_LOST`）、`untrusted-source`/`revoked` 硬来源、开关/`--flag`/精确标量硬冲突、结构/体积校验失败、`PROGRESS_FACT_CONFLICT` 与 `RETIRED_MEMORY_REINTRODUCED` 永久严格拦截，永不兜底放行（如需直接阻断可设为 `'block'`）。
 - **单次聚焦压缩、全量折叠与熔断重置命令（`/compact <focus>`、`/compact --all`、`/compact -- <focus>`、`/compact reset`）**：
   - `/compact <focus>`（如 `/compact 保留 API 鉴权细节和报错行号`）可在手动压缩时传入单次聚焦指令（自动去除控制字符并压缩空白，最长 500 字符），在不漏掉用户约束或虚构事实的前提下优先保留指定上下文；仅精确保留以下 7 个内建子命令：`migrate`、`backups`、`restore [backupId]`、`resume`、`cancel`、`discard`、`reset`，其余任意非空文本均解析为聚焦指令。若聚焦内容恰好以保留关键字开头（如 `-- resume notes` 或 `-- reset`），可使用 `/compact -- <focus>` 强制按聚焦指令解析。**`/compact --all`**（自 `0.8.1` 起）或 `/compact --all <focus>` 会在该次手动压缩中一次性跳过尾部保留，全量折叠全部可压历史；无参数的 `/compact` 则遵循统一手动留尾规则与断点续传行为。
+  - `/compact --all` 可以折叠最后一条已完成的助手回复。待答的用户消息和未完成的工具调用仍保留。若回执说明本次只完成了旧断点，需再次执行命令才能处理新消息。
   - `/compact reset` 可安全清零当前会话的熔断状态与连续失败计数（`failures: 0`、`stopped: false`、`breakerBypassed: false`），同时完整保留 `window` 观测值与已有可恢复断点；若此前因手工修改状态文件导致 `STATE_INVALID` 校验失败且确认不存在未完成压缩事务（无运行中锁及未决恢复日志），会自动以新的 SHA-256 校验和原子重建干净状态文件。
 - **实时压缩进度卡片与暂停/断点续传**：自动压缩、手动 `/compact`、分页接续或兼容转换进行时，对话输入框上方会自动显示实时进度卡片，包含阶段状态、进度条、波次/分块/页码、并发路数与限流状态、重试次数、摘要模型、token 变化、掩码统计、流式接收活跃度与计时，并支持点击**暂停**中断当前任务；空闲且无需迁移/续传时完全隐藏。当压缩因用户暂停、超时、错误或进程崩溃中断时，已提交的分片全部保留，未完成进度会自动保存断点：普通中断（`interrupted`）会在下一条消息前自动续传，也可在进度卡片点击**继续**或执行 `/compact resume` 立即继续；若中断后摘要/压缩策略发生变更，自动前置续传会主动暂停（`CONTINUATION_PENDING_POLICY_CHANGED`）而不会静默丢弃已付费页面或重置调用预算，等待显式点击**继续**、执行 `/compact` 或 `/compact discard`；额度耗尽（`paused_budget`）或达到失败阈值（`paused_failure`）时不会自动触发续传，避免静默续费或阻塞对话，排查后可点击**继续**、执行 `/compact` / `/compact resume`，或点击**放弃进度** / `/compact discard` 清理未完成断点（原始完整备份始终保留）。命令行对应子命令：`/compact resume`、`/compact cancel`、`/compact discard`。
 - **billion-context 兼容转换与完整备份**：仅当当前会话实际检测到未迁移的 `billion-context` / `billion-context-dsh` 折叠块或工具记录时，进度卡片才会按需出现“兼容转换为 Weave”入口（普通会话及已完成转换的会话不显示）。`/compact migrate` 转换前会在 `<DSH_HOME>/storages/dsh-compaction-weave/backups/` 下创建备份并校验 SHA-256，首次基线备份会保留。用 `/compact backups` 查看路径。JSONL 备份保留 `.v4.jsonl.zstd` 或 `.v4.jsonl` 原始字节，可用 `/compact restore [backupId]` 还原。SQLite 仅导出会话快照，不支持原地还原。
@@ -275,6 +276,8 @@ Weave 按缓存友好与零额外计费优先的顺序分层缩减上下文：
 | `maxOverflowRetries` | `1` | 单轮对话命中宿主/上游上下文溢出后的最大自动接续重试次数 |
 | `reactiveStep` | `1` | 响应式上下文缩减的步进系数（用于宿主兼容接口契约对齐） |
 | `debug` | `false` | 开启调试模式，输出更细粒度的压缩与窗口决策日志 |
+
+**给大窗口模型设置较小上限。** 当 `windowProviderMap` 设定的上限等于有效窗口，且原始预留超过窗口一半时，插件会核对适配器上报的真实容量。只有真实窗口同时大于封顶和原始预留，才按封顶的四分之一向下取整计算压缩预留。请求的 `maxTokens` 和摘要输出上限都不变。真实窗口未知或仅命中 `windowFallback` 时不缩放。参见[计算示例](principles.md#22-自动触发阈值与-20-缩减目标公式)。
 
 ### 工作区文件重注入与插件生命周期事件（Hooks）
 

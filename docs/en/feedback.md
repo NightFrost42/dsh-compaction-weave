@@ -4,6 +4,8 @@
 
 Choose the English or Chinese template in [GitHub Issues](https://github.com/NightFrost42/dsh-compaction-weave/issues/new/choose) and describe what happened, how to reproduce it, and what you expected. **Log attachments are completely optional.** Attaching the relevant diagnostic file usually reduces follow-up questions and speeds up root-cause analysis, but you can always submit an issue with a text description alone.
 
+For a budget error, include the physical window reported by DSH, the matching `windowProviderMap` value, the main reply limit and whether the problem persists after reopening the session. Use “unknown” for missing values. Keep credentials and full request headers private.
+
 ## Finding the relevant files
 
 When a compaction fails or stops, the notice in chat shows the path to the diagnostic file for that operation. Locate that file locally and drag a reviewed, redacted copy into the issue editor—there is no need to upload your entire storage directory or full session history.

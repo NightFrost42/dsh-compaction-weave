@@ -1,8 +1,8 @@
 [简体中文](../principles.md) · [English](principles.md)
 
-# DSH Compaction Weave Principles (`0.8.15`)
+# DSH Compaction Weave Principles (`0.8.16`)
 
-DSH Compaction Weave keeps long conversations manageable when history keeps growing and earlier instructions are easy to lose. Using a layered, cache-friendly execution order (zero-disruption tail spilling while warm, 0-LLM idle cleanup before cold summaries, hysteretic Stage-1 masking paired with default `jit` post-step prewarming, and deterministic machine-level safety auditing), it condenses older turns via a unified compilation pipeline ([checkpoint-compile.js](../../lib/checkpoint-compile.js)) into a compact **v2 four-section checkpoint**, while writing replaced original messages and attachments to a local lossless `zstd` disk archive so the model can retrieve exact details on demand via pure-JS BM25F batched search (`history_search(queries[])` with `order: 'chronological'` exact-hit stratification and `totalMatches`), unified `[L#]` line slicing, and `history_read({ seqs: [...] })`. This document explains `0.8.15`'s 4-layer pipeline, dual-watermark image offloading, 4-tier window locking with Settings UI `windowFallback`/`windowProviderMap` governance, unidirectional BPE drift calibration and open-turn unread recall protection, compact v2 checkpoints with unified manual `/compact` tail retention and `--all`, A1 deterministic auditing, zero-text reasoning self-healing and conditional tool isolation, and recovery boundaries.
+DSH Compaction Weave keeps long conversations manageable when history keeps growing and earlier instructions are easy to lose. Using a layered, cache-friendly execution order (zero-disruption tail spilling while warm, 0-LLM idle cleanup before cold summaries, hysteretic Stage-1 masking paired with default `jit` post-step prewarming, and deterministic machine-level safety auditing), it condenses older turns via a unified compilation pipeline ([checkpoint-compile.js](../../lib/checkpoint-compile.js)) into a compact **v2 four-section checkpoint**, while writing replaced original messages and attachments to a local lossless `zstd` disk archive so the model can retrieve exact details on demand via pure-JS BM25F batched search (`history_search(queries[])` with `order: 'chronological'` exact-hit stratification and `totalMatches`), unified `[L#]` line slicing, and `history_read({ seqs: [...] })`. This document explains `0.8.16`'s 4-layer pipeline, dual-watermark image offloading, 4-tier window locking with Settings UI `windowFallback`/`windowProviderMap` governance, unidirectional BPE drift calibration and open-turn unread recall protection, compact v2 checkpoints with unified manual `/compact` tail retention and `--all`, A1 deterministic auditing, zero-text reasoning self-healing and conditional tool isolation, and recovery boundaries.
 
 ---
 
@@ -81,6 +81,13 @@ In general configuration terms, these correspond to $W \times \text{thresholdRat
 3. Automatic trigger threshold: $\min(200000 \times 0.8,\ 158808) = \min(160000,\ 158808) = 158808$, so $T = 158808$ tokens.
 4. Preserved recent tail: $R = \lfloor 191808 \times 0.16 \rfloor = 30689$ tokens.
 5. Automatic target total input: When `currentInput = 170000` exceeds $T$, $D = \min(158807,\ \lfloor 170000 \times 0.8 \rfloor) = 136000$ tokens, planning at least a 20% input reduction.
+
+**Example with a virtual cap.** Let `A` be the physical window reported by the adapter and `O₀` the original reply reserve. When the matched `windowProviderMap` value equals `W`, `A` is finite, `A > W`, `A > O₀` and `O₀ > W / 2`, compaction uses `O = min(O₀, floor(W / 4))`. Otherwise it uses `O₀`. For `A = 1048576` and `O₀ = 256000`, the default settings give the following budgets.
+
+| Cap W | Reserve O | Message budget M | Trigger T |
+| ---: | ---: | ---: | ---: |
+| 196608 | 49152 | 147456 | 114456 |
+| 200000 | 50000 | 150000 | 117000 |
 
 ### 2.3 Main Context Metering, Same-Route Prefix Reuse, and Summary Byte Budgeting
 
@@ -197,6 +204,8 @@ If either metric is greater than or equal to the replaced span, the candidate is
 ---
 
 ## 6. Transactional Protection and Four Recovery Boundaries
+
+The file rollback steps below apply to the JSONL transaction adapter. DSH SQLite uses native commits. Migration exports a verified per-session snapshot and cannot overwrite the shared SQLite database.
 
 How Weave handles failures depends on where in the pipeline the interruption occurs, with the persistent transaction commit decision serving as the primary boundary:
 

@@ -6,6 +6,8 @@
 
 ---
 
+若错误码为 `COMPACTION_INVALID_BUDGET` 或 `COMPACTION_REQUEST_BUDGET_EXCEEDED`，请先按[窗口预算排障](troubleshooting.md)核对宿主上报的真实窗口、实际封顶和主回答上限。此时无需更改引用来源白名单或审计设置。
+
 ## 一、给 AI 的三步排障决策树
 
 当用户遇到 `CONSTRAINT_LOST`、`CONSTRAINT_POLARITY_LOST` 或 `reason=provenance`（`untrusted-source` / `revoked`）且怀疑由第三方记忆或消息桥接插件触发时，按以下 3 步严格执行：
