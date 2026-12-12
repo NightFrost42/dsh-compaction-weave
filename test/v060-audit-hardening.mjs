@@ -2710,6 +2710,9 @@ await test('31475c4-audit-remediation-resumable-focus-rpc-diag-pem', async () =>
     let capturedManualOpts = null;
     rtEngine._compactManual = async (_agent, _signal, _cmd, _cont, _fromRetry, opts) => {
       capturedManualOpts = opts;
+      // A successful resume replaces the saved range on the live surface.
+      rtEvents.push({ seq: 3, type: 'user/message', data: { role: 'user', source: { kind: 'compact-checkpoint', compactionId: 'weave-focus' } } });
+      rtSess.surface.nodes.splice(1, 2, 3);
       return { compacted: true };
     };
     const resumeRes = await rtEngine.resumeCompactionFor(rtSess, {
@@ -2719,6 +2722,7 @@ await test('31475c4-audit-remediation-resumable-focus-rpc-diag-pem', async () =>
       allowPolicyRestart: true,
     });
     assert.deepEqual(resumeRes, { compacted: true });
+    assert.equal(readResumableCompaction(store, rtSess.id), null);
     assert.equal(capturedManualOpts?.focusInstruction, 'preserve auth migration rules only');
     assert.equal(capturedManualOpts?.softenCoverageForFocus, true);
 
@@ -2904,6 +2908,12 @@ await test('e2d2044-audit-remediation-all-6-p1-and-p2', async () => {
     };
     p12Engine._compactManual = async (_agent, _sig, _cmd, _cont, _retry, opts) => {
       capturedSoften = opts?.hooksHandled !== true && opts?.hookManual === false && opts?.softenCoverageForFocus === true;
+      // Commit one node at a time so both hook paths run against a saved range.
+      const seq = preBatchEvents.length;
+      const index = preBatchSess.surface.nodes.indexOf(opts.explicitRange.start);
+      assert.ok(index >= 0);
+      preBatchEvents.push({ seq, type: 'user/message', data: { role: 'user', source: { kind: 'compact-checkpoint', compactionId: `weave-hooks-${seq}` } } });
+      preBatchSess.surface.nodes.splice(index, 1, seq);
       return { compacted: true };
     };
     await p12Engine.resumeCompactionFor(preBatchSess, {
@@ -2912,11 +2922,14 @@ await test('e2d2044-audit-remediation-all-6-p1-and-p2', async () => {
     });
     assert.equal(capturedSoften, true);
     assert.equal(preHookCalls, 0);
+    assert.deepEqual(readResumableCompaction(p12State, preBatchSess.id).remainingSeqs, [2]);
     await p12Engine.resumeCompactionFor(preBatchSess, {
       agent: { session: preBatchSess, options: { provider: 'p', model: 'm' } },
       insidePreStep: true,
       hooksHandled: true,
     });
+    assert.equal(capturedSoften, false);
+    assert.equal(readResumableCompaction(p12State, preBatchSess.id), null);
     assert.equal(parseCompactSubcommand('continue').kind, 'focus');
 
     // 3. P1-3: recoverBeforeOpen calls truncateTornTail & does not skip running cleanup on committed record

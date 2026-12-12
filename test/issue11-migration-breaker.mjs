@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import { resolveConfig } from '../lib/config.js';
+import { freezeContinuation, readPendingContinuation } from '../lib/continuation-pending.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
 import { failureExplanation } from '../lib/failure-diagnostics.js';
 import { detectBiliSession } from '../lib/foreign-fold.js';
@@ -466,10 +467,158 @@ await test('1-repeated-migration-failures-across-migrateBili-and-pre-step-trip-b
     failCalls = false;
     const resumed = await f.engine.resumeCompactionFor(f.session, { agent: f.agent, manualRetry: true });
     assert.ok(resumed, 'explicit manualRetry must succeed once model recovers');
+    const completed = f.tracker.snapshot(f.session.id);
+    assert.equal(completed.phase, 'done');
+    assert.equal(completed.trigger, 'migration');
+    assert.equal(completed.messageKey, 'biliConvertResumedDone');
     const stAfter = f.engine.sessionState.read(f.session.id);
     assert.equal(stAfter.failures, 0);
     assert.equal(stAfter.stopped, false);
     assert.equal(readResumableCompaction(f.engine.sessionState, f.session.id), null);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+await test('migration-resume-skipped-by-hook-keeps-checkpoint-without-reporting-done', async () => {
+  const f = await createBiliMigrationFixture();
+  try {
+    seedProxyRawBiliHistory(f);
+    const seqs = f.surface.nodes.slice(1);
+    writeResumableCompaction(f.engine.sessionState, f.session.id, {
+      jobId: 'paused', trigger: 'migration', status: 'interrupted', remainingSeqs: seqs,
+      allowForeignFallback: true, completedChunks: 1,
+    });
+    f.engine._runPreCompactHook = async () => ({ cancelled: true });
+    const result = await f.engine.resumeCompactionFor(f.session, { agent: f.agent });
+    assert.equal(result, null);
+    assert.equal(f.llmCalls.length, 0);
+    assert.equal(f.surface.replaceGeneration, 0);
+    assert.deepEqual(readResumableCompaction(f.engine.sessionState, f.session.id).remainingSeqs, seqs);
+    assert.equal(f.tracker.snapshot(f.session.id).phase, 'idle');
+  } finally {
+    await f.cleanup();
+  }
+});
+
+for (const trigger of ['migration', 'manual']) {
+  await test(`${trigger}-resume-without-progress-counts-failures-and-stops-retrying`, async () => {
+    const f = await createBiliMigrationFixture({ extraConfig: { failureThreshold: 2 } });
+    try {
+      f.addSystem('System.');
+      f.addUser('Check status.');
+      if (trigger === 'migration') f.addBiliToolStep();
+      f.addAssistant('Still working.');
+      const seqs = f.surface.nodes.slice(1);
+      writeResumableCompaction(f.engine.sessionState, f.session.id, {
+        jobId: 'stalled', trigger, status: 'interrupted', remainingSeqs: seqs,
+        allowForeignFallback: trigger === 'migration', completedChunks: 1,
+      });
+      // A claimed commit without any live range change must not count as paid work completed.
+      let attempts = 0;
+      f.engine._compactManual = async () => ({ compactionId: `claimed-${++attempts}` });
+      f.session.append('turn/start', { turn: 2 });
+      for (let i = 1; i <= 2; i++) {
+        await assert.rejects(f.runPreStep([]), error => error.code === 'COMPACTION_AUTOMATIC_BLOCKED');
+        const job = readResumableCompaction(f.engine.sessionState, f.session.id);
+        assert.deepEqual(job.remainingSeqs, seqs);
+        assert.equal(job.completedChunks, 1);
+        assert.equal(job.consecutiveFailures, i);
+        assert.equal(job.status, i === 2 ? 'paused_failure' : 'interrupted');
+        assert.equal(f.tracker.snapshot(f.session.id).phase, 'error');
+      }
+      assert.equal((await f.runPreStep([])).enteredMain, true);
+      assert.equal(attempts, 2);
+      assert.equal(f.engine.sessionState.read(f.session.id).stopped, true);
+    } finally {
+      await f.cleanup();
+    }
+  });
+}
+
+await test('migration-resume-may-commit-an-earlier-frozen-prefix-before-the-saved-range', async () => {
+  const f = await createBiliMigrationFixture({
+    extraConfig: { continuationEnabled: true },
+    streamImpl: async function* () {
+      yield { type: 'text-delta', text: '## Goal\nReview the files.\n## State\nEarlier evidence archived.\n## Next\nReview pending results.\n## Uncertain\nRuntime status.' };
+      yield { type: 'finish', kind: 'stop' };
+    },
+  });
+  try {
+    f.addSystem('System.');
+    f.addUser('Review the files.');
+    f.addAssistant('Earlier reports '.repeat(1800));
+    f.addUser('Continue reviewing.');
+    f.addBiliToolStep();
+    f.addAssistant('Later reports '.repeat(1800));
+    const seqs = f.surface.nodes.slice(3);
+    writeResumableCompaction(f.engine.sessionState, f.session.id, {
+      jobId: 'next', trigger: 'migration', status: 'interrupted', remainingSeqs: seqs, allowForeignFallback: true,
+    });
+    freezeContinuation(f.engine.sessionState, f.session, [1, 2]);
+    const resumed = await f.engine.resumeCompactionFor(f.session, { agent: f.agent });
+    assert.equal(resumed.completed, false);
+    assert.equal(resumed.remainingSeqsCount, seqs.length);
+    assert.equal(f.surface.replaceGeneration, 1);
+    assert.deepEqual(f.surface.nodes.slice(2), seqs);
+    assert.equal(readPendingContinuation(f.engine.sessionState, f.session), null);
+    const job = readResumableCompaction(f.engine.sessionState, f.session.id);
+    assert.deepEqual(job.remainingSeqs, seqs);
+    assert.equal(job.completedChunks, 1);
+    assert.equal(job.consecutiveFailures, 0);
+    assert.equal(f.tracker.snapshot(f.session.id).phase, 'idle');
+  } finally {
+    await f.cleanup();
+  }
+});
+
+async function assertForeignTailStillPending(status) {
+  const f = await createBiliMigrationFixture();
+  try {
+    f.addSystem('System.');
+    f.addUser('Check status.');
+    f.addBiliToolStep({ resultText: 'ok' });
+    f.addAssistant('Done.');
+    const seqs = f.surface.nodes.slice(1);
+    assert.equal(detectBiliSession(f.session).detected, true);
+    writeResumableCompaction(f.engine.sessionState, f.session.id, {
+      jobId: 'almost-done', trigger: 'migration', status, remainingSeqs: seqs,
+      initialTotalNodes: seqs.length + 5, completedNodes: 5, completedChunks: 1, allowForeignFallback: true,
+    });
+    await assert.rejects(f.engine.resumeCompactionFor(f.session, { agent: f.agent, manualRetry: true }),
+      error => error.code === 'BILI_MIGRATION_FAILED');
+    assert.equal(f.llmCalls.length, 0);
+    assert.equal(f.surface.replaceGeneration, 0);
+    assert.deepEqual(readResumableCompaction(f.engine.sessionState, f.session.id).remainingSeqs, seqs);
+    assert.equal(f.tracker.snapshot(f.session.id).phase, 'error');
+  } finally {
+    await f.cleanup();
+  }
+}
+
+for (const status of ['interrupted', 'paused_budget', 'paused_failure']) {
+  await test(`migration-resume-${status}-cannot-finish-with-an-unshrinkable-foreign-tool-still-live`,
+    () => assertForeignTailStillPending(status));
+}
+
+await test('migration-resume-may-finish-with-a-retained-ordinary-tail', async () => {
+  const f = await createBiliMigrationFixture();
+  try {
+    f.addSystem('System.');
+    f.addUser('Check status.');
+    f.addAssistant('Done.');
+    const seqs = f.surface.nodes.slice(1);
+    writeResumableCompaction(f.engine.sessionState, f.session.id, {
+      jobId: 'ordinary-tail', trigger: 'migration', status: 'interrupted', remainingSeqs: seqs,
+      initialTotalNodes: seqs.length + 5, completedNodes: 5, completedChunks: 1, allowForeignFallback: true,
+    });
+    const result = await f.engine.resumeCompactionFor(f.session, { agent: f.agent });
+    assert.deepEqual(result.retainedOriginalSeqs, seqs);
+    assert.deepEqual(f.surface.nodes.slice(1), seqs);
+    assert.equal(f.llmCalls.length, 0);
+    assert.equal(readResumableCompaction(f.engine.sessionState, f.session.id), null);
+    assert.equal(f.tracker.snapshot(f.session.id).messageKey, 'biliConvertResumedDone');
+    assert.equal(f.tracker.snapshot(f.session.id).phase, 'done');
   } finally {
     await f.cleanup();
   }
