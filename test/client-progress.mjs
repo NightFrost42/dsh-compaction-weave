@@ -1578,6 +1578,76 @@ for (const language of ['zh', 'en']) {
     h.unmount();
   });
 
+  await test(`${language}-migration-checkpoint-progress-wins-over-a-stale-success`, async () => {
+    const h = mountProgressCard({
+      language,
+      handler: () => ({
+        active: false, phase: 'done', trigger: 'migration', overallPercent: 100, stopped: true,
+        resumable: {
+          jobId: 'saved', trigger: 'migration', status: 'interrupted', overallPercent: 45,
+          completedChunks: 3, remainingNodes: 12, canAutoResume: true,
+        },
+      }),
+    });
+    h.render({ sessionId: 'sess-partial-migration' });
+    const tree = await h.settle();
+    const banner = find(tree, n => n.props?.['data-compaction-resumable'] === 'saved');
+    assert.ok(banner);
+    assert.match(textOf(banner), language === 'zh' ? /已提交 3 段/ : /3 chunks committed/);
+    assert.match(textOf(banner), /45%.*12/);
+    assert.equal(textOf(banner).includes(h.dictionaries[language].resumeAutoHint), false);
+    assert.equal(find(tree, n => n.props?.['data-compaction-section'] === 'done'), null);
+    h.unmount();
+  });
+
+  await test(`${language}-migration-distinguishes-first-success-resumed-success-and-failure`, async () => {
+    let snapshot = { active: false, phase: 'done', trigger: 'migration', seq: 1 };
+    const h = mountProgressCard({ language, handler: () => snapshot });
+    h.render({ sessionId: 'sess-migration-terminals' });
+    let tree = await h.settle();
+    assert.ok(textOf(tree).includes(h.dictionaries[language].biliConvertDone));
+    snapshot = { ...snapshot, seq: 2, messageKey: 'biliConvertResumedDone' };
+    tree = await h.fireNextTimer();
+    assert.match(textOf(tree), language === 'zh' ? /兼容转换已从断点继续并完成/ : /Migration completed from the saved checkpoint/);
+    assert.equal(textOf(tree).includes(h.dictionaries[language].biliConvertDone), false);
+    snapshot = { ...snapshot, seq: 3, phase: 'error', error: { code: 'BILI_MIGRATION_FAILED', message: 'reason xyz' } };
+    tree = await h.fireNextTimer();
+    assert.match(textOf(tree), language === 'zh' ? /兼容转换失败.*reason xyz/ : /Compatibility conversion failed.*reason xyz/);
+    assert.equal(find(tree, n => n.props?.['data-compaction-section'] === 'done'), null);
+    h.unmount();
+  });
+
+  await test(`${language}-restore-start-and-armed-do-not-report-earlier-compaction-completion`, async () => {
+    let armed = false;
+    const h = mountProgressCard({
+      language,
+      handler: payload => {
+        if (payload.method === 'backup-restore') {
+          armed = true;
+          return { status: 'armed', requiresReopen: true, backupId: 'saved' };
+        }
+        return {
+          active: false, phase: 'done', trigger: armed ? 'restore' : 'migration', seq: armed ? 2 : 1,
+          overallPercent: 100, summaryModel: 'old-model', elapsedMs: 10000,
+          backup: { count: 1, latestBackupId: 'saved', pendingRestore: armed ? { backupId: 'saved' } : null },
+        };
+      },
+    });
+    h.render({ sessionId: 'sess-restore-progress' });
+    let tree = await h.settle();
+    h.byAction(tree, 'backup-restore').props.onClick();
+    tree = h.render();
+    h.byAction(tree, 'backup-restore-confirm').props.onClick();
+    tree = h.render();
+    const bar = find(tree, n => n.props?.role === 'progressbar');
+    assert.equal(bar?.props['data-progress-mode'], 'indeterminate');
+    assert.doesNotMatch(textOf(tree), /100%|old-model/);
+    tree = await h.settle();
+    assert.ok(find(tree, n => n.props?.['data-backup-pending-restore'] === 'saved'));
+    assert.equal(find(tree, n => n.props?.['data-compaction-section'] === 'done'), null);
+    h.unmount();
+  });
+
   await test(`${language}-migration-resume-suppresses-duplicate-bili-convert-and-keeps-restore`, async () => {
     const backupId = 'bkp-20261122T010000Z-migbase1';
     const backupPath = `/home/user/.dsh/storages/dsh-compaction-weave/backups/s-mig/${backupId}/session.v4.jsonl.zstd`;
