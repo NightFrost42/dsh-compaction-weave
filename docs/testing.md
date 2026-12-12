@@ -1,17 +1,17 @@
 [简体中文](testing.md) · [English](en/testing.md)
 
-# DSH Compaction Weave 测试记录（0.8.17）
+# DSH Compaction Weave 测试记录（0.8.18）
 
-## 0.8.17 工程测试基线（2026-12-12）
+## 0.8.18 工程测试基线（2026-12-12）
 
-`v0.8.17` 在 Windows 上使用 Node.js `v24.19.0` 验证。
+`v0.8.18` 在 Windows 上使用 Node.js `v24.19.0` 验证。
 
 | 验证维度 | 范围与条件 | 结果 | 数据记录 |
 | --- | --- | --- | --- |
-| **静态与拓扑校验 (`npm run check`)** | `412` 个发布源文件、`package.json` `0.8.17`、Markdown 相对链接/图片、个人路径检查、单文件 bundle SHA-256 同步 | **94 个非客户端 ESM 模块 `0` 环 DAG 全部通过** | [../scripts/check.mjs](../scripts/check.mjs) |
-| **全量离线单元测试 (`npm test`)** | 独立进程 + 隔离临时 `DSH_HOME`（旧散文正则测试归档至 [`test/archived-regex/`](../test/archived-regex/README.md)） | **136 套、2,000 项用例全部通过，0 失败** | [test-results.json](test-results.json)、[../test/v081-w2b-manual-retain-and-index-order.mjs](../test/v081-w2b-manual-retain-and-index-order.mjs) |
-| **真实 DSH 宿主集成测试 (`npm run test:host`)** | `--host-modules` 实测本地 DSH 宿主运行时（`0.2.2-rc.5`、`0.2.3-alpha.4` 与 `0.3.0-alpha.1` 三版本；`0.2.2-rc.1` 和 `0.2.2-rc.3` 由 GitHub Actions CI 覆盖） | **10 套宿主集成套件连同离线共 146 套，三个宿主依次通过 2,137、2,137、2,138 项，0 失败** | [test-results.json](test-results.json)、[../.github/workflows/ci.yml](../.github/workflows/ci.yml) |
-| **本地打包与自动发布校验 (`pack:release` / `release.yml`)** | 本地 `npm run pack:release` 与 `v0.8.17` 标签 GitHub Actions CI 矩阵构建发布 | **本地打包校验通过（`216` 运行文件 / `412` 源文件），远端由 CI 自动分发** | [../.github/workflows/release.yml](../.github/workflows/release.yml) |
+| **静态与拓扑校验 (`npm run check`)** | `413` 个发布源文件、`package.json` `0.8.18`、Markdown 相对链接/图片、个人路径检查、单文件 bundle SHA-256 同步 | **95 个非客户端 ESM 模块 `0` 环 DAG 全部通过** | [../scripts/check.mjs](../scripts/check.mjs) |
+| **全量离线单元测试 (`npm test`)** | 独立进程 + 隔离临时 `DSH_HOME`（旧散文正则测试归档至 [`test/archived-regex/`](../test/archived-regex/README.md)） | **136 套、2,049 项用例全部通过，0 失败** | [test-results.json](test-results.json)、[../test/v081-w2b-manual-retain-and-index-order.mjs](../test/v081-w2b-manual-retain-and-index-order.mjs) |
+| **真实 DSH 宿主集成测试 (`npm run test:host`)** | `--host-modules` 实测本地 DSH 宿主运行时（`0.2.2-rc.5`、`0.2.3-alpha.4` 与 `0.3.0-alpha.1` 三版本；`0.2.2-rc.1` 和 `0.2.2-rc.3` 由 GitHub Actions CI 覆盖） | **10 套宿主集成套件连同离线共 146 套，三个宿主依次通过 2,187、2,187、2,188 项，0 失败** | [test-results.json](test-results.json)、[../.github/workflows/ci.yml](../.github/workflows/ci.yml) |
+| **本地打包与自动发布校验 (`pack:release` / `release.yml`)** | 本地 `npm run pack:release` 与 `v0.8.18` 标签 GitHub Actions CI 矩阵构建发布 | **本地打包校验通过（`217` 运行文件 / `413` 源文件），远端由 CI 自动分发** | [../.github/workflows/release.yml](../.github/workflows/release.yml) |
 
 每套宿主测试都包含同一批离线用例。[机器可读报告](test-results.json)记录 `0.3.0-alpha.1` 这一次运行。[窗口预算回归](../test/v080-issue36-window-fallback.mjs)覆盖两档封顶、显式请求头、重开会话和真实预算不足。[长任务测试](../test/v080-c-compact-v2-checkpoint.mjs)验证空摘要不会在预算内提前熔断。[连续压缩测试](../test/memory-engine.mjs)使用固定摘要，工程和聊天场景各提交 10 代检查点。下方真机成绩均归属于各自的实测版本。
 

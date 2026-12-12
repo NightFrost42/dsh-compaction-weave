@@ -1,17 +1,17 @@
 [简体中文](../testing.md) · [English](testing.md)
 
-# DSH Compaction Weave Testing Record (0.8.17)
+# DSH Compaction Weave Testing Record (0.8.18)
 
-## 0.8.17 Engineering Test Baseline (2026-12-12)
+## 0.8.18 Engineering Test Baseline (2026-12-12)
 
-The `v0.8.17` release was tested on Windows with Node.js `v24.19.0`.
+The `v0.8.18` release was tested on Windows with Node.js `v24.19.0`.
 
 | Verification gate | Scope & conditions | Result | Reference |
 | --- | --- | --- | --- |
-| **Static & DAG topology (`npm run check`)** | `412` release files, package `0.8.17`, relative links/images, personal-path gate, bundle SHA-256 sync | **94 non-client ESM modules, 0 cycles passed** | [../../scripts/check.mjs](../../scripts/check.mjs) |
-| **Offline unit suites (`npm test`)** | Separate child processes + isolated temp `DSH_HOME` (legacy prose regex specs archived in [`test/archived-regex/`](../../test/archived-regex/README.md)) | **136 suites, 2,000 checks passed, 0 failures** | [../test-results.json](../test-results.json), [../../test/v081-w2b-manual-retain-and-index-order.mjs](../../test/v081-w2b-manual-retain-and-index-order.mjs) |
-| **Real DSH host integration (`npm run test:host`)** | `--host-modules` against local DSH host runtimes (`0.2.2-rc.5`, `0.2.3-alpha.4`, and `0.3.0-alpha.1`; `0.2.2-rc.1` and `0.2.2-rc.3` covered by GitHub Actions CI) | **10 host suites + 136 offline = 146 suites, 2,137, 2,137 and 2,138 checks passed respectively, 0 failures** | [../test-results.json](../test-results.json), [../../.github/workflows/ci.yml](../../.github/workflows/ci.yml) |
-| **Packaging & automated CI release (`pack:release` / `release.yml`)** | Local `npm run pack:release` plus `v0.8.17` tag matrix build & publish in GitHub Actions | **Local tarball verification passed (`216` runtime / `412` source files); CI handles release distribution** | [../../.github/workflows/release.yml](../../.github/workflows/release.yml) |
+| **Static & DAG topology (`npm run check`)** | `413` release files, package `0.8.18`, relative links/images, personal-path gate, bundle SHA-256 sync | **95 non-client ESM modules, 0 cycles passed** | [../../scripts/check.mjs](../../scripts/check.mjs) |
+| **Offline unit suites (`npm test`)** | Separate child processes + isolated temp `DSH_HOME` (legacy prose regex specs archived in [`test/archived-regex/`](../../test/archived-regex/README.md)) | **136 suites, 2,049 checks passed, 0 failures** | [../test-results.json](../test-results.json), [../../test/v081-w2b-manual-retain-and-index-order.mjs](../../test/v081-w2b-manual-retain-and-index-order.mjs) |
+| **Real DSH host integration (`npm run test:host`)** | `--host-modules` against local DSH host runtimes (`0.2.2-rc.5`, `0.2.3-alpha.4`, and `0.3.0-alpha.1`; `0.2.2-rc.1` and `0.2.2-rc.3` covered by GitHub Actions CI) | **10 host suites + 136 offline = 146 suites, 2,187, 2,187 and 2,188 checks passed respectively, 0 failures** | [../test-results.json](../test-results.json), [../../.github/workflows/ci.yml](../../.github/workflows/ci.yml) |
+| **Packaging & automated CI release (`pack:release` / `release.yml`)** | Local `npm run pack:release` plus `v0.8.18` tag matrix build & publish in GitHub Actions | **Local tarball verification passed (`217` runtime / `413` source files); CI handles release distribution** | [../../.github/workflows/release.yml](../../.github/workflows/release.yml) |
 
 Each host run includes the offline suites. The [machine-readable report](../test-results.json) records the `0.3.0-alpha.1` run. [Window budget tests](../../test/v080-issue36-window-fallback.mjs) cover both caps, request headers, session reopen and invalid physical budgets. [Long-task tests](../../test/v080-c-compact-v2-checkpoint.mjs) cover premature stops after empty summaries within budget. [Continuity tests](../../test/memory-engine.mjs) commit ten generations each for engineering and chat with fixed summaries. Live model scores below remain attributed to the versions tested.
 
