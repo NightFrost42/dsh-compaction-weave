@@ -40,7 +40,9 @@ const results=[];let index=0;
 async function worker() {
   while(index<jobs.length) {
     const [name,file]=jobs[index++],started=Date.now();
-    const temp=path.join(scratch,name.replaceAll('/','-'));
+    // A long Windows temp root plus a descriptive suite name can exhaust the
+    // 220-character path guard before the workspace fixture even starts.
+    const temp=path.join(scratch,scratch.length>100 ? 'suite-'+index : name.replaceAll('/','-'));
     fs.mkdirSync(temp,{recursive:true});
     let failureDetail='';
     const result=await new Promise(resolve=>{
