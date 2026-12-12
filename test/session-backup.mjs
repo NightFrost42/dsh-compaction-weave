@@ -119,6 +119,59 @@ function makeMockBackend(sessionId, targetPath, { liveWriter = false } = {}) {
   };
 }
 
+await test('old JSONL backup cannot overwrite stale files or arm a restore after SQLite migration', async () => {
+  const ws = makeTempWorkspace('sqlite-route');
+  const sessionId = 'migrated';
+  const logPath = join(ws.dshSessionDir, 'session.v4.jsonl');
+  fs.writeFileSync(logPath, 'old JSONL');
+  const { backupId, backupPath } = await ws.backupStore.create({ sessionId, logPath });
+  fs.writeFileSync(logPath, 'stale log left by migration');
+  ws.stateStore.update(sessionId, () => ({ failures: 2, stopped: false }));
+  const snapshot = { header: { id: sessionId }, eventCount: 9, revision: 'head:9' };
+  const sqlite = {
+    async selected() { return snapshot; },
+    async stat(id) { return await this.selected(id) ?? { location: { kind: 'jsonl', path: logPath } }; },
+  };
+  for (const live of [false, true]) {
+    for (const persistence of [sqlite, { stat: async () => snapshot }, { selected: sqlite.selected }]) {
+      await assert.rejects(ws.backupStore.restore({
+        sessionId, backupId, sessionPersistence: persistence, stateStore: ws.stateStore,
+        sessions: { get: () => live ? { id: sessionId } : null },
+        ...(live ? { logPath, stockAdapter: { quarantine: assert.fail } } : {}),
+      }), { code: 'SQLITE_RESTORE_UNSUPPORTED', backupId, backupPath });
+      assert.equal(fs.readFileSync(logPath, 'utf8'), 'stale log left by migration');
+      assert.equal(ws.stateStore.read(sessionId).failures, 2);
+      assert.equal(readPendingRestore(ws.backupStore, sessionId), null);
+      assert.equal(ws.backupStore.verify(sessionId, backupId).ok, true);
+    }
+  }
+});
+
+await test('routed JSONL restore honors the current path and fails closed on a missing route', async () => {
+  const ws = makeTempWorkspace('legacy-route');
+  const sessionId = 'legacy';
+  const logPath = join(ws.dshSessionDir, 'session.v4.jsonl');
+  fs.writeFileSync(logPath, 'saved');
+  const { backupId } = await ws.backupStore.create({ sessionId, logPath });
+  fs.writeFileSync(logPath, 'stale');
+  const options = { sessionId, backupId };
+  const missing = { async selected() {}, async stat() {} };
+  await assert.rejects(ws.backupStore.restore({ ...options, sessionPersistence: missing }),
+    { code: 'BACKUP_RESTORE_UNAVAILABLE' });
+  const otherPath = join(ws.root, 'session.v4.jsonl');
+  fs.writeFileSync(otherPath, 'live');
+  const jsonl = {
+    async selected() {},
+    async stat(id) { return await this.selected(id) ?? { location: { kind: 'jsonl', path: otherPath } }; },
+  };
+  const restored = await ws.backupStore.restore({ ...options, sessionPersistence: jsonl });
+  assert.equal(restored.status, 'restored');
+  assert.equal(fs.readFileSync(otherPath, 'utf8'), 'saved');
+  assert.equal(fs.readFileSync(logPath, 'utf8'), 'stale');
+  assert.equal((await ws.backupStore.restore({ ...options, logPath })).status, 'restored');
+  assert.equal(fs.readFileSync(logPath, 'utf8'), 'saved');
+});
+
 await test('zstd-raw-byte-fidelity-and-zero-foreign-files-in-dsh-session-dir', async () => {
   const ws = makeTempWorkspace('zstd');
   const sessionId = 'sess-zstd-1';

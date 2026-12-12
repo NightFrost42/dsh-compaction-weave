@@ -7,8 +7,9 @@ import { zstdCompressSync } from 'node:zlib';
 import { deriveCheckpointSourceMessage, withVerifiedCheckpointSources } from '../lib/checkpoint-source.js';
 import { resolveConfig } from '../lib/config.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
-import { memorySourceRefs } from '../lib/memory-policy.js';
-import { collectInstructionMessages } from '../lib/region.js';
+import { memoryDecisionsForSource, memorySourceRefs, restoreRetiredDecisions, selectMemoryMessages } from '../lib/memory-policy.js';
+import { collectProgressFacts, progressSourceRefs } from '../lib/progress-facts.js';
+import { buildSummarizationInput, collectInstructionMessages, selectSessionMemory } from '../lib/region.js';
 
 const results = [];
 async function test(name, fn) {
@@ -126,6 +127,65 @@ for (const [encoding, zstd] of [['jsonl', false], ['concatenated-zstd', true]]) 
     assert.throws(() => collect(f), isShaMismatch);
   });
 }
+
+function correctedPortFixture() {
+  const f = fixture({ slim: false });
+  f.original.data.content = textBlocks('port=8123. Keep notes 🧪.\nscanCompleted=true\ncheckedFileCount=149');
+  const correction = event(2, 'user/message', {
+    id: 'correction', role: 'user', source: { kind: 'user' }, content: textBlocks('port=8128.'),
+  });
+  f.events.splice(2, 0, correction);
+  f.checkpoint.seq = 3;
+  f.session.surface.nodes = [0, 1, 2];
+  const selection = selectMemoryMessages(collectInstructionMessages(f.session, [1, 2]));
+  const source = f.checkpoint.data.source;
+  source.memorySources = memorySourceRefs(selection.active, f.session);
+  source.memoryDecisions = memoryDecisionsForSource(selection.decisions, f.session);
+  source.progressFacts = progressSourceRefs(collectProgressFacts(f.session, [1, 2]));
+  assert.equal(source.memoryDecisions[0].reason, 'superseded');
+  assert.equal(source.progressFacts.sources[0].ids.length, 2);
+  f.session.surface.nodes = [0, 3];
+  f.session.surface.replaceGeneration++;
+  f.events[1] = { ...f.original, data: { ...f.original.data, content: textBlocks('') } };
+  return f;
+}
+
+await test('verified-user-progress-survives-reopening-and-remains-hash-checked', async () => {
+  const f = correctedPortFixture();
+  const disk = await persisted(f, { zstd: true });
+  const read = () => buildSummarizationInput(f.session, [3]).progress;
+  const unavailable = { code: 'PROGRESS_SOURCE_UNAVAILABLE' };
+  assert.throws(read, unavailable);
+  await withScope(f, disk, () => {
+    const progress = read();
+    assert.deepEqual(Object.fromEntries(progress.local.map(fact => [fact.key, fact.value])),
+      { scanCompleted: true, checkedFileCount: 149 });
+    const refs = f.checkpoint.data.source.progressFacts;
+    assert.deepEqual(progressSourceRefs(progress), refs);
+    refs.sources[0].sha256 = otherHash;
+    assert.throws(read, unavailable);
+  });
+  assert.deepEqual(f.events[1].data.content, textBlocks(''));
+});
+
+await test('verified-retirement-replays-the-latest-correction-without-reviving-old-values', async () => {
+  const f = correctedPortFixture();
+  const disk = await persisted(f);
+  const correction = f.events[2];
+  f.events[2] = { ...correction, data: { ...correction.data, content: textBlocks('') } };
+  const saved = f.checkpoint.data.source.memoryDecisions;
+  const replay = () => restoreRetiredDecisions(saved, f.session, 3);
+  assert.throws(replay, isShaMismatch);
+  await withScope(f, disk, () => {
+    assert.deepEqual(memoryDecisionsForSource(replay(), f.session), saved);
+    const current = selectSessionMemory(f.session, [3]).active.map(m => m.text).join('\n');
+    assert.match(current, /port=8128/);
+    assert.doesNotMatch(current, /port=8123/);
+    assert.throws(() => restoreRetiredDecisions([{ ...saved[0], sourceSha256: otherHash }], f.session, 3), isShaMismatch);
+    assert.throws(() => restoreRetiredDecisions([{ ...saved[0], bySha256: otherHash }], f.session, 3), isShaMismatch);
+  });
+  assert.throws(replay, isShaMismatch);
+});
 
 await test('callback-error-propagates-without-leaking-recovered-text', async () => {
   const f = fixture();

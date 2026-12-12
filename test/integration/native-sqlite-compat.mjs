@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { zstdDecompressSync } from 'node:zlib';
 import { apply as applyWeavePlugin } from '../../lib/index.js';
 import { apply as mountEngine } from '../../lib/engine-entry.js';
-import { createSessionBackup, restoreSessionBackup, verifySessionBackup } from '../../lib/session-backup.js';
+import { createSessionBackup, restoreSessionBackup, sessionRestoreTarget, verifySessionBackup } from '../../lib/session-backup.js';
 import { approxTokens, blocksToText } from '../../lib/meter.js';
 import { loadDshSessionCompat } from '../helpers/dsh-session-compat.mjs';
 
@@ -33,6 +33,63 @@ if (!fs.existsSync(sqliteEntry)) {
   const sqlitePersistence = await import(pathToFileURL(sqliteEntry).href);
   const { mountSessionServices, createPersistedLiveSession, dshSession, Session } =
     await loadDshSessionCompat(modules);
+
+  await test('legacy JSONL backup cannot restore after the native SQLite provider imports the session', async () => {
+    const dir = fs.mkdtempSync(path.join(process.env.WEAVE_TEST_ROOT, 'test-tmp', 'sqlite-import-'));
+    const store = { root: path.join(dir, 'backups') };
+    const sessionId = 'legacy-' + randomUUID();
+    const persistenceConfig = { root: path.join(dir, 'sessions'), compression: 'none', listConcurrency: 3 };
+    async function mount(persistencePlugin) {
+      const ctx = new Context();
+      const plugin = ctx.plugin({
+        name: 'legacy-import-fixture',
+        apply: c => mountSessionServices(c, { persistencePlugin, persistenceConfig }),
+      });
+      await plugin.await();
+      return { ctx, plugin };
+    }
+    const legacy = await mount(await load('@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js'));
+    let backup;
+    try {
+      const { session, handle, detach } = await createPersistedLiveSession(legacy.ctx, { id: sessionId, cwd: dir });
+      try {
+        session.append('user/message', {
+          id: randomUUID(), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Preserve this.' }],
+        }, { surfaceOp: 'append' });
+        backup = await createSessionBackup(store, {
+          session, sessions: legacy.ctx.sessions, sessionPersistence: legacy.ctx.sessionPersistence,
+        });
+        assert.equal(backup.manifest.source.kind, 'jsonl');
+      } finally {
+        detach?.();
+        await handle.close();
+      }
+    } finally {
+      await legacy.plugin.dispose();
+    }
+
+    const { ctx, plugin } = await mount(sqlitePersistence);
+    try {
+      const persistence = ctx.sessionPersistence;
+      assert.equal((await sessionRestoreTarget(persistence, sessionId)).kind, 'jsonl');
+      const data = await ctx.sessionData.open(sessionId, { mode: 'write' });
+      try {
+        assert.equal(data.eventAt(0).data.content[0].text, 'Preserve this.');
+      } finally {
+        await data.close();
+      }
+      assert.equal((await sessionRestoreTarget(persistence, sessionId)).kind, 'sqlite');
+      const log = backup.manifest.source.logPath;
+      const before = fs.existsSync(log) ? fs.readFileSync(log) : null;
+      await assert.rejects(restoreSessionBackup(store, {
+        sessionId, backupId: backup.backupId, sessionPersistence: persistence, backend: persistence,
+      }), { code: 'SQLITE_RESTORE_UNSUPPORTED', backupPath: backup.backupPath });
+      assert.deepEqual(fs.existsSync(log) ? fs.readFileSync(log) : null, before);
+      assert.equal(verifySessionBackup(store, sessionId, backup.backupId).ok, true);
+    } finally {
+      await plugin.dispose();
+    }
+  });
 
   await test('weave-mounts-compacts-reopens-and-snapshots-native-sqlite-session', async () => {
     const dir = fs.mkdtempSync(path.join(process.env.WEAVE_TEST_ROOT, 'test-tmp', 'sqlite-compat-'));
@@ -200,7 +257,8 @@ if (!fs.existsSync(sqliteEntry)) {
 
     await root.sessions.flush(session);
     const backupDir = path.join(storageDir, 'backups');
-    const backupResult = await createSessionBackup(backupDir, {
+    const backupStore = { root: backupDir };
+    const backupResult = await createSessionBackup(backupStore, {
       session,
       sessions: root.sessions,
       sessionPersistence: root.sessionPersistence,
@@ -209,7 +267,8 @@ if (!fs.existsSync(sqliteEntry)) {
     });
     assert.equal(backupResult.ok, true);
     assert.equal(backupResult.manifest.source.kind, 'sqlite-snapshot');
-    assert.equal(verifySessionBackup(backupDir, sessionId, backupResult.backupId).ok, true);
+    assert.ok(backupResult.backupPath.startsWith(backupDir + path.sep));
+    assert.equal(verifySessionBackup(backupStore, sessionId, backupResult.backupId).ok, true);
 
     const snapshotLines = zstdDecompressSync(fs.readFileSync(backupResult.backupPath))
       .toString('utf8')
@@ -220,7 +279,7 @@ if (!fs.existsSync(sqliteEntry)) {
     assert.ok(snapshotLines.slice(1).some((ev) => ev.type === 'compaction/summary'));
 
     await assert.rejects(
-      restoreSessionBackup(backupDir, {
+      restoreSessionBackup(backupStore, {
         sessionId,
         backupId: backupResult.backupId,
         sessionPersistence: root.sessionPersistence,
