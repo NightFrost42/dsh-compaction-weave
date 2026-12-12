@@ -41,6 +41,23 @@ async function test(name, fn) {
 
 const TEST_BASE = process.env.WEAVE_TEST_ROOT ?? tmpdir();
 
+await test('absolute-prose-path-crosses-braced-directory-but-not-trailing-punctuation', async () => {
+  const root = await mkdtemp(join(TEST_BASE, 'weave-{workspace}-'));
+  try {
+    const nested = join(root, 'run.{abc-123}');
+    await mkdir(nested);
+    const target = join(nested, 'result.txt');
+    await writeFile(target, 'ok');
+    const read = summaryText => extractCandidatePaths({ summaryText, workspaceRoots: [root] }).map(x => x.display);
+    assert.deepEqual(read('Output {' + target + '}.'), ['run.{abc-123}/result.txt']);
+    assert.deepEqual(read('Output ' + target + ', done.'), ['run.{abc-123}/result.txt']);
+    assert.deepEqual(read(join(dirname(root), 'elsewhere', 'result.txt')), []);
+    assert.deepEqual(read(join(nested, '${untrusted}', 'result.txt')), []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 const EN_HEADINGS = EN_V2_SECTION_TITLES.map((t, i) => `## ${i + 1}. ${t}`);
 
 function makeSummary(extra = 'Preserve strict integer cents.') {
