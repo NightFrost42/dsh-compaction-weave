@@ -1469,6 +1469,13 @@ await test('breaker-settings-and-composer-dock-ui-zh-and-en', async () => {
       lastDiagnosticPath: '/home/user/.dsh/diag-42.json',
     });
     assert.equal(dock.copiedTexts[0].includes('PRIVATE_CHAT_CONTENT'), false);
+    await find(dTree, (n) => n.props?.['data-action'] === 'copy-redacted-diagnostic').props.onClick();
+    assert.equal(dock.copiedTexts.length, 2);
+    const shared = JSON.parse(dock.copiedTexts[1]);
+    assert.equal(shared.lastFailureCode, 'SUMMARY_TIMEOUT');
+    assert.equal(shared.stopped, true);
+    assert.equal(shared.scope, 'session');
+    assert.doesNotMatch(dock.copiedTexts[1], /PRIVATE_CHAT_CONTENT|diag-42|home|lastDiagnostic|sessionId/);
 
     // First click opens inline confirmation, confirm executes bypass-breaker RPC with confirmBypass: true
     find(dTree, (n) => n.props?.['data-action'] === 'bypass-breaker').props.onClick();
@@ -1503,6 +1510,23 @@ await test('breaker-settings-and-composer-dock-ui-zh-and-en', async () => {
     mockState = { ...mockState, pressureBreakerAction: 'block' };
     dTree = await dock.fireNextTimer({ sessionId: 's1' });
     assert.equal(find(dTree, (n) => n.props?.['data-action'] === 'bypass-breaker'), null);
+
+    // A failure before the breaker trips should also be shareable, with
+    // no raw error codes, job IDs, messages, paths, or untrusted version labels.
+    mockState = { ...mockState, stopped:false, active:false, phase:'error',
+      pluginVersion:'0.8.17-private-route', lastFailureCode:'PRIVATE_ACCOUNT',
+      error:{code:'QUOTA',message:'PRIVATE_ROUTE'},
+      resumable:{jobId:'PRIVATE_JOB',status:'interrupted',trigger:'migration',remainingNodes:9,
+        completedChunks:2,canAutoResume:true,lastErrorMessage:'PRIVATE_ERROR'} };
+    dTree = await dock.fireNextTimer({sessionId:'s1'});
+    assert.equal(find(dTree, n=>n.props?.['data-action']==='copy-diagnostic'),null);
+    await find(dTree,n=>n.props?.['data-action']==='copy-redacted-diagnostic').props.onClick();
+    const latest = JSON.parse(dock.copiedTexts.at(-1));
+    assert.equal(latest.currentErrorCode, 'QUOTA');
+    assert.equal(latest.lastFailureCode, null);
+    assert.equal(latest.resume.completedChunks,2);
+    assert.equal(latest.resume.remainingNodes,9);
+    assert.doesNotMatch(dock.copiedTexts.at(-1),/private|diag-42|home|sessionId/i);
     dock.clearTimers();
   }
 });

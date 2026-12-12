@@ -1041,6 +1041,62 @@ await test('settings-inherit-custom-ratios-and-attachment-limits-without-creatin
 }, { thresholdRatio:0.73, minimumReductionRatio:0.28, summaryReasoningEffort:'low', maxVisibleImages:0,
   maxVisibleAttachmentBytes: 4194304, archiveWarnBytes:0, summaryCjkTokensPerChar:0.85 }));
 
+await test('settings-refuse-a-conflict-with-model-retention-before-the-previous-file-changes', () => withRpcHarness(async h => {
+  const invoke = params => h.invokeRpc({method:'set', params});
+  assert.equal((await invoke({thresholdRatio:0.82})).ok, true);
+  const declined = await invoke({thresholdRatio:0.50});
+  assert.equal(declined.ok, false);
+  assert.equal(declined.error.code, 'INCOMPATIBLE_ENGINE_SETTINGS');
+  assert(!JSON.stringify(declined).includes('PRIVATE_'));
+  assert.equal((await h.invokeRpc({method:'get'})).value.config.thresholdRatio, 0.82);
+}, {thresholdRatio:0.85, modelPolicies:[{provider:'PRIVATE_PROVIDER',model:'PRIVATE_MODEL',retainRatio:0.6}]}));
+
+await test('host-report-shows-normalized-sources-real-activity-and-mixed-engines-without-routes', () => withRpcHarness(async h => {
+  const {apply} = await import('../lib/engine-entry.js');
+  const mounts = [];
+  function attach(raw) {
+    let engine;
+    const release = apply({
+      provide(key, value) { if (key === 'compaction') engine = value; },
+      inject(deps, fn) { if (deps.includes('compactionWeaveRuntime')) return fn({compactionWeaveRuntime:h.runtime}); },
+    }, raw);
+    mounts.push(release);
+    assert(engine);
+    return engine;
+  }
+  const get = async () => (await h.invokeRpc({method:'get'})).value.runtimeDetails;
+  try {
+    const a = attach({auto:false, thresholdRatio:0.72, sessionMemoryEnabled:false, summarizationModel:'PRIVATE_MODEL', summarizationProvider:'PRIVATE_ROUTE'});
+    const initial = await get();
+    assert.equal(initial.state, 'ready');
+    assert.deepEqual(initial.settings.summaryRoute,{source:'engine',value:'configured'});
+    assert.deepEqual(initial.settings.auto, {source:'engine',value:false});
+    assert.deepEqual(initial.settings.sessionMemoryMode, {source:'engine',value:'off'});
+    assert.deepEqual(initial.settings.summaryConcurrency, {source:'default',value:2});
+    assert.equal(initial.activity.requests,0);
+    a.summaryActivity.settled({requestStarted:true, completed:false, usage:null}, false);
+    a.summaryActivity.settled({requestStarted:true, completed:true, usage:{cacheReadTokens:0,cacheWriteTokens:71}}, true);
+    attach({thresholdRatio:0.71});
+    const mixed = await get();
+    assert.deepEqual(mixed.settings.thresholdRatio,{value:null,source:'mixed'});
+    assert.equal(mixed.measured,2);
+    assert.deepEqual(mixed.activity,{requests:2,warmups:1,incomplete:1,missingUsage:1,reused:0,
+      readReports:1,readTokens:0,writeReports:1,writeTokens:71});
+    assert(!JSON.stringify(mixed).includes('PRIVATE_'));
+    const saved = await h.invokeRpc({method:'set', params:{thresholdRatio:0.72, sessionMemoryEnabled:true}});
+    assert.deepEqual(saved.value.runtimeDetails.settings.thresholdRatio,{source:'settings',value:0.72});
+    assert.deepEqual(saved.value.runtimeDetails.settings.sessionMemoryMode,{source:'settings',value:'continuous'});
+    const restored = await h.invokeRpc({method:'set', params:{clear:['thresholdRatio']}});
+    assert.equal(restored.value.runtimeDetails.settings.thresholdRatio.source,'mixed');
+    h.runtime.registerEngine({pluginVersion:'0.8.15'});
+    assert.equal((await get()).state,'unknown');
+    const { defaultSummaryConfigPath } = await import('../lib/summary-config.js');
+    const { writeFileSync } = await import('node:fs');
+    writeFileSync(defaultSummaryConfigPath(), '{"version":1,"summaryConcurrency":-1}');
+    assert.equal((await get()).state,'invalid');
+  } finally {for(const dispose of mounts.reverse()) dispose();}
+}));
+
 await test('settings-get-reports-loaded-versions-and-tracks-isolated-engines', () => withRpcHarness(async h => {
   const installedVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
   const check = async (engineCount, engineVersions, unknownEngineCount) => {

@@ -645,6 +645,32 @@ for (const language of ['zh', 'en']) {
   });
 }
 
+await test('client-preserves-literal-commas-in-saved-reinject-globs-until-edited', async () => {
+  const root = await mkdtemp(join(testBaseRoot, 'weave-exclude-globs-'));
+  try {
+    const file = join(root, 'summary-config.json');
+    // RPC accepts literal commas in a path. Only newly entered text uses commas as separators.
+    const saved = ['docs/2026, notes.md', 'private/**'];
+    const h = await mountSettings({ file, initialConfig: {
+      provider: 'p', model: 'm', postCompactReinjectExcludeGlobs: saved,
+    } });
+    const read = () => readSummaryConfig(file, { strict: true });
+    h.change('weave-summary-max-tokens', '8192');
+    await h.click('save');
+    assert.equal(read().maxTokens, 8192);
+    assert.deepEqual(read().postCompactReinjectExcludeGlobs, saved);
+    await h.click('clear');
+    assert.equal(read().provider, '');
+    assert.deepEqual(read().postCompactReinjectExcludeGlobs, saved);
+
+    h.change('weave-reinject-exclude-globs', 'journal/**, *.log\nnotes/draft.md');
+    await h.click('save');
+    assert.deepEqual(read().postCompactReinjectExcludeGlobs, ['journal/**', '*.log', 'notes/draft.md']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 console.log(JSON.stringify({
   passed: results.filter(r => r.pass).length,
   failed: results.filter(r => !r.pass).length,

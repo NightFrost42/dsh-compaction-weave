@@ -1075,6 +1075,56 @@ await test('settings-display-inherited-limits-without-saving-them-as-local-overr
   for (const key of Object.keys(inheritedPolicyConfig)) assert(!Object.hasOwn(params, key), key);
 });
 
+await test('inherited-engine-threshold-outside-slider-does-not-prevent-unrelated-save', async () => {
+  for (const thresholdRatio of [0.40, 0.97]) {
+    const h = mountClientSettings({language:'en',rpcHandler:({method})=>method==='models'?{providers:[]}:
+      {config:null,inheritedPolicyConfig:{thresholdRatio}}});
+    const tree = await h.settle();
+    assert.equal(h.field(tree, 'weave-summary-threshold').props.value, thresholdRatio*100);
+    await h.button(tree, 'Save').props.onClick();
+    const payload = h.requests.find(r=>r.method==='set');
+    assert(payload);
+    assert(!Object.hasOwn(payload.params, 'thresholdRatio'));
+  }
+});
+
+for (const language of ['zh','en']) await test('runtime-report-privacy-and-missing-cache-' + language, async () => {
+  const copied = [];
+  let invalid = false;
+  const activity = {requests:4, warmups:1, incomplete:1, missingUsage:1, reused:1,
+    readReports:1, readTokens:0, writeReports:0, writeTokens:0};
+  const h = mountClientSettings({language, clipboard:{async writeText(s){copied.push(s);}},
+    rpcHandler:({method})=> {
+      if(method==='models')return {providers:[]};
+      if(method==='set')invalid=true;
+      return {config:null,runtimeInfo:{scope:'host',pluginVersion:'0.8.17',installedVersion:'0.8.17-private-abc',
+        engineCount:2,unknownEngineCount:0,engineVersions:['0.8.17'],extra:'PRIVATE_SESSION'},
+        runtimeDetails:{state:invalid?'invalid':'ready',measured:2, activity:{...activity,path:'/PRIVATE_PATH'},
+          settings:{thresholdRatio:{source:'engine',value:0.73},auto:{source:'mixed',value:'PRIVATE'},
+            sessionMemoryMode:{source:'settings',value:'PRIVATE'},summaryTimeoutMs:{source:'default',value:180000},
+            summaryConcurrency:{source:'PRIVATE',value:2},apiKey:'PRIVATE'}}};
+    }});
+  const tree = await h.settle();
+  const card = findNode(tree,n=>n.props?.['data-weave-details']==='ready');
+  assert(card);
+  assert.match(textOf(card),/73%/);
+  assert.match(textOf(card),language==='zh'?/各引擎不同/:/Varies by engine/);
+  assert.match(textOf(card),language==='zh'?/读取 0 tokens.*写入 未知 tokens/:/reads 0 tokens.*writes unknown tokens/i);
+  assert.doesNotMatch(textOf(card),/PRIVATE/i);
+  await findNode(card,n=>n.props?.['data-action']==='copy-weave-report').props.onClick();
+  assert.equal(copied.length,1);
+  assert.doesNotMatch(copied[0],/PRIVATE|apiKey|sessionMemoryMode|summaryConcurrency/i);
+  const report=JSON.parse(copied[0]);
+  assert.deepEqual(report.activity,activity);
+  assert.deepEqual(report.settings.auto,{source:'mixed',value:null});
+  assert.deepEqual(report.settings.thresholdRatio,{source:'engine',value:0.73});
+  await h.button(tree,language==='zh'?'保存':'Save').props.onClick();
+  const bad = findNode(await h.settle(),n=>n.props?.['data-weave-details']==='invalid');
+  assert(bad);
+  assert.match(textOf(bad),language==='zh'?/重新保存/:/save them again/);
+  assert.doesNotMatch(textOf(bad),/73%/);
+});
+
 await test('a3-prompt-neutral-guidance-and-provenance-redlines', () => {
   const zhInstr = buildCompactionInstruction('zh');
   const enInstr = buildCompactionInstruction('en');
