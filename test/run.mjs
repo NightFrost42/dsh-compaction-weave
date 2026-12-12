@@ -35,6 +35,7 @@ import { auditCompaction, extractConstraintLines } from '../lib/audit.js';
 import { lockWindow, contextWindowOf, defaultMaxTokensOf, peekLockedWindow, resetWindowCache } from '../lib/window.js';
 import { countEngineRows, renameOfficialRows, injectBesideOfficial } from '../lib/index.js';
 import { compactCheckpointSource, isCompactCheckpointSource, WeaveCompactionEngine } from '../lib/engine.js';
+import * as engineEntry from '../lib/engine-entry.js';
 import { MANUAL_CODES, toManualCode, asManualError, asHostManualError } from '../lib/manual-error.js';
 import { resolveSummaryTargets } from '../lib/summary.js';
 import {
@@ -851,11 +852,10 @@ test('F08: 后续更小真值收紧、更大值忽略、合法小窗口不被放
 
 // ───────────────────────────────────────────────── 第二轮审查（V2）的回归
 
-test('V2-F01: _append 不能是 async，否则提交段的同步校验必然抛错', async () => {
+test('V2-F01: _append 不能是 async，否则提交段的同步校验必然抛错', () => {
   // 提交段要求同步写：`_appendSync` 检测到 Promise 就抛
   // "session.append returned a promise for ..."，surface 替换永远不发生。
   // 这里直接检查方法签名——`async` 函数构造器的名字是 AsyncFunction。
-  const { WeaveCompactionEngine } = await import('../lib/engine.js');
   const descriptor = Object.getOwnPropertyDescriptor(WeaveCompactionEngine.prototype, '_append');
   assert.ok(descriptor, '_append 必须存在');
   assert.notEqual(
@@ -865,8 +865,8 @@ test('V2-F01: _append 不能是 async，否则提交段的同步校验必然抛�
   );
 });
 
-test('V2-F02: 引擎必须声明 sessions 注入，否则读 ctx.sessions 直接抛错', async () => {
-  const entry = await import('../lib/engine-entry.js');
+test('V2-F02: 引擎必须声明 sessions 注入，否则读 ctx.sessions 直接抛错', () => {
+  const entry = engineEntry;
   assert.ok(Array.isArray(entry.inject), 'inject 必须是数组');
   assert.ok(entry.inject.includes('sessions'), 'inject 必须含 sessions（手动压缩要 flush）');
   assert.ok(entry.inject.includes('llm'), 'inject 必须含 llm');
@@ -1284,9 +1284,9 @@ function liveEvents() {
 /**
  * 一份**结构合法**的九节摘要正文。
  *
- * 引擎在提交前会做确定性校验（`lib/validate.js`）：九个小节标题必须齐全，
+ * 引擎在提交前会做确定性校验（`lib/validate.js`）：四个小节标题必须齐全，
  * 否则整次压缩按安全失败处理、不替换 surface。所以测试里的"正常摘要"
- * 必须真的是九节，不能再拿一句 `short summary` 凑数 —— 那样测的其实是
+ * 必须真的是四节，不能再拿一句 `short summary` 凑数 —— 那样测的其实是
  * 失败路径。
  */
 const VALID_SUMMARY = [
@@ -2034,6 +2034,7 @@ await atest('C06: 溢出首次从保留区起步，不是一上来就把前缀�
     });
   }
   const { session } = fakeLiveSession(events);
+  const originalNodes = [...session.surface.nodes];
   await engine.compactIfNeeded(
     {
       session,
@@ -2045,12 +2046,12 @@ await atest('C06: 溢出首次从保留区起步，不是一上来就把前缀�
   );
 
   assert.ok(seen.length >= 1, '溢出路径必须真的压一次');
-  const nodes = session.surface.nodes;
+  const nodes = originalNodes;
   // 第一次选区的终点不能是「倒数第二个节点之后就没内容了」那种极限吞并：
   // 保留区按 retainRatio 至少留一部分，终点必须早于最后一个可压节点。
   const firstEndIdx = nodes.indexOf(seen[0].end);
   assert.ok(
-    firstEndIdx < nodes.length - 1,
+    firstEndIdx >= 0 && firstEndIdx < nodes.length - 1,
     `溢出首次选区应保留尾部（end 索引 ${firstEndIdx} / 共 ${nodes.length} 个节点）`,
   );
 });
@@ -2981,11 +2982,14 @@ await atest('V8-04: 反义摘要必须先拒绝，重建后只提交原文约束
 await atest('V8-04: 原话与摘要一致时不能被误报成反转', async () => {
   // 反向确认：摘要老老实实写着否定句，就必须放行 —— 否则上一条的修法
   // 只是把"漏报"换成了"永远报"。
-  const agree = (messages) =>
-    summaryForMessages(messages).replace(
-      '## 5. Problem Solving',
-      'Do not delete production data.\n\n## 5. Problem Solving',
+  const agree = (messages) => {
+    const text = summaryForMessages(messages).replace(
+      '## 3. Decisions, Open Issues and Next',
+      'Do not delete production data.\n\n## 3. Decisions, Open Issues and Next',
     );
+    assert.ok(text.includes('Do not delete production data.'));
+    return text;
+  };
   const engine = makeLiveEngine(
     { archiveEnabled: false, auditEnabled: true },
     { llm: { stream: scriptedStream(null, agree) } },

@@ -845,11 +845,12 @@ await test('4-hard-redlines-and-garbage-caps-strictly-block-fallback', async () 
     {
       label: 'PROGRESS_FACT_CONFLICT',
       userText: 'Always enforce checksums strictly.',
-      setupExtra: (f) => f.addUser('Total tests executed: 42 passed.'),
+      setupExtra: (f) => f.addAssistant('testsPassed: 42'),
+      assistantPad: 'Working log entry '.repeat(750),
       summaryFn: () =>
         makeStructuredSummary({
           2: 'Always enforce checksums strictly.',
-          8: 'Total tests executed: 0 passed.',
+          3: 'testsPassed: 0',
         }),
     },
     {
@@ -907,7 +908,12 @@ await test('4-hard-redlines-and-garbage-caps-strictly-block-fallback', async () 
       f.addUser('Continue.');
       await assert.rejects(
         () => f.engine.compactNow(f.agent, new AbortController().signal),
-        (err) => err instanceof Error && Boolean(err.code || err.failureCode || err.cause?.code),
+        (err) => {
+          if (['PROGRESS_FACT_CONFLICT', 'SUMMARY_STRUCTURE_INVALID', 'SUMMARY_FOREIGN_BILI_FORMAT', 'SUMMARY_NOT_SMALLER'].includes(tc.label)) {
+            assert.equal(err.cause?.code ?? err.code, tc.label);
+          }
+          return err instanceof Error && Boolean(err.code || err.failureCode || err.cause?.code);
+        },
         `hard gate ${tc.label} must fail closed and never activate auditFallback`,
       );
       assert.equal(

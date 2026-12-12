@@ -177,13 +177,13 @@ await test('W4-P1-2-reservedCompletionTokens-ignores-stale-header-on-route-misma
       model: { current: () => ({ provider: 'target-p', model: 'target-64k' }) },
     };
     assert.equal(engine._reservedCompletionTokens(mismatchedAgent, 4096, 'target-p', 'target-64k'), 4096);
-    const budgetSpec = await engine._resolveSpec(mismatchedAgent, undefined, { budgetOnly: true });
+    const budgetSpec = await engine._resolveSpec(mismatchedAgent, undefined, undefined, { budgetOnly: true });
     assert.equal(budgetSpec.messageBudgetTokens, 65536 - 4096);
 
     // Matching header route still honors header maxTokens
     session.setRequestConfig({ provider: 'target-p', model: 'target-64k', maxTokens: 8192 });
     assert.equal(engine._reservedCompletionTokens(mismatchedAgent, 4096, 'target-p', 'target-64k'), 8192);
-    const matchedBudgetSpec = await engine._resolveSpec(mismatchedAgent, undefined, { budgetOnly: true });
+    const matchedBudgetSpec = await engine._resolveSpec(mismatchedAgent, undefined, undefined, { budgetOnly: true });
     assert.equal(matchedBudgetSpec.messageBudgetTokens, 65536 - 8192);
   } finally {
     await rm(root, { recursive: true, force: true });

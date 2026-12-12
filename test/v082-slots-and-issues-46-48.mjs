@@ -1151,8 +1151,10 @@ await test('w009-large-transport-manual-split-halves-and-converges-batch', async
     failCode: 'TRANSPORT',
   });
   try {
-    const result = await f.engine.compactNow(f.agent, new AbortController().signal, { fullFold: true });
+    const lastReply = f.session.surface.nodes.at(-1);
+    const result = await f.engine.compactNow(f.agent, new AbortController().signal, undefined, false, { fullFold: true });
     assert.ok(result, 'manual compaction must recover via transport split');
+    assert.ok(!f.session.surface.nodes.includes(lastReply), 'full fold includes the final completed reply');
     const firstSuccessIdx = f.calls.findIndex((c) => !c.willFail);
     assert.ok(firstSuccessIdx >= 3, `expected initial >=512KiB attempt to fail 3 TRANSPORT retries before split, got idx=${firstSuccessIdx}`);
     assert.equal(f.calls[0].willFail, true);
@@ -1183,7 +1185,7 @@ await test('w009-large-transport-allows-up-to-3-splits-despite-reactiveStep-1-an
     failCode: 'STREAM_ERROR',
   });
   try {
-    const res = await fOk.engine.compactNow(fOk.agent, new AbortController().signal, { fullFold: true });
+    const res = await fOk.engine.compactNow(fOk.agent, new AbortController().signal, undefined, false, { fullFold: true });
     assert.ok(res, 'should recover after 3 halvings even when reactiveStep=1');
     const firstSuccessIdx = fOk.calls.findIndex((c) => !c.willFail);
     assert.equal(firstSuccessIdx, 3, `expected 3 split failures (>=530KB) before success, got ${firstSuccessIdx}`);
@@ -1216,7 +1218,7 @@ await test('w009-large-transport-allows-up-to-3-splits-despite-reactiveStep-1-an
       return origCompactSpan(...args);
     };
     await assert.rejects(
-      () => fExhausted.engine.compactNow(fExhausted.agent, new AbortController().signal, { fullFold: true }),
+      () => fExhausted.engine.compactNow(fExhausted.agent, new AbortController().signal, undefined, false, { fullFold: true }),
       (err) => err?.cause?.code === 'SUMMARY_ALL_FAILED' && err?.cause?.summaryRetryExhausted === true,
     );
     assert.equal(spanAttempts, 4, 'must allow initial attempt + at most 3 transport splits (4 total span attempts)');
@@ -1239,7 +1241,7 @@ await test('w009-small-payload-transport-never-splits', async () => {
     const before = f.measure();
     assert.ok(before.totalTokens < 150000, 'small fixture must stay below 150K tokens');
     await assert.rejects(
-      () => f.engine.compactNow(f.agent, new AbortController().signal, { fullFold: true }),
+      () => f.engine.compactNow(f.agent, new AbortController().signal, undefined, false, { fullFold: true }),
       (err) => err?.cause?.code === 'SUMMARY_ALL_FAILED' && err?.cause?.summaryRetryExhausted === true,
     );
     assert.equal(f.calls.length, 2, 'small payload TRANSPORT must NOT split via reselect (1 initial + 1 retry only)');

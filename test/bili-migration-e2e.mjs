@@ -1140,7 +1140,8 @@ await test('e2e-issue2-300-rule-agents-md-repeated-9x-passes-audit-and-enforces-
     const cpText = blocksToText(cpEvent.data.content);
     assert.ok(cpText.includes('必须保留审计日志'));
     assert.ok(cpText.includes('listenPort: 9443'));
-    assert.ok(!cpText.includes('Must never skip check #250'), '300-rule AGENTS.md reminder must not leak into checkpoint');
+    assert.match(hugeAgentsReminder, /Must never skip check #249/);
+    assert.doesNotMatch(cpText, /Must never skip check #|必须遵守仓库规范第/, '300-rule AGENTS.md reminder must not leak into checkpoint');
   } finally {
     host.cleanup();
     await rm(home, { recursive: true, force: true });

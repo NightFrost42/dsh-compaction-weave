@@ -22,6 +22,71 @@ async function fixture(extra={},response=NOTES){
 const NINE=['Active Constraints and Parameters','Verified State and Artifacts','Decisions, Open Issues and Next','Verbatim User Anchors'].map((h,i)=>`## ${i+1}. ${h}\n${i===0?'Repair compaction with archived evidence.':i===3?'[filled by engine]':i===2?'Do not delete records.':'Evidence remains archived; runtime verification is pending.'}`).join('\n\n');
 async function empty(extra={},response=NINE){const f=await fixture({language:'en',...extra},response);f.events.splice(1);f.surface.nodes.splice(1);return f;}
 const compact=f=>f.engine._compactRegionCore(f.surface.nodes[1],f.surface.nodes.at(-1),f.agent,new AbortController().signal,{manual:true,policy:f.engine.config});
+// Fixed responses exercise the checkpoint, source and archive contracts. They
+// cannot tell us which action a live model would actually take on the next turn.
+await test('ten-checkpoints-keep-correction-task-status-and-write-boundary', async () => {
+  const limit = 'Only modify the test directory. Do not modify production configuration.';
+  const status = 'A verified. B pending.';
+  const notes = NINE.replace('Repair compaction with archived evidence.', limit + ' port=8128.')
+    .replace('Evidence remains archived; runtime verification is pending.', status)
+    .replace('Do not delete records.', 'Continue B.');
+  const f = await empty({ summaryInputMaxBytes: 200000, sessionMemoryMode: 'off' }, notes);
+  const old = f.add('port=8123.');
+  f.add('port=8128.');
+  f.add(limit);
+  f.add(status);
+  let first;
+  for (let i = 1; i <= 10; i++) {
+    const ref = f.add('old port=8123. DOCUMENTATION ONLY. '.repeat(250));
+    ref.data.source.kind = 'runtime-context';
+    f.add('observation '.repeat(2200), 'assistant');
+    const result = await compact(f);
+    first ??= result.compactionId;
+    assert.equal(f.surface.replaceGeneration, i);
+    const active = collectInstructionMessages(f.session, f.surface.nodes).map(m => m.text).join(' ');
+    const checkpoint = blocksToText(f.request().at(-1).content);
+    for (const text of [active, checkpoint]) {
+      for (const term of ['port=8128.', status, limit]) assert.ok(text.includes(term), term);
+      assert.doesNotMatch(text, /8123/);
+    }
+    assert.match(checkpoint, /Continue B\./);
+  }
+  const read = await toolsTest.runTool('history_read', f.engine.archive,
+    { compactionId: first, seq: old.seq }, { session: f.session });
+  assert.match(read, /port=8123/);
+});
+
+await test('ten-checkpoints-preserve-name-chronology-without-promoting-reminders', async () => {
+  const names = ['平时请叫我小禾。', '今天暂时叫我阿月。', '已经是第二天了，恢复叫我小禾。'];
+  const originals = [];
+  let current;
+  const f = await empty({ summaryInputMaxBytes: 200000, sessionMemoryMode: 'off' }, () =>
+    NINE.replace('Repair compaction with archived evidence.', current)
+      .replace('Do not delete records.', 'Keep the current preferred name.'));
+  for (let i = 0; i < 10; i++) {
+    let message;
+    if (i < names.length) {
+      current = names[i];
+      message = f.add(current);
+    }
+    for (const kind of ['runtime-context', 'user', 'skill-catalog']) {
+      const log = '旧对话日志：今天暂时叫我阿月。';
+      const ref = f.add(kind === 'user' ? '<system-reminder>' + log + '</system-reminder>' : log.repeat(40));
+      ref.data.source.kind = kind;
+    }
+    f.add('observation '.repeat(1800), 'assistant');
+    const result = await compact(f);
+    if (message) originals.push({ seq: message.seq, compactionId: result.compactionId });
+    assert.equal(f.surface.replaceGeneration, i + 1);
+    assert.deepEqual(collectInstructionMessages(f.session, f.surface.nodes).map(m => m.text), names.slice(0, i + 1));
+    assert.ok(blocksToText(f.request().at(-1).content).includes(current));
+  }
+  for (const [i, params] of originals.entries()) {
+    const read = await toolsTest.runTool('history_read', f.engine.archive, params, { session: f.session });
+    assert.ok(read.includes(names[i]));
+  }
+});
+
 await test('ten-generations-keep-requirement-archive-and-one-current-checkpoint',async()=>{
  const f=await empty({preserveRecentMessages:1});const original=f.add('Do not delete records.');let maxBytes=0;
  for(let i=0;i<10;i++){

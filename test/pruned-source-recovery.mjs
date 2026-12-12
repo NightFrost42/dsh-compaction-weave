@@ -181,7 +181,7 @@ async function engineRecovery({ continuation, createSession }) {
     const summaryEvent = active.snapshotEvents().findLast(current => current.type === 'compaction/summary');
     assert.deepEqual(summaryEvent.data.shadowedSeqs, selected);
     assert.ok(!summaryEvent.data.shadowedSeqs.includes(originals[0].seq));
-    return { hostVersion: '0.2.2-rc.3', nativeSession: Boolean(Session), continuation, modelCalls: modelCalls.length, selectedSeqs: selected, archivedSeqs: span.entries.map(entry => entry.seq), originals: originals.map(current => current.seq), originalEventsUnchanged: true, exactMiddleRecovered: true };
+    return { hostVersion: '0.2.2-rc.3', nativeSession: Boolean(createSession), continuation, modelCalls: modelCalls.length, selectedSeqs: selected, archivedSeqs: span.entries.map(entry => entry.seq), originals: originals.map(current => current.seq), originalEventsUnchanged: true, exactMiddleRecovered: true };
   } finally {
     engine?.dispose();
     await rm(root, { recursive: true, force: true });

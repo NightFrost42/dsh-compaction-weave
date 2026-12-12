@@ -583,6 +583,7 @@ await test('multi-target-backup-fallback-never-pollutes-primary-diagnostics-or-s
         assert.equal(multiCap.windowLookupFailure, undefined, 'secondary target fallback must not set primary windowLookupFailure');
         throw Object.assign(new Error('force log write'), { code: 'UNKNOWN' });
       }),
+      { code: 'UNKNOWN', message: 'force log write' },
     );
     const diagFiles = await (await import('node:fs/promises')).readdir(diag.root);
     const log = JSON.parse(await readFile(join(diag.root, diagFiles.find((f) => f.endsWith('.json'))), 'utf8'));

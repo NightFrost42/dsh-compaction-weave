@@ -416,7 +416,7 @@ await test('case-3-b2-2-official-deepseek-dual-view-and-gross-ledger-invariance'
     assert.ok(cap.effectiveTotalTokens < 8000);
 
     // Neither compactIfNeeded nor guardRequestBudget may trigger when effective capacity fits cleanly
-    const autoRes = await h.engine.compactIfNeeded(h.agent, new AbortController().signal);
+    const autoRes = await h.engine.compactIfNeeded(h.agent, 'pressure', new AbortController().signal);
     assert.equal(autoRes, null, 'must NOT trigger pressure compaction when effective capacity < threshold');
     assert.equal(h.calls.length, 0);
     await h.engine._guardRequestBudget(h.agent, new AbortController().signal, true);

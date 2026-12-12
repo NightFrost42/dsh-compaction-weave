@@ -16,9 +16,9 @@ import { resolveConfig } from '../lib/config.js';
 let passed = 0;
 let failed = 0;
 
-function test(name, fn) {
+async function test(name, fn) {
   try {
-    fn();
+    await fn();
     passed += 1;
     process.stdout.write(`  ok   ${name}\n`);
   } catch (error) {
@@ -90,26 +90,26 @@ function fakeCtx(overrides = {}) {
 
 // ─────────────────────────────────────────────── 1. 模块形状
 
-test('gate 默认导出带 name / inject / apply', () => {
+await test('gate 默认导出带 name / inject / apply', () => {
   assert.equal(gate.name, 'compaction-weave');
   assert.deepEqual(gate.inject, []);
   assert.equal(typeof gate.apply, 'function');
 });
 
-test('engine 入口默认导出带 name / inject / apply', () => {
+await test('engine 入口默认导出带 name / inject / apply', () => {
   assert.equal(engineEntry.name, 'compaction-weave-engine');
   assert.ok(Array.isArray(engineEntry.inject));
   assert.equal(typeof engineEntry.apply, 'function');
 });
 
-test('两个入口都不需要任何 @deepseek-ai 运行时依赖', async () => {
+await test('两个入口都不需要任何 @deepseek-ai 运行时依赖', async () => {
   // 只要 import 成功就说明没有裸导入核心包（否则在插件目录会 ERR_MODULE_NOT_FOUND）。
   assert.ok(true);
 });
 
 // ─────────────────────────────────────────────── 2. gate 的配置改写
 
-test('gate 在真实 preset 结构上把引擎行换名', () => {
+await test('gate 在真实 preset 结构上把引擎行换名', () => {
   const { ctx, logs, listeners } = fakeCtx();
   gate.apply(ctx, { mode: 'replace', engine: { thresholdRatio: 0.75 } });
 
@@ -171,7 +171,7 @@ test('gate 在真实 preset 结构上把引擎行换名', () => {
   );
 });
 
-test('gate 在没有引擎行的配置树上原样返回', () => {
+await test('gate 在没有引擎行的配置树上原样返回', () => {
   const { ctx, listeners } = fakeCtx();
   gate.apply(ctx, {});
   const hook = listeners.get('internal/config');
@@ -180,7 +180,7 @@ test('gate 在没有引擎行的配置树上原样返回', () => {
   assert.equal(out, raw, '没有匹配时必须是同一个对象（不做无意义复制）');
 });
 
-test('gate 幂等：钩子跑两次不会重复改写', () => {
+await test('gate 幂等：钩子跑两次不会重复改写', () => {
   const { ctx, listeners } = fakeCtx();
   gate.apply(ctx, {});
   const hook = listeners.get('internal/config');
@@ -190,7 +190,7 @@ test('gate 幂等：钩子跑两次不会重复改写', () => {
   assert.equal(twice, once, '第二次应该因为匹配不到而原样返回');
 });
 
-test('gate 在 next() 返回非对象时不崩', () => {
+await test('gate 在 next() 返回非对象时不崩', () => {
   const { ctx, listeners } = fakeCtx();
   gate.apply(ctx, {});
   const hook = listeners.get('internal/config');
@@ -198,7 +198,7 @@ test('gate 在 next() 返回非对象时不崩', () => {
   assert.equal(hook.call({}, {}, () => null), null);
 });
 
-test('gate 的 disable-and-inject 模式把官方行关掉并另起一行', () => {
+await test('gate 的 disable-and-inject 模式把官方行关掉并另起一行', () => {
   const { ctx, listeners } = fakeCtx();
   gate.apply(ctx, { mode: 'disable-and-inject' });
   const hook = listeners.get('internal/config');
@@ -215,7 +215,7 @@ test('gate 的 disable-and-inject 模式把官方行关掉并另起一行', () =
   assert.equal(out.plugins[2].name, 'dsh-compaction-weave/command-compact');
 });
 
-test('countEngineRows 能在 preset 的多层嵌套里数到引擎行', () => {
+await test('countEngineRows 能在 preset 的多层嵌套里数到引擎行', () => {
   const plugins = [
     { id: 'a', name: '@deepseek-ai/dsh-agent-preset', config: { id: 'a', plugins: [
       { id: 'compaction', group: true, config: [
@@ -231,7 +231,7 @@ test('countEngineRows 能在 preset 的多层嵌套里数到引擎行', () => {
   assert.equal(countEngineRows(plugins), 2, '两个 preset 各一个引擎');
 });
 
-test('gate 也认裸数组形态的配置载荷', () => {
+await test('gate 也认裸数组形态的配置载荷', () => {
   const { ctx, listeners } = fakeCtx();
   gate.apply(ctx, {});
   const hook = listeners.get('internal/config');
@@ -241,7 +241,7 @@ test('gate 也认裸数组形态的配置载荷', () => {
   assert.equal(out[0].name, 'dsh-compaction-weave/engine');
 });
 
-test('gate 也认 config.plugins 形态的配置载荷', () => {
+await test('gate 也认 config.plugins 形态的配置载荷', () => {
   const { ctx, listeners } = fakeCtx();
   gate.apply(ctx, {});
   const hook = listeners.get('internal/config');
@@ -252,7 +252,7 @@ test('gate 也认 config.plugins 形态的配置载荷', () => {
 
 // ─────────────────────────────────────────────── 3. engine 入口
 
-test('engine.apply 能注册服务、注册工具、不抛错', () => {
+await test('engine.apply 能注册服务、注册工具、不抛错', () => {
   const { ctx, logs, services, tools } = fakeCtx();
   const dispose = engineEntry.apply(ctx, { archiveEnabled: true, debug: true });
   assert.equal(typeof dispose, 'function', '必须返回清理函数');
@@ -264,12 +264,12 @@ test('engine.apply 能注册服务、注册工具、不抛错', () => {
   dispose();
 });
 
-test('engine.apply 在宿主缺 tools / provide 时仍然不崩', () => {
+await test('engine.apply 在宿主缺 tools / provide 时仍然不崩', () => {
   const { ctx } = fakeCtx({ tools: undefined, provide: undefined, reflect: undefined });
   assert.doesNotThrow(() => engineEntry.apply(ctx, {}));
 });
 
-test('三个 history 工具的描述符满足宿主 register() 的强制校验', () => {
+await test('三个 history 工具的描述符满足宿主 register() 的强制校验', () => {
   const { ctx, tools } = fakeCtx();
   engineEntry.apply(ctx, {});
   assert.equal(tools.length, 4);
@@ -288,13 +288,13 @@ test('三个 history 工具的描述符满足宿主 register() 的强制校验',
   }
 });
 
-test('engine.apply 把未知配置键记成警告而不是抛错', () => {
+await test('engine.apply 把未知配置键记成警告而不是抛错', () => {
   const { ctx, logs } = fakeCtx();
   engineEntry.apply(ctx, { nonsenseKey: 1 });
   assert.ok(logs.some(([level, m]) => level === 'warn' && m.includes('nonsenseKey')));
 });
 
-test('engine.apply 接受空配置并落到默认值', () => {
+await test('engine.apply 接受空配置并落到默认值', () => {
   const { ctx, services } = fakeCtx();
   engineEntry.apply(ctx, undefined);
   const engine = services.get('compaction');
@@ -303,14 +303,14 @@ test('engine.apply 接受空配置并落到默认值', () => {
 
 // ─────────────────────────────────────────────── 4. 三个方法的兜底行为
 
-test('compactIfNeeded 在没有 session 时返回 null 而不是抛错', async () => {
+await test('compactIfNeeded 在没有 session 时返回 null 而不是抛错', async () => {
   const { ctx, services } = fakeCtx();
   engineEntry.apply(ctx, {});
   const engine = services.get('compaction');
   assert.equal(await engine.compactIfNeeded({}, 'pressure', new AbortController().signal), null);
 });
 
-test('compactIfNeeded 在 tokenMeter 缺失时返回 null', async () => {
+await test('compactIfNeeded 在 tokenMeter 缺失时返回 null', async () => {
   const { ctx, services } = fakeCtx({ tokenMeter: undefined });
   engineEntry.apply(ctx, {});
   const engine = services.get('compaction');
@@ -318,7 +318,7 @@ test('compactIfNeeded 在 tokenMeter 缺失时返回 null', async () => {
   assert.equal(await engine.compactIfNeeded(agent, 'pressure', new AbortController().signal), null);
 });
 
-test('compactIfNeeded 在 signal 已 abort 时立刻返回 null', async () => {
+await test('compactIfNeeded 在 signal 已 abort 时立刻返回 null', async () => {
   const { ctx, services } = fakeCtx();
   engineEntry.apply(ctx, {});
   const engine = services.get('compaction');
@@ -328,7 +328,7 @@ test('compactIfNeeded 在 signal 已 abort 时立刻返回 null', async () => {
   assert.equal(await engine.compactIfNeeded(agent, 'pressure', controller.signal), null);
 });
 
-test('compactNow 在没有 runMaintenance 时抛 busy', async () => {
+await test('compactNow 在没有 runMaintenance 时抛 busy', async () => {
   const { ctx, services } = fakeCtx();
   engineEntry.apply(ctx, {});
   const engine = services.get('compaction');
@@ -338,7 +338,7 @@ test('compactNow 在没有 runMaintenance 时抛 busy', async () => {
   );
 });
 
-test('compactRegion 在区间不在 surface 上时抛官方同款报错', async () => {
+await test('compactRegion 在区间不在 surface 上时抛官方同款报错', async () => {
   const { ctx, services } = fakeCtx();
   engineEntry.apply(ctx, {});
   const engine = services.get('compaction');
@@ -354,7 +354,7 @@ test('compactRegion 在区间不在 surface 上时抛官方同款报错', async 
   );
 });
 
-test('重复 apply 两个 realm 时各自注册自己的引擎实例', () => {
+await test('重复 apply 两个 realm 时各自注册自己的引擎实例', () => {
   const a = fakeCtx();
   const b = fakeCtx();
   engineEntry.apply(a.ctx, { thresholdRatio: 0.6 });
