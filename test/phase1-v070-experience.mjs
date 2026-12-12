@@ -24,6 +24,7 @@ import { handleSummaryConfigRpc, readSummaryConfig } from '../lib/summary-config
 import {
   buildToolPreview,
   computeBlockLineOffsets,
+  MAX_PREVIEW_SCAN_BYTES,
   projectMessageToEntryText,
 } from '../lib/tool-preview.js';
 import { registerHistoryTools } from '../lib/tools.js';
@@ -636,6 +637,31 @@ await test('task2-tier-test-frameworks-and-dsh-isError-false-trailing-exit-code'
   assert.ok(pPartial);
   assert.equal(pPartial.kind, 'test-output');
   assert.match(pPartial.middle, /do not infer full pass from local PASS lines/i);
+});
+
+await test('large-test-output-does-not-count-code-points-through-the-skipped-middle', () => {
+  const log = [
+    'compilation output', 'x'.repeat(4 * MAX_PREVIEW_SCAN_BYTES),
+    'FAILED tests/report.py::test_export - AssertionError', '=== 1 failed, 3 passed ===', '[exit code: 1]',
+  ].join('\n');
+  // Detect an unbounded traversal deterministically, independently of CPU speed and load.
+  const charCodeAt = String.prototype.charCodeAt;
+  let touchedMiddle = false;
+  let preview;
+  try {
+    String.prototype.charCodeAt = function (index) {
+      if (this === log && index === 2 * MAX_PREVIEW_SCAN_BYTES) touchedMiddle = true;
+      return charCodeAt.call(this, index);
+    };
+    preview = buildToolPreview(log, { headChars: 900, tailChars: 300 });
+  } finally {
+    String.prototype.charCodeAt = charCodeAt;
+  }
+  assert.equal(touchedMiddle, false);
+  assert.equal(preview?.kind, 'test-output');
+  assert.match(preview.middle, /test_export/);
+  assert.match(preview.middle, /1 failed, 3 passed/);
+  assert.match(preview.middle, /\[exit code: 1\]/);
 });
 
 await test('task2-tier-diff-skips-lockfiles-annotates-L-lines-and-bounds-latency', () => {

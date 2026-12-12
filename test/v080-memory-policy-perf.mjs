@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import crypto, { randomUUID } from 'node:crypto';
+import { syncBuiltinESMExports } from 'node:module';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -87,6 +88,35 @@ await test('scale-5000-distinct-sentences-sub-500ms', () => {
   assert.ok(selection.decisions.some((d) => d.reason === 'superseded' && d.seq === overrideOldSeq && d.by === overrideNewSeq));
   assert.ok(selection.decisions.some((d) => d.reason === 'cancelled' && d.seq === cancelTargetSeq && d.by === cancelBySeq));
   return { elapsedMs };
+});
+
+await test('unchanged-fragments-keep-their-source-hash-without-double-hashing', () => {
+  const messages = [
+    msg(0, 'Timeout must be 30 seconds.'), msg(1, 'Timeout must be 90 seconds.'),
+    msg(2, '生成发布清单。'), msg(3, '取消上一条'),
+  ];
+  const createHash = crypto.createHash;
+  let hashes = 0;
+  // No retirement here. Projecting a retirement adds independent source-layout hashes.
+  const unchanged = [messages[0], messages[2]];
+  try {
+    crypto.createHash = (algorithm, ...args) => {
+      if (algorithm === 'sha256') hashes++;
+      return createHash(algorithm, ...args);
+    };
+    syncBuiltinESMExports();
+    assert.deepEqual(selectMemoryMessages(unchanged).active.map(m => m.text), unchanged.map(m => m.text));
+  } finally {
+    crypto.createHash = createHash;
+    syncBuiltinESMExports();
+  }
+  assert.ok(hashes <= unchanged.length, `hashed ${unchanged.length} unchanged fragments ${hashes} times`);
+  const selection = selectMemoryMessages(messages);
+  const digest = i => createHash('sha256').update(messages[i].text).digest('hex');
+  assert.deepEqual(retired(selection).map(d => [d.reason, d.fragmentHash, d.byFragmentHash]), [
+    ['superseded', digest(0), digest(1)],
+    ['cancelled', digest(2), digest(3)],
+  ]);
 });
 
 await test('semantic-equivalence-and-boundary-cases', () => {
