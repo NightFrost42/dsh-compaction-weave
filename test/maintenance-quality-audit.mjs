@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { auditCompaction } from '../lib/audit.js';
+import { numericFacts } from '../lib/audit/numeric.js';
 import { compileAndValidateCheckpoint, validateContinuationAuditGate } from '../lib/checkpoint-compile.js';
 import { selectMemoryMessages } from '../lib/memory-policy.js';
 import { ZH_V2_SECTION_TITLES } from '../lib/validate.js';
@@ -22,11 +23,41 @@ function audit(source, candidate) {
 }
 
 const results = [];
-const observation = auditCompaction({
-  userMessages: [{ seq: 1, text: 'This video is 5s in production.' }],
-  summaryText: 'Discussed the video.', checkpointText: 'Discussed the video.',
-});
-assert.equal(observation.checked, 0, 'an observation is not a scoped instruction');
+assert.deepEqual(numericFacts('7MiB, 53MB, 8min, 7msec, 5 milliseconds'), ['7mib', '53mb', '8min', '7ms', '5ms']);
+assert.deepEqual(numericFacts('8M model'), []);
+// Vary the subject, value, unit, and scope independently. These are invariants
+// of the offline audit, not measurements of a model's ability to summarize.
+for (const source of [
+  'This video is 5s in production.',
+  'We waited 18 seconds in staging.',
+  '今天的演出还有 30 秒就开始了，能陪我聊会儿吗？',
+  'The character says “I waited 5s in production.”',
+  'HTTP 429, retry after 20s in production.',
+  '```log\nRetry timeout must stay 11s in production.\n```',
+]) {
+  const observation = auditCompaction({
+    userMessages: [{ seq: 1, text: source }],
+    summaryText: 'Discussed the incident.', checkpointText: 'Discussed the incident.',
+  });
+  assert.equal(observation.checked, 0, source);
+}
+for (const [name, unit, factor, other] of [['Lease duration', 's', 1000, 'ms'], ['Batch size', 'MiB', 1024, 'KiB']]) {
+  for (const scope of ['production', 'staging', 'development', 'testing']) {
+    for (const value of [7, 53, 271]) {
+      const source = name + ' must be ' + value + unit + ' in ' + scope + '.';
+      const check = (amount, env) => auditCompaction({
+        userMessages: [{ seq: 1, text: source }],
+        summaryText: name + ' is ' + amount + other + ' in ' + env + '.',
+        checkpointText: source,
+      }).lost.map(item => item.reason);
+      assert.deepEqual(check(value * factor, scope), []);
+      assert.deepEqual(check(value * factor + 1, scope), ['value']);
+      assert.deepEqual(check(value * factor + 1, scope === 'production' ? 'staging' : 'production'), []);
+      assert.deepEqual(auditCompaction({ userMessages: [{ seq: 1, text: source }],
+        summaryText: 'Reviewed the requirements.' }).lost, [], 'no new prose coverage refusal');
+    }
+  }
+}
 for (const [name, source, candidate, rejection] of [
   ['quoted-flag-preserved', 'Do not use `--force`.', 'Do not use --force.'],
   ['quoted-flag-reversed', 'Do not pass `--force`.', 'Pass --force.', 'polarity'],
