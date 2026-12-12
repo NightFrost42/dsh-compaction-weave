@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { auditCompaction } from '../lib/audit.js';
-import { numericFacts } from '../lib/audit/numeric.js';
+import { numericFacts, scalarRequirement } from '../lib/audit/numeric.js';
 import { compileAndValidateCheckpoint, validateContinuationAuditGate } from '../lib/checkpoint-compile.js';
 import { selectMemoryMessages } from '../lib/memory-policy.js';
 import { ZH_V2_SECTION_TITLES } from '../lib/validate.js';
@@ -25,6 +25,7 @@ function audit(source, candidate) {
 const results = [];
 assert.deepEqual(numericFacts('7MiB, 53MB, 8min, 7msec, 5 milliseconds'), ['7mib', '53mb', '8min', '7ms', '5ms']);
 assert.deepEqual(numericFacts('8M model'), []);
+assert.equal(scalarRequirement('电影评分为8分。'), null);
 // Vary the subject, value, unit, and scope independently. These are invariants
 // of the offline audit, not measurements of a model's ability to summarize.
 for (const source of [
@@ -72,6 +73,13 @@ for (const [name, source, candidate, rejection] of [
   ['quoted-switch-reversed', 'Do not set `debug=true`.', 'debug=true', 'polarity'],
   ['zh-quoted-switch-preserved', '不要设置 `debug=false`。', 'debug=true'],
   ['same-filename', 'I approve deleting `foo.txt`.', 'User approved deleting foo.txt.'],
+  ['relative-file', 'You can delete `./test/a.txt`.', 'User approved deleting `test/a.txt`.'],
+  ['zh-relative-file', '我允许删除 `foo.txt`。', '用户批准删除 `./foo.txt`。'],
+  ['relative-edit', 'I approve editing `notes.md`.', 'User approved editing `./notes.md`.'],
+  ['relative-dir-mismatch', 'You can delete `./test/a.txt`.', 'User approved deleting `src/a.txt`.', 'missing-source'],
+  ['parent-dir-mismatch', 'You can delete `./test/a.txt`.', 'User approved deleting `../test/a.txt`.', 'missing-source'],
+  ['absolute-dir-mismatch', 'You can delete `./test/a.txt`.', 'User approved deleting `/test/a.txt`.', 'missing-source'],
+  ['command-lookup-differs', 'I approve running `./setup`.', 'User approved running `setup`.', 'missing-source'],
   ['different-quoted-filename', 'I approve deleting `foo.txt`.', 'User approved deleting `bar.txt`.', 'missing-source'],
   ['zh-same-filename', '我允许删除 a.txt。', '用户批准删除 `a.txt`。'],
   ['zh-different-filename', '我允许删除 a.txt。', '用户允许删除 b.txt。', 'missing-source'],
@@ -95,10 +103,20 @@ for (const [name, source, candidate, rejection] of [
   ['wrong-seconds', 'timeout=1000 msec', 'timeout=1000s', 'value'],
   ['prod-timeout-changed', 'Retry timeout must stay 30s in production.', 'Retry timeout is 10s in production.', 'value'],
   ['prod-timeout-equivalent', 'Retry timeout must stay 30s in production.', 'Retry timeout is 30000ms in prod.'],
+  ['distinct-scoped-limits', 'Token limit must be 3000 in production.\nOutput token limit must be 1000 in production.',
+    'The token limit is 3000 in production. The output token limit is 1000 in production.'],
+  ['distinct-scoped-durations', 'Retry timeout must be 10s in staging.\nTimeout must be 5s in staging.',
+    'Timeout is 5000ms in staging. Retry timeout is 10s in staging.'],
+  ['scoped-limits-swapped', 'Token limit must be 3000 in production.\nOutput token limit must be 1000 in production.',
+    'Token limit is 1000 in production. Output token limit is 3000 in production.', 'value'],
   ['staging-independent', 'Retry timeout must stay 30s in production.', 'Retry timeout is 10s in staging.'],
   ['prod-not-superseded-by-dev', 'Retry timeout must stay 30s in production.\nRetry timeout must stay 10s in dev.',
     'Retry timeout is 10s in production.', 'value'],
   ['timing-observation', 'I waited 30s in production.', 'I waited 10s in production.'],
+  ['rating-is-not-a-duration', '电影评分为8分。', '电影评分为8。'],
+  ['points-are-not-minutes', '我的考试成绩为95分。', '我的考试成绩为95。'],
+  ['unambiguous-minutes', 'timeout=8分钟', 'timeout=480s'],
+  ['unambiguous-minutes-changed', 'timeout=8分钟', 'timeout=481s', 'value'],
 ]) {
   try {
     for (const [gate, verdict] of Object.entries(audit(source, candidate))) {
