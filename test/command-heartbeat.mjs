@@ -58,6 +58,50 @@ await test('concurrent-requests-do-not-share-response-state',async()=>{
 await test('scope-disposal-stops-active-and-future-pulses',async()=>{const f=fixture();await f.run(async()=>{await sleep(10);f.scope.dispose();const n=f.response.pulses;await sleep(18);assert.equal(f.response.pulses,n);});const n=f.response.pulses;await f.run(()=>null);assert.equal(f.response.pulses,n);});
 await test('native-compact-wrapper-retains-identity-and-outcome',async()=>{const f=fixture();const result={kind:'success',text:'done',sourceEventSeq:9};const definition=decorateCompactCommand({name:'compact',definitionId:'native',handler:async i=>{assert.equal(i,f.invocation);await sleep(15);return result;}});assert.equal(await f.scope.handle(f.request,f.response,()=>definition.handler(f.invocation)),result);assert.ok(f.response.pulses>0);assert.equal(definition.definitionId,'native');});
 await test('non-compact-definition-remains-untouched',()=>{const d={name:'other',handler(){}};assert.equal(decorateCompactCommand(d),d);});
+function runMaintenanceCommand(rawInput, engine) {
+  const command = decorateCompactCommand({ name:'compact', handler() { assert.fail('unexpected host compact'); } }, engine);
+  return command.handler({ rawInput, agent:{ session:{ id:'private-session' } }, signal:new AbortController().signal });
+}
+await test('resume-null-distinguishes-retained-job-pending-pages-and-no-job', async () => {
+  let state, attempts = 0;
+  const engine = {
+    async resumeCompactionFor() { attempts++; return null; },
+    sessionState: { read(id) { assert.equal(id, 'private-session'); return state; } },
+  };
+  for (const [record, expected] of [
+    [{ resumableCompaction:{ status:'interrupted', lastErrorMessage:'private-text' } }, /断点.*保留.*\/compact resume/],
+    [{ continuationPending:{ id:'private-pages' } }, /分页.*\/compact/],
+  ]) {
+    state = Object.freeze(record);
+    const reply = await runMaintenanceCommand('resume', engine);
+    assert.match(reply.text, expected);
+    assert.doesNotMatch(reply.text, /没有待继续|已继续并完成|private-/);
+  }
+  state = {};
+  const empty = await runMaintenanceCommand('resume', engine);
+  assert.equal(empty.kind, 'success');
+  assert.match(empty.text, /没有待继续/);
+  assert.equal(attempts, 3, 'checking state must not launch another compaction');
+});
+await test('cancel-request-does-not-promise-a-resume-job-or-report-active-work-as-idle', async () => {
+  let requested = false, active = true;
+  const engine = {
+    progressTracker: { hasActiveRun: () => active },
+    cancelActiveCompactionFor() {
+      const cancelled = !requested;
+      requested = true;
+      return { cancelled };
+    },
+  };
+  const first = await runMaintenanceCommand('cancel', engine);
+  assert.match(first.text, /已请求暂停.*断点.*\/compact resume/);
+  assert.doesNotMatch(first.text, /下一条消息/);
+  const again = await runMaintenanceCommand('cancel', engine);
+  assert.match(again.text, /仍在|等待/);
+  assert.doesNotMatch(again.text, /没有正在进行/);
+  active = false;
+  assert.match((await runMaintenanceCommand('cancel', engine)).text, /没有正在进行/);
+});
 async function commandFixture({ collision = false } = {}) {
   const commands = new Map(), cleanups = [];
   let compactCalls = 0;

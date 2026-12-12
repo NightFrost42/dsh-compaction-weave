@@ -21,6 +21,72 @@ await test('no-report-for-user-cancellation',async()=>{const d=new FailureDiagno
 await test('retention-does-not-delete-foreign-files',async()=>{const d=new FailureDiagnostics(join(root,'retention'));await d.capture(session,err('ERROR'));await writeFile(join(d.root,'user-note.json'),'retain');for(let i=0;i<44;i++)await d.capture(session,err('ERROR'));const files=await readdir(d.root);assert.equal(files.length,41);assert.equal(await readFile(join(d.root,'user-note.json'),'utf8'),'retain');});
 await test('manual-command-gets-only-its-own-diagnostic-and-preserves-success',async()=>{const d=new FailureDiagnostics(join(root,'command'));await rejected(d.run(session,{trigger:'manual',commandId:'current'},()=>{throw err('ENOSPC');}));const stock={kind:'error',text:'generic'},compaction={failureForCommand:(s,id)=>d.forCommand(s,id)};const cmd=decorateCompactCommand({name:'compact',handler:async()=>stock},compaction);const invocation={agent:{session},commandId:'current',signal:new AbortController().signal};assert.match((await cmd.handler(invocation)).text,/诊断编号/);assert.equal(await cmd.handler({...invocation,commandId:'old'}),stock);const ok={kind:'success',text:'ok'};assert.equal(await decorateCompactCommand({name:'compact',handler:async()=>ok},compaction).handler(invocation),ok);});
 await test('commit-failure-does-not-claim-entire-original-unchanged',()=>{const text=failureExplanation(err('commit',{compactionStage:'commit'}));assert.match(text,/部分步骤可能已完成/);assert.doesNotMatch(text,/原始会话保留|原上下文仍保留/);});
+await test('final-fallback-provider-error-survives-prior-content-rejections-and-partial-commit', () => {
+  for (const [code, status, expected, wrong] of [
+    ['ACCOUNT_QUOTA', 429, /额度或余额不足/, /限流/],
+    ['RATE_LIMIT', 429, /限流/, /余额不足/],
+    ['AUTH', 401, /拒绝访问/, /限流|余额不足/],
+  ]) {
+    const cause = err('SUMMARY_ALL_FAILED', {
+      failureCodes:['EMPTY_SUMMARY', code], cause:err(code, { status }),
+    });
+    const partial = err('commit', {
+      compactionStage:'commit', partialCommit:true, committedChunks:2, remainingSeqsCount:11,
+      retryable:true, cause,
+    });
+    const progress = failureExplanation(partial);
+    assert.match(progress, /已安全提交 2 段.*剩余 11 条/);
+    assert.match(progress, /\/compact resume/);
+    for (const text of [progress, failureExplanation(cause)]) {
+      assert.match(text, expected);
+      assert.doesNotMatch(text, wrong);
+      assert.doesNotMatch(text, /自动续压|摘要格式|PRIVATE_TRANSCRIPT/);
+      if (code === 'ACCOUNT_QUOTA') assert.match(text, /429\/QUOTA/);
+    }
+  }
+});
+await test('manual-cancellation-does-not-imply-failure-or-a-guaranteed-checkpoint', () => {
+  for (const error of [err('ABORTED', {userCancelled:true}), err('cancelled'), {name:'AbortError'}]) {
+    const text = failureExplanation(error);
+    assert.match(text, /已取消/);
+    assert.doesNotMatch(text, /摘要服务|诊断记录|自动续压|已安全提交/);
+  }
+  const partial = err('cancelled', {
+    userCancelled:true, partialCommit:true, committedChunks:3, remainingSeqsCount:12, retryable:true,
+  });
+  const text = failureExplanation(partial);
+  assert.match(text, /已安全提交 3 段.*剩余 12 条/);
+  assert.match(text, /已取消/);
+  assert.match(text, /\/compact resume/);
+  assert.doesNotMatch(text, /自动续压|PRIVATE_TRANSCRIPT/);
+  const wrapped = err('commit', {
+    partialCommit:true, committedChunks:3, remainingSeqsCount:12,
+    cause:err('commit', { ...partial, code:'commit' }),
+  });
+  assert.match(failureExplanation(wrapped), /已安全提交 3 段.*已取消/);
+  const recovery = failureExplanation(err('commit', {
+    ...partial, code:'commit', causeCode:'RECOVERY_REQUIRED', retryable:false,
+  }));
+  assert.match(recovery, /RECOVERY_REQUIRED.*重载 DSH/);
+  assert.doesNotMatch(recovery, /\/compact resume|自动续压|已取消/);
+  assert.match(failureExplanation(err('SUMMARY_TIMEOUT',{timeoutMs:30000,cause:err('ABORTED')})), /超时/);
+  assert.doesNotMatch(failureExplanation(err('commit', {
+    partialCommit:true, committedChunks:1, remainingSeqsCount:0, retryable:true,
+  })), /\/compact resume/);
+});
+await test('partial-diagnostic-counts-source-chunks-independently-from-fold-checkpoints', async () => {
+  const diagnostics = new FailureDiagnostics(join(root, 'partial-fold'));
+  const error = err('commit', {
+    partialCommit:true, committedChunks:2, compactionIds:['one','two','fold'],
+    remainingSeqsCount:8, cause:err('RATE_LIMIT', { status:429 }),
+  });
+  await diagnostics.capture(session, error);
+  const receipt = diagnosticFor(error);
+  assert.equal(receipt.committedChunks, 2);
+  const report = JSON.parse(await readFile(receipt.path, 'utf8'));
+  assert.equal(report.committedChunks, report.errors[0].committedChunks);
+  assert.match(receipt.explanation, /限流/);
+});
 await test('reported-route-and-timing-are-bounded-metadata',async()=>{const d=new FailureDiagnostics(join(root,'timing'));const e=await rejected(d.run(session,{trigger:'manual'},()=>summarizeWithChain(args(()=>err('SUMMARY_TIMEOUT',{timeoutMs:5000,diagnostics:{textChars:42,firstProgressMs:10,raw:'SECRET'}}),{retryCount:0}))));const log=await readFile(diagnosticFor(e).path,'utf8');assert.doesNotMatch(log,/SECRET/);assert.match(log,/textChars/);});
 await test('slow-diagnostic-writer-cannot-block-error-presentation',async()=>{const d=new FailureDiagnostics(join(root,'slow'),{timeoutMs:25});d._write=()=>new Promise(()=>{});const original=err('ENOSPC'),start=performance.now();const e=await rejected(d.run(session,{trigger:'manual',commandId:'slow'},()=>{throw original;}));assert.equal(e,original);assert.ok(performance.now()-start<1000);assert.match(diagnosticText(e),/DIAGNOSTIC_TIMEOUT/);});
 await test('handled-failure-is-never-mislabeled-as-recovered',async()=>{const d=new FailureDiagnostics(join(root,'handled'));await d.run(session,{trigger:'proactive'},async()=>{try{await summarizeWithChain(args(()=>err('ECONNRESET'),{retryCount:0}));}catch(error){await d.capture(session,error);return {status:'failed'};}});const files=await readdir(d.root);assert.equal(files.length,1);assert.equal(JSON.parse(await readFile(join(d.root,files[0]),'utf8')).outcome,'failed');});
