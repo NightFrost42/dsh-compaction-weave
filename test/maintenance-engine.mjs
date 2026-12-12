@@ -352,6 +352,11 @@ for (const kind of ['sqlite', 'jsonl', 'error']) {
       if (kind === 'error') throw new Error('unavailable');
       return { location: { kind, path: 'session.v4.jsonl' } };
     } } };
+    if (kind === 'sqlite') {
+      // The host injects persistence even when the stock JSONL adapter is skipped.
+      engine.checkpointSourcePersistence = engine.transactionAdapter.backend;
+      engine.transactionAdapter = undefined;
+    }
     engine.listSessionBackupsFor = () => [{ backupId: 'old-jsonl', present: true, snapshotOnly: false }];
     engine.summarizeBackupsFor = () => ({ originalBackupId: 'old-jsonl' });
     engine.backupStore.readPendingRestore = () => ({ backupId: 'old-jsonl' });
