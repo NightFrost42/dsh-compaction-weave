@@ -1,6 +1,7 @@
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {randomUUID} from 'node:crypto';import {fileURLToPath,pathToFileURL} from 'node:url';
 import {WeaveCompactionEngine} from '../../lib/engine.js';import {resolveConfig} from '../../lib/config.js';import {approxTokens,blocksToText} from '../../lib/meter.js';
 import { loadDshSessionCompat } from '../helpers/dsh-session-compat.mjs';
+import { apply as mountCommands } from '../../lib/command-compact.js';
 const root=process.env.WEAVE_TEST_ROOT;
 const { createDetachedSession } = await loadDshSessionCompat();
 const report=[];
@@ -22,4 +23,63 @@ try {
  assert.deepEqual(clone.surface.nodes,session.surface.nodes);
  report.push({name:'native-Session-commit-archive-and-replay',pass:true,calls,checkpointBytes:Buffer.byteLength(JSON.stringify(checkpoint.content)),sourceEvents:source.length});
 }catch(e){report.push({name:'native-Session-commit-archive-and-replay',pass:false,error:e.message,code:e.code,stack:e.stack});process.exitCode=1;}
+// Minimal CI installs can omit the command packages. Only count the test
+// when both the native command runtime and compact adapter are installed.
+const hostModule = name => path.join(process.env.DSH_TEST_NODE_MODULES, '@deepseek-ai', name, 'lib/index.js');
+const loadHost = name => import(pathToFileURL(hostModule(name)));
+if (['dsh-commands', 'dsh-command-compact'].every(name => fs.existsSync(hostModule(name)))) {
+  const name = 'native-command-runtime-status-and-disposal';
+  try {
+    const { Context } = await loadHost('cordis');
+    const { CommandRuntime } = await loadHost('dsh-commands');
+    const { default: gate } = await import('../../lib/bundle-index.mjs');
+    const { default: enginePlugin } = await import('../../lib/bundle-engine.mjs');
+    const ctx = new Context();
+    const mounts = [];
+    async function mount(plugin, config) {
+      const fiber = ctx.plugin(plugin, config);
+      mounts.push(fiber);
+      await fiber.await();
+    }
+    try {
+      await mount(CommandRuntime);
+      const events = [];
+      const target = { id: randomUUID(), append(type, data) { events.push({ type, data }); } };
+      const agent = { ctx, session: target };
+      const agents = new Map([[target.id, agent]]);
+      // Use the real Cordis services and command lifecycle with an in-memory
+      // session and registry projection. No preset is installed on disk.
+      await mount({ name: 'weave-check-services', apply(host) {
+        host.provide('agents', agents);
+        host.provide('sessions', new Map([[target.id, target]]));
+        host.provide('agentPresets', { serviceFor(a, key) { assert.equal(a, agent); return ctx.get(key); } });
+        host.provide('llm', {});
+        host.provide('tokenMeter', {});
+      } });
+      await mount(gate);
+      await mount(enginePlugin, { auto: false });
+      await mount({ name: 'weave-check-adapter', inject: ['commands', 'compaction'], async apply(host) {
+        await mountCommands({ commands:host.commands, compaction:host.compaction, effect:host.effect.bind(host),
+          loader: { import: () => loadHost('dsh-command-compact') } });
+      } });
+      assert.deepEqual(ctx.commands.list(agent).map(cmd => cmd.name).sort(), ['compact', 'weave-status']);
+      const run = async line => (await ctx.commands.execute(agent, line, [], new AbortController().signal)).result;
+      assert.match((await run('/weave-status')).text, /auto=false/);
+      assert.equal((await run('/weave-status other-session')).kind, 'error');
+      agents.clear();
+      assert.match((await run('/weave-status')).text, /unknown/i);
+      assert.deepEqual(events.map(e => e.type), Array(3).fill(['command/run', 'command/done']).flat());
+      assert(!JSON.stringify(events).includes(target.id));
+      assert(!JSON.stringify(events).includes('other-session'));
+      await mounts.pop().dispose();
+      assert.equal(ctx.commands.list(agent).length, 0);
+    } finally {
+      for (const fiber of mounts.reverse()) await fiber.dispose();
+    }
+    report.push({ name, pass:true });
+  } catch (error) {
+    report.push({ name, pass:false, error:error.message, stack:error.stack });
+    process.exitCode=1;
+  }
+}
 fs.writeFileSync(path.join(root,'validation','native-host.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));

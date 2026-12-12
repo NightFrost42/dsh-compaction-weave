@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {createCommandHeartbeatScope,withCommandHeartbeat,installCommandHeartbeat,COMMAND_HEARTBEAT_MS} from '../lib/command-heartbeat.js';
-import {decorateCompactCommand} from '../lib/command-compact.js';
+import {apply as applyCompact, decorateCompactCommand, parseCompactSubcommand} from '../lib/command-compact.js';
 const rows=[];
 async function test(name,fn){try{await fn();rows.push({name,pass:true});}catch(e){rows.push({name,pass:false,error:e.message,stack:e.stack});}}
 function fixture(options={}){
@@ -58,5 +58,65 @@ await test('concurrent-requests-do-not-share-response-state',async()=>{
 await test('scope-disposal-stops-active-and-future-pulses',async()=>{const f=fixture();await f.run(async()=>{await sleep(10);f.scope.dispose();const n=f.response.pulses;await sleep(18);assert.equal(f.response.pulses,n);});const n=f.response.pulses;await f.run(()=>null);assert.equal(f.response.pulses,n);});
 await test('native-compact-wrapper-retains-identity-and-outcome',async()=>{const f=fixture();const result={kind:'success',text:'done',sourceEventSeq:9};const definition=decorateCompactCommand({name:'compact',definitionId:'native',handler:async i=>{assert.equal(i,f.invocation);await sleep(15);return result;}});assert.equal(await f.scope.handle(f.request,f.response,()=>definition.handler(f.invocation)),result);assert.ok(f.response.pulses>0);assert.equal(definition.definitionId,'native');});
 await test('non-compact-definition-remains-untouched',()=>{const d={name:'other',handler(){}};assert.equal(decorateCompactCommand(d),d);});
+async function commandFixture({ collision = false } = {}) {
+  const commands = new Map(), cleanups = [];
+  let compactCalls = 0;
+  const ctx = {
+    effect(fn) { cleanups.push(fn()); },
+    commands: { register(def) {
+      if (collision && def.name === 'weave-status') throw new Error('duplicate name');
+      commands.set(def.name, def);
+      return () => commands.delete(def.name);
+    } },
+    loader: { async import() { return { apply(host) {
+      host.commands.register({ name: 'compact', handler() { compactCalls++; } });
+    } }; } },
+    compaction: { compactNow() { compactCalls++; } },
+  };
+  await applyCompact(ctx);
+  return { commands, engine: ctx.compaction, calls: () => compactCalls, dispose: () => cleanups.forEach(fn => fn?.()) };
+}
+await test('weave-status-inspects-only-the-invoking-session-and-keeps-focus', async () => {
+  const f = await commandFixture();
+  const agent = { session: { id: 'private-session' } };
+  const cmd = f.commands.get('weave-status');
+  assert.ok(cmd);
+  assert.equal(cmd.recordInput, false);
+  let checks = 0;
+  f.engine._runtime = { inspectSession(id, current, engine) {
+    checks++;
+    assert.equal(id, agent.session.id);
+    assert.equal(current, agent);
+    assert.equal(engine, f.engine);
+    return { scope:'session', binding:'weave', engineVersion:'1.2.3', auto:false, topic:'private text' };
+  } };
+  const result = await cmd.handler({ agent, rawInput: '' });
+  assert.equal(result.kind, 'success');
+  assert.match(result.text, /1\.2\.3/);
+  assert.match(result.text, /auto=false/);
+  assert.doesNotMatch(result.text, /private/);
+  assert.equal((await cmd.handler({ agent, rawInput:'another-session' })).kind, 'error');
+  assert.equal(checks, 1);
+  assert.equal(f.calls(), 0);
+  assert.deepEqual(parseCompactSubcommand('status'), { kind:'focus', focusInstruction:'status' });
+  assert.deepEqual(parseCompactSubcommand('weave-status'), { kind:'focus', focusInstruction:'weave-status' });
+  f.dispose();
+  assert.equal(f.commands.has('weave-status'), false);
+});
+await test('weave-status-does-not-guess-or-impair-compact-on-registration-conflict', async () => {
+  const f = await commandFixture();
+  const invocation = { agent: { session:{id:'private-session'} }, rawInput:'' };
+  for (const runtime of [undefined, {inspectSession(){throw new Error('private error');}},
+    {inspectSession(){return {binding:'unknown', reason:'private-error'};}}]) {
+    f.engine._runtime = runtime;
+    const result = await f.commands.get('weave-status').handler(invocation);
+    assert.match(result.text, /unknown/i);
+    assert.doesNotMatch(result.text, /private|auto=true/);
+  }
+  assert.equal(f.calls(), 0);
+  const collision = await commandFixture({collision:true});
+  assert.ok(collision.commands.has('compact'));
+  assert.equal(collision.commands.has('weave-status'), false);
+});
 console.log(JSON.stringify({passed:rows.filter(r=>r.pass).length,failed:rows.filter(r=>!r.pass).length,results:rows},null,2));
 if(rows.some(r=>!r.pass))process.exitCode=1;

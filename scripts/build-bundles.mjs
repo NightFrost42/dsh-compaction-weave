@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { safePluginVersion } from '../lib/version.js';
 
 export const projectRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
@@ -53,6 +54,8 @@ export function assertNoRelativeImports(code, label) {
 export async function generateBundles({ root = projectRoot, checkOnly = false } = {}) {
   const { build } = await import('esbuild');
   const sourceSha256 = computeBundleSourceSha256(root);
+  const version = safePluginVersion(JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version);
+  if (!version) throw new Error('Invalid Weave package version');
   const results = [];
 
   for (const { entry, outfile } of BUNDLE_TARGETS) {
@@ -62,6 +65,7 @@ export async function generateBundles({ root = projectRoot, checkOnly = false } 
       platform: 'node',
       format: 'esm',
       target: 'node24',
+      define: { __WEAVE_BUILD_VERSION__: JSON.stringify(version) },
       external: ['node:*'],
       sourcemap: false,
       minify: false,
@@ -71,7 +75,7 @@ export async function generateBundles({ root = projectRoot, checkOnly = false } 
     if (!built.outputFiles || built.outputFiles.length !== 1) {
       throw new Error(`Expected single output for ${entry}`);
     }
-    const header = `// @weave-bundle entry=${entry} sourceSha256=${sourceSha256}\n`;
+    const header = `// @weave-bundle entry=${entry} sourceSha256=${sourceSha256} version=${version}\n`;
     const content = header + built.outputFiles[0].text;
     assertNoRelativeImports(content, outfile);
 

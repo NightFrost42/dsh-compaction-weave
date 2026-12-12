@@ -40,6 +40,7 @@ import {
   HOST_NORMALIZED_FINGERPRINTS,
   normalizeHostMethodSource,
 } from '../lib/transaction-host.js';
+import { PLUGIN_VERSION } from '../lib/version.js';
 
 const results = [];
 async function test(name, fn) {
@@ -922,6 +923,265 @@ await test('dsh-0.2.3-alpha4-reference-policy-first-party-kinds-and-im-boundary'
   assert.equal(auditRes.lost.length, 0);
 });
 
+function createRpcHarness(root) {
+  let configHook = null;
+  let routeHandler = null;
+  let runtimeRef = null;
+  const sessionsMap = new Map();
+  const services = new Map();
+  let projectedPreset = null;
+  const disposeGate = mountGate(
+    {
+      on(ev, fn) {
+        if (ev === 'internal/config') configHook = fn;
+      },
+      provide(name, svc) {
+        if (name === 'compactionWeaveRuntime') runtimeRef = svc;
+      },
+      get(name) {
+        if (services.has(name)) return services.get(name);
+        if (name === 'connection') {
+          return { admit: () => ({ peer: { principal: { kind: 'owner' } } }) };
+        }
+        if (name === 'sessions') return sessionsMap;
+        if (name === 'agentPresets') {
+          return projectedPreset ? { presetForSession: () => projectedPreset } : null;
+        }
+        return null;
+      },
+      inject(deps, fn) {
+        if (Array.isArray(deps) && deps.includes('webServer')) {
+          return fn({
+            effect: (cb) => { cb(); return () => {}; },
+            webServer: {
+              register(def) {
+                if (def.path === SUMMARY_RPC_PATH) routeHandler = def.handler;
+                return () => {};
+              },
+            },
+          });
+        }
+        return undefined;
+      },
+      logger: { info() {}, warn() {} },
+    },
+    { engine: { archiveDir: join(root, 'archive') } },
+  );
+  const invokeRpc = async (payload) => {
+    const req = makeRpcRequest({
+      headers: { origin: 'http://127.0.0.1:4100' },
+      body: payload,
+    });
+    const res = makeRpcResponse();
+    await routeHandler(req, res);
+    return res.json();
+  };
+  return {
+    get configHook() { return configHook; },
+    get runtime() { return runtimeRef; },
+    sessionsMap,
+    services,
+    setProjectedPreset(val) { projectedPreset = val; },
+    invokeRpc,
+    disposeGate,
+  };
+}
+
+async function withRpcHarness(fn) {
+  const root = mkdtempSync(join(tmpdir(), 'weave-self-check-'));
+  const priorHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = root;
+  try {
+    const harness = createRpcHarness(root);
+    try {
+      await fn(harness);
+    } finally {
+      harness.disposeGate?.();
+    }
+  } finally {
+    if (priorHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = priorHome;
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+await test('settings-get-reports-loaded-versions-and-tracks-isolated-engines', () => withRpcHarness(async h => {
+  const installedVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+  const check = async (engineCount, engineVersions, unknownEngineCount) => {
+    const result = await h.invokeRpc({ method: 'get' });
+    assert.equal(result.ok, true);
+    assert.equal(result.value.engineActive, engineCount > 0, 'preserve the legacy host-level flag');
+    const info = result.value.runtimeInfo;
+    assert.equal(info?.scope, 'host');
+    assert.equal(info.pluginVersion, PLUGIN_VERSION);
+    assert.equal(info.installedVersion, installedVersion);
+    assert.equal(info.engineCount, engineCount);
+    assert.equal(info.unknownEngineCount, unknownEngineCount);
+    assert.ok(Array.isArray(info.engineVersions));
+    assert.deepEqual([...info.engineVersions].sort(), [...engineVersions].sort());
+  };
+  await check(0, [], 0);
+  const a = { pluginVersion: '0.8.3' };
+  const b = { pluginVersion: '0.8.3' };
+  const old = { pluginVersion: '0.8.1' };
+  const unversioned = {};
+  for (const engine of [a, a, b, old, unversioned]) h.runtime.registerEngine(engine);
+  await check(4, ['0.8.3', '0.8.1'], 1);
+  h.runtime.unregisterEngine(a);
+  await check(3, ['0.8.3', '0.8.1'], 1);
+  h.runtime.unregisterEngine(b);
+  await check(2, ['0.8.1'], 1);
+  h.runtime.unregisterEngine(old);
+  await check(1, [], 1);
+  const malformed = { pluginVersion: '/private/archive-5182' };
+  const unreadable = { get pluginVersion() { throw new Error('private-user-message'); } };
+  h.runtime.registerEngine(malformed);
+  h.runtime.registerEngine(unreadable);
+  await check(3, [], 3);
+  h.runtime.unregisterEngine(malformed);
+  h.runtime.unregisterEngine(unreadable);
+  h.runtime.unregisterEngine(unversioned);
+  await check(0, [], 0);
+}));
+
+await test('self-check-requires-a-session-id', () => withRpcHarness(async h => {
+  for (const params of [undefined, {}, { sessionId: '' }, { sessionId: '   ' }]) {
+    const result = await h.invokeRpc({ method: 'self-check', params });
+    assert.equal(result.ok, false);
+    assert.equal(result.error?.code, 'INVALID_SESSION_ID');
+  }
+}));
+
+function setupSessionCheck(h) {
+  const id = 'private-session-5182';
+  const privateText = 'private-user-message';
+  const privatePath = '/private/archive-5182';
+  const unexpected = [];
+  const fail = () => { throw new Error(`${id} ${privateText} ${privatePath}`); };
+  const forbidden = name => () => { unexpected.push(name); fail(); };
+  const session = {
+    id, header: { agentPreset: 'standard' }, text: privateText,
+    eventAt: forbidden('read history'), append: forbidden('append'),
+  };
+  const agent = { id, session };
+  const agents = new Map([[id, agent]]);
+  const makeEngine = (pluginVersion, auto) => {
+    const engine = {
+      pluginVersion, config: { auto, archiveDir: privatePath },
+      _serviceProvided: true, _disposed: false,
+      ctx: { presetName: 'standard', get: name => name === 'compaction' ? engine : undefined },
+      _resolveLiveAgent: forbidden('resolve and cache agent'),
+      compactNow: forbidden('compact'), refreshLiveConfig: forbidden('refresh config'),
+    };
+    return engine;
+  };
+  const old = makeEngine('0.8.1', true);
+  const current = makeEngine('0.8.3', false);
+  old._agentBySession = new WeakMap([[session, agent]]);
+  h.runtime.registerEngine(old);
+  h.runtime.registerEngine(current);
+  const registry = {
+    presetForSession: () => 'standard',
+    list: forbidden('load roster'), resolve: forbidden('resolve preset'),
+    serviceFor: (target, name) => target === agent && name === 'compaction' ? current : undefined,
+  };
+  h.sessionsMap.set(id, session);
+  h.services.set('agents', agents);
+  h.services.set('agentPresets', registry);
+  h.services.set('compaction', old);
+  h.services.set('sessionPersistence', { open: forbidden('open session') });
+  const check = async (label, expected = null) => {
+    const result = await h.invokeRpc({ method: 'self-check', params: { sessionId: id } });
+    assert.deepEqual(unexpected, [], label);
+    for (const marker of [id, privateText, privatePath]) {
+      assert.equal(JSON.stringify(result).includes(marker), false, `${label}: private data escaped`);
+    }
+    assert.equal(result.ok, true, label);
+    const value = result.value;
+    assert.equal(value.scope, 'session', label);
+    assert.equal(value.binding, expected ? 'weave' : 'unknown', label);
+    assert.equal(value.engineVersion, expected?.pluginVersion ?? null, label);
+    assert.equal(value.auto, expected?.config.auto ?? null, label);
+    if (expected) assert.equal(value.reason, null, label);
+    else assert.ok(typeof value.reason === 'string' && value.reason.trim(), label);
+  };
+  return { id, session, agent, agents, registry, old, current, check, fail };
+}
+
+await test('self-check-follows-live-preset-revision-even-with-auto-disabled', () => withRpcHarness(async h => {
+  const { session, agent, registry, old, current, check } = setupSessionCheck(h);
+  assert.equal(h.runtime.getEngineForSession(session), old, 'the routing cache points to the older revision');
+  await check('bound to the second instance, not the root or cached engine', current);
+  registry.serviceFor = (target, name) => target === agent && name === 'compaction' ? old : undefined;
+  await check('an older revision can still be bound to a live agent', old);
+  delete old.pluginVersion;
+  delete old.config.auto;
+  await check('older engine has no version or automation metadata', old);
+  old.pluginVersion = old.config.archiveDir;
+  await check('invalid version is not returned to the client', { ...old, pluginVersion: null });
+  h.runtime.unregisterEngine(old);
+  await check('a stale service is not a live Weave binding');
+  assert.equal(old._agentBySession.get(session), agent);
+}));
+
+await test('self-check-never-infers-binding-from-a-session-id-or-preset-alone', () => withRpcHarness(async h => {
+  const { id, session, agent, agents, registry, current, check, fail } = setupSessionCheck(h);
+  h.services.set('sessions', { get: fail });
+  await check('session lookup failed');
+  h.services.delete('sessions');
+  h.sessionsMap.delete(id);
+  await check('session not loaded');
+  h.sessionsMap.set(id, { ...session });
+  await check('another session object with the same id');
+  h.sessionsMap.set(id, session);
+  session.id = 'wrong-session';
+  await check('lookup returned the wrong session id');
+  session.id = id;
+  agents.delete(id);
+  await check('no live agent');
+  agents.set(id, agent);
+  h.services.delete('agents');
+  await check('agents service unavailable');
+  h.services.set('agents', { get: fail });
+  await check('agent lookup failed');
+  h.services.set('agents', agents);
+  h.services.delete('agentPresets');
+  await check('preset registry unavailable');
+  h.services.set('agentPresets', { presetForSession: () => 'standard' });
+  await check('recorded preset only');
+  h.services.set('agentPresets', registry);
+  await check('restored host services', current);
+}));
+
+await test('self-check-requires-a-live-registered-service-in-the-engine-isolate', () => withRpcHarness(async h => {
+  const { registry, old, current, check, fail } = setupSessionCheck(h);
+  const serviceFor = registry.serviceFor;
+  registry.serviceFor = () => undefined;
+  await check('preset without compaction');
+  registry.serviceFor = () => ({ name: 'compaction', pluginVersion: '0.8.3', config: { auto: true } });
+  await check('unregistered service with a matching version');
+  registry.serviceFor = fail;
+  await check('registry lookup failed');
+  registry.serviceFor = serviceFor;
+  current._disposed = true;
+  await check('disposed engine');
+  current._disposed = false;
+  current._serviceProvided = false;
+  await check('registration conflict');
+  delete current._serviceProvided;
+  await check('engine with no registration evidence');
+  current._serviceProvided = true;
+  const get = current.ctx.get;
+  current.ctx.get = () => old;
+  await check('engine replaced within its own isolate');
+  current.ctx.get = fail;
+  await check('isolate read failed');
+  current.ctx.get = get;
+  await check('restored live isolate', current);
+  Object.defineProperty(current, 'pluginVersion', { get: fail });
+  await check('throwing metadata getter');
+}));
+
 await test('issue58-preset-owned-engine-detection-and-engineInactiveReason', async () => {
   const claudePresetRow = {
     id: 'preset-claude',
@@ -1007,69 +1267,8 @@ await test('issue58-preset-owned-engine-detection-and-engineInactiveReason', asy
   const priorHome = process.env.DSH_HOME;
   process.env.DSH_HOME = root;
   try {
-    const createRpcHarness = () => {
-      let configHook = null;
-      let routeHandler = null;
-      let runtimeRef = null;
-      const sessionsMap = new Map();
-      let projectedPreset = null;
-      const disposeGate = mountGate(
-        {
-          on(ev, fn) {
-            if (ev === 'internal/config') configHook = fn;
-          },
-          provide(name, svc) {
-            if (name === 'compactionWeaveRuntime') runtimeRef = svc;
-          },
-          get(name) {
-            if (name === 'connection') {
-              return { admit: () => ({ peer: { principal: { kind: 'owner' } } }) };
-            }
-            if (name === 'sessions') return sessionsMap;
-            if (name === 'agentPresets') {
-              return projectedPreset ? { presetForSession: () => projectedPreset } : null;
-            }
-            return null;
-          },
-          inject(deps, fn) {
-            if (Array.isArray(deps) && deps.includes('webServer')) {
-              return fn({
-                effect: (cb) => { cb(); return () => {}; },
-                webServer: {
-                  register(def) {
-                    if (def.path === SUMMARY_RPC_PATH) routeHandler = def.handler;
-                    return () => {};
-                  },
-                },
-              });
-            }
-            return undefined;
-          },
-          logger: { info() {}, warn() {} },
-        },
-        { engine: { archiveDir: join(root, 'archive') } },
-      );
-      const invokeRpc = async (payload) => {
-        const req = makeRpcRequest({
-          headers: { origin: 'http://127.0.0.1:4100' },
-          body: payload,
-        });
-        const res = makeRpcResponse();
-        await routeHandler(req, res);
-        return res.json();
-      };
-      return {
-        get configHook() { return configHook; },
-        get runtime() { return runtimeRef; },
-        sessionsMap,
-        setProjectedPreset(val) { projectedPreset = val; },
-        invokeRpc,
-        disposeGate,
-      };
-    };
-
     // Scenario 1: dsh-claude-preset recorded before matched===0 short-circuit; Settings stays unmounted.
-    const h1 = createRpcHarness();
+    const h1 = createRpcHarness(root);
     try {
       const outTree = h1.configHook.call(
         { entry: { options: { name: 'root' } } },
@@ -1135,7 +1334,7 @@ await test('issue58-preset-owned-engine-detection-and-engineInactiveReason', asy
 
     // Scenario 2: Preset-scoped invocation (matched === 0) with custom engine + enabled billion-context
     // must NOT suppress the conflict warning ('not-mounted', never 'preset-owns-engine').
-    const h2 = createRpcHarness();
+    const h2 = createRpcHarness(root);
     try {
       h2.configHook.call(
         { entry: { options: { name: '@deepseek-ai/dsh-agent-preset' } } },

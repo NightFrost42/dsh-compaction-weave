@@ -310,11 +310,13 @@ for (const { entry, outfile } of BUNDLE_TARGETS) {
   for (const spec of imports) {
     if (spec.startsWith('.')) errors.push(`${outfile}: relative top-level ESM import disallowed (${spec})`);
   }
-  const headerMatch = /^\/\/ @weave-bundle entry=([^\s]+) sourceSha256=([0-9a-f]{64})/m.exec(bundleText);
+  const headerMatch = /^\/\/ @weave-bundle entry=([^\s]+) sourceSha256=([0-9a-f]{64}) version=(\S+)\r?\n/.exec(bundleText);
   if (!headerMatch) {
     errors.push(`${outfile}: missing @weave-bundle header metadata`);
   } else if (headerMatch[1] !== entry || headerMatch[2] !== liveSourceSha256) {
     errors.push(`${outfile}: bundle sourceSha256 mismatch (run npm run build:bundles)`);
+  } else if (headerMatch[3] !== pkg.version) {
+    errors.push(`${outfile}: bundle version mismatch (run npm run build:bundles)`);
   }
 }
 if (fs.existsSync(path.join(projectRoot, 'node_modules/esbuild'))) {

@@ -176,7 +176,7 @@ function textOf(tree) {
   return (tree.children ?? []).map(textOf).join(' ');
 }
 
-function mountClientSettings({ language = 'zh', rpcHandler }) {
+function mountClientSettings({ language = 'zh', rpcHandler, clipboard }) {
   const source = readFileSync(join(REPO_ROOT, 'lib/client.js'), 'utf8');
   let mod = null;
   let Section = null;
@@ -223,6 +223,7 @@ function mountClientSettings({ language = 'zh', rpcHandler }) {
         },
       },
     },
+    ...(clipboard ? { navigator: { clipboard } } : {}),
     console,
     AbortController,
     setTimeout,
@@ -865,6 +866,8 @@ await test('a2-index-rpc-engineActive-and-client-restart-banner-and-scope-ui', a
       });
       const treeOmit = await hOmit.settle();
       assert.equal(findNode(treeOmit, (n) => n.props?.['data-settings-engine-inactive'] === 'true'), null);
+      assert.equal(findNode(treeOmit, (n) => n.props?.['data-weave-runtime']), null);
+      assert.equal(findNode(treeOmit, (n) => n.props?.['data-action'] === 'copy-weave-runtime'), null);
 
       // 2) engineActive: true -> alert must NOT render
       const hTrue = mountClientSettings({
@@ -957,6 +960,101 @@ await test('a2-index-rpc-engineActive-and-client-restart-banner-and-scope-ui', a
     await rm(root, { recursive: true, force: true });
   }
 });
+
+for (const language of ['zh', 'en']) {
+  const hostInfo = {
+    scope: 'host', pluginVersion: '0.8.17', installedVersion: '0.8.17',
+    engineCount: 1, engineVersions: ['0.8.17'], unknownEngineCount: 0,
+  };
+  const runtimeCard = (tree) => findNode(tree, (n) => n.props?.['data-weave-runtime'] === 'host');
+  const mismatch = (card) => findNode(card, (n) => n.props?.['data-version-mismatch'] === 'true');
+  const copyButton = (card) => findNode(card, (n) => n.props?.['data-action'] === 'copy-weave-runtime');
+  const copyFeedback = (card) => findNode(card, (n) => n.props?.['data-runtime-copy']);
+
+  await test(`a2-${language}-host-version-check-distinguishes-unverified-and-unmounted-engines`, async () => {
+    for (const [changes, warning, expected] of [
+      [{}, false, /0\.8\.17/],
+      [{ installedVersion: '0.8.18' }, true, /0\.8\.18/],
+      [{ engineCount: 2, engineVersions: ['0.8.16', '0.8.17'] }, true, /0\.8\.16/],
+      [{ installedVersion: null }, false, language === 'zh' ? /未知/ : /unknown/i],
+      [{ engineCount: 2, unknownEngineCount: 1 }, false, language === 'zh' ? /未知/ : /unknown/i],
+      [{ engineCount: 0, engineVersions: [] }, false, language === 'zh' ? /未挂载/ : /not mounted/i],
+    ]) {
+      const runtimeInfo = { ...hostInfo, ...changes };
+      const h = mountClientSettings({
+        language,
+        rpcHandler: ({ method }) => method === 'models' ? { providers: [] }
+          : { config: null, engineActive: runtimeInfo.engineCount > 0, runtimeInfo },
+      });
+      const card = runtimeCard(await h.settle());
+      assert.ok(card, 'Expected host runtime information');
+      const text = textOf(card);
+      assert.match(text, expected);
+      assert.match(text, /\/weave-status\b/);
+      assert.doesNotMatch(text, /已接管(?:当前|本)会话|(?:当前|本)会话已由 Weave 接管|Weave (?:is handling|has taken over) (?:this|the current) session/i);
+      assert.equal(Boolean(mismatch(card)), warning, JSON.stringify(changes));
+      if (warning) assert.match(textOf(mismatch(card)), language === 'zh' ? /重启/ : /restart/i);
+    }
+  });
+
+  await test(`a2-${language}-host-runtime-copy-is-allowlisted-and-handles-clipboard-denial`, async () => {
+    const expected = { ...hostInfo, installedVersion: '0.8.18', engineCount: 2, engineVersions: ['0.8.16', '0.8.17'] };
+    const copied = [];
+    let denied = false;
+    const h = mountClientSettings({
+      language,
+      clipboard: { async writeText(value) {
+        if (denied) throw new Error('PRIVATE_CLIPBOARD_ERROR');
+        copied.push(value);
+      } },
+      rpcHandler: ({ method }) => method === 'models' ? { providers: [] } : {
+        config: null, engineActive: true,
+        runtimeInfo: { ...expected, sessionId: 'PRIVATE_ID', backupPath: '/PRIVATE_PATH', extra: { token: 'PRIVATE_TOKEN' } },
+      },
+    });
+    let card = runtimeCard(await h.settle());
+    assert.ok(copyButton(card));
+    assert.doesNotMatch(textOf(card), /PRIVATE_/);
+    await copyButton(card).props.onClick();
+    card = runtimeCard(h.render());
+    assert.equal(copyFeedback(card)?.props['data-runtime-copy'], 'copied');
+    assert.equal(copied.length, 1);
+    assert.deepEqual(JSON.parse(copied[0]), expected);
+    denied = true;
+    await copyButton(card).props.onClick();
+    card = runtimeCard(h.render());
+    assert.equal(copyFeedback(card)?.props['data-runtime-copy'], 'failed');
+    assert.doesNotMatch(textOf(card), /PRIVATE_/);
+    assert.equal(copied.length, 1);
+    assert.deepEqual(h.requests.map(r => r.method).sort(), ['get', 'models']);
+  });
+
+  await test(`a2-${language}-failed-settings-reload-clears-prior-runtime-success`, async () => {
+    let failGet = false;
+    const h = mountClientSettings({
+      language,
+      clipboard: { async writeText() {} },
+      rpcHandler: ({ method }) => {
+        // A catalog error exposes the native reload button while the first settings read succeeds.
+        if (method === 'models') throw new Error('catalog unavailable');
+        if (failGet) throw new Error('runtime unavailable');
+        return { config: null, engineActive: true, runtimeInfo: hostInfo };
+      },
+    });
+    const initial = await h.settle();
+    assert.ok(copyButton(runtimeCard(initial)));
+    await copyButton(runtimeCard(initial)).props.onClick();
+    const copied = h.render();
+    assert.equal(copyFeedback(copied)?.props['data-runtime-copy'], 'copied');
+    failGet = true;
+    h.button(copied, language === 'zh' ? '重新加载模型和设置（放弃未保存的修改）' : 'Reload models and settings (discard unsaved changes)').props.onClick();
+    const failed = await h.settle();
+    assert.match(textOf(failed), /runtime unavailable/);
+    assert.equal(runtimeCard(failed), null);
+    assert.equal(copyFeedback(failed), null);
+    assert.equal(copyButton(failed), null);
+  });
+}
 
 await test('a3-prompt-neutral-guidance-and-provenance-redlines', () => {
   const zhInstr = buildCompactionInstruction('zh');

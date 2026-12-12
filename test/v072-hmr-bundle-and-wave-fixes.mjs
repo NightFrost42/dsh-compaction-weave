@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -115,6 +114,44 @@ function make1MCapacity() {
 
 // ── 1. Issue #35: Self-contained bundles + simulated HMR reloads + shared singleton state ──
 
+await test('installed-version-rereads-only-a-bounded-weave-manifest', async () => {
+  const root = mkdtempSync(join(process.env.WEAVE_TEST_ROOT ?? tmpdir(), 'weave-version-'));
+  try {
+    const manifest = join(root, 'package.json');
+    const source = join(root, 'lib/version.js');
+    mkdirSync(join(root, 'lib'));
+    copyFileSync(join(REPO_ROOT, 'lib/version.js'), source);
+    copyFileSync(join(REPO_ROOT, 'lib/redact.js'), join(root, 'lib/redact.js'));
+    const pkg = { name: 'dsh-compaction-weave', type: 'module', version: '0.3.2-rc.4' };
+    writeFileSync(manifest, JSON.stringify(pkg));
+    const mod = await import(pathToFileURL(source).href + '?reload=1');
+    assert.equal(mod.PLUGIN_VERSION, pkg.version);
+    assert.equal(await mod.readInstalledVersion(), pkg.version);
+    for (const version of ['1.2.3', '0.3.2-rc.4', '0.5.3-hotfix.1']) {
+      assert.equal(mod.safePluginVersion(version), version);
+    }
+    for (const invalid of [null, {}, 7, '1.2', 'v1.2.3', '01.2.3', '1.2.3-', '1.2.3-rc..1',
+      '1.2.3-rc.01', '1.2.3\n', '1.2.3/path', '1.2.3-<tag>', '1.2.3-' + 'a'.repeat(512),
+      '1.2.3-sk-' + 'a'.repeat(24)]) {
+      assert.equal(mod.safePluginVersion(invalid), null);
+    }
+    writeFileSync(manifest, JSON.stringify({ ...pkg, version: '0.5.3-hotfix.1' }));
+    assert.equal(await mod.readInstalledVersion(), '0.5.3-hotfix.1');
+    assert.equal(mod.PLUGIN_VERSION, pkg.version, 'source module snapshot must not drift');
+    for (const invalid of ['{', 'null', JSON.stringify({ ...pkg, name: 'another-plugin' }),
+      JSON.stringify({ ...pkg, version: '1.2.3\ncontinued' }), JSON.stringify(pkg) + ' '.repeat(65536)]) {
+      writeFileSync(manifest, invalid);
+      assert.equal(await mod.readInstalledVersion(), null);
+    }
+    rmSync(manifest);
+    assert.equal(await mod.readInstalledVersion(), null);
+    writeFileSync(manifest, JSON.stringify(pkg));
+    assert.equal(await mod.readInstalledVersion(), pkg.version, 'a failed read must not stick');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 await test('issue35-single-file-bundles-hmr-reload-and-shared-singleton-state', async () => {
   const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'));
   assert.match(pkg.version, /^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/);
@@ -133,7 +170,7 @@ await test('issue35-single-file-bundles-hmr-reload-and-shared-singleton-state', 
   ]) {
     const code = readFileSync(bundlePath, 'utf8');
     assertNoRelativeImports(code, entry);
-    assert.ok(code.includes(`// @weave-bundle entry=${entry} sourceSha256=${liveSha}`));
+    assert.ok(code.startsWith(`// @weave-bundle entry=${entry} sourceSha256=${liveSha} version=${pkg.version}\n`));
   }
 
   const indexUrl = pathToFileURL(indexBundlePath).href;
@@ -196,6 +233,8 @@ await test('issue35-single-file-bundles-hmr-reload-and-shared-singleton-state', 
     const m2 = mountEngineFromBundle(eng2, 'r2');
     assert.ok(m1.engine && m2.engine, 'both HMR-reloaded bundle-engine instances must mount');
     assert.notEqual(m1.engine, m2.engine, 'different reloads create distinct engine instances');
+    assert.equal(m1.engine.pluginVersion, pkg.version);
+    assert.equal(m2.engine.pluginVersion, pkg.version);
 
     // Cross-reload busy session visibility through shared globalThis singleton
     const fakeSess = { id: 'shared-hmr-sess', surface: { nodes: [], replaceGeneration: 0 }, eventAt: () => null };
@@ -234,6 +273,41 @@ await test('issue35-single-file-bundles-hmr-reload-and-shared-singleton-state', 
     if (typeof dIdx2 === 'function') dIdx2();
     m1.dispose?.();
     m2.dispose?.();
+
+    // Simulate an update that replaces the manifest while the old code is still present.
+    // A cache-busted import must report the version of that code in both entry points.
+    mkdirSync(join(root, 'lib'));
+    copyFileSync(indexBundlePath, join(root, 'lib/bundle-index.mjs'));
+    copyFileSync(engineBundlePath, join(root, 'lib/bundle-engine.mjs'));
+    const copyUrl = pathToFileURL(join(root, 'lib')).href;
+    const manifest = join(root, 'package.json');
+    writeFileSync(manifest, JSON.stringify(pkg));
+    const initial = await import(copyUrl + '/bundle-engine.mjs');
+    writeFileSync(manifest, JSON.stringify({ ...pkg, version: pkg.version === '9.8.7' ? '9.8.6' : '9.8.7' }));
+    assert.equal(await import(copyUrl + '/bundle-engine.mjs'), initial);
+    const fresh = await import(copyUrl + '/bundle-engine.mjs?reload=3');
+    assert.notEqual(fresh, initial);
+    const mounted = mountEngineFromBundle(fresh, 'r3');
+    const entry = await import(copyUrl + '/bundle-index.mjs?reload=3');
+    let tracker;
+    const dispose = entry.apply({ ...idxCtx, provide(name, runtime) {
+      if (name === 'compactionWeaveRuntime') tracker = runtime.progressTracker;
+    } }, {});
+    try {
+      assert.equal(mounted.engine.pluginVersion, pkg.version);
+      assert.equal(tracker.snapshot('').pluginVersion, pkg.version);
+      writeFileSync(manifest, '{');
+      const updating = await import(copyUrl + '/bundle-engine.mjs?reload=4');
+      const nextMount = mountEngineFromBundle(updating, 'r4');
+      try {
+        assert.equal(nextMount.engine.pluginVersion, pkg.version);
+      } finally {
+        nextMount.dispose?.();
+      }
+    } finally {
+      dispose?.();
+      mounted.dispose?.();
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
