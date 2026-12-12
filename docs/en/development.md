@@ -92,7 +92,7 @@ Final dispositions from the `v0.7.0` observation pool through `v0.8.0` and `v0.8
 
 ## Release process
 
-1. Update the package version, versioned installation examples in both languages, and `CHANGELOG.md`. Diagnostics read the package version directly.
+1. Update the package version, versioned installation examples in both languages, and `CHANGELOG.md`. Run `npm run build:bundles` and commit both bundles even for a version-only change. Each entry embeds its build version. `npm run check` verifies it independently of the source SHA-256.
 2. Run offline and host integration tests and resolve failures.
 3. Build and verify the archives, including checks from an independently extracted source package.
 4. Push the source, create the matching `v<version>` tag, and attach the packages and checksum files to its GitHub Release.

@@ -6,6 +6,8 @@
 
 ---
 
+**只读核对**　设置页复制的 `scope=host` 报告只说明当前安装副本和全局挂载情况。核对目标会话请使用 `/weave-status`。宿主集成可通过已有的所有者认证 RPC 调用 `{"method":"self-check","params":{"sessionId":"…"}}`。仅 `binding=weave` 表示宿主为当前 Agent 绑定的压缩服务与活跃 Weave 实例一致。`unknown` 表示证据不足。命令本身不执行压缩、修改配置或调用模型，DSH 仍会记录命令运行及结果。不要使用 `/compact status` 探测。
+
 若错误码为 `COMPACTION_INVALID_BUDGET` 或 `COMPACTION_REQUEST_BUDGET_EXCEEDED`，请先按[窗口预算排障](troubleshooting.md)核对宿主上报的真实窗口、实际封顶和主回答上限。此时无需更改引用来源白名单或审计设置。
 
 ## 一、给 AI 的三步排障决策树

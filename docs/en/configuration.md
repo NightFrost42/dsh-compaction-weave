@@ -6,6 +6,14 @@
 
 Open **Settings → Context Compaction (Weave)**, or the **Weave Context Compaction** plugin details.
 
+**Check the upgrade and session binding**
+
+1. Open **Weave runtime** in settings. Compare the running entry point’s build version, the version on disk for this installation, and the versions and count of engines mounted on this host. Unreadable versions appear as unknown. If versions differ, fully quit and restart DSH, then open settings again. This check does not query npm or scan other installations.
+2. Run `/weave-status` in the target session. A confirmed binding shows the Weave engine version and the automatic compaction switch. With `auto=false`, Weave is bound and automatic compaction is off. If the host cannot verify the agent or service, the result is unknown. Older releases and presets using other engines may lack this command. Avoid `/compact status` for this check. It still treats status as a focus instruction and may call a model.
+3. Use **Copy runtime status** to share versions and engine counts. The copy excludes session IDs, conversation text, paths and model settings. Include the session command result separately if you need help with that session.
+
+When the session is idle with no open turn, you can browse multiple backup entries and copy their paths. SQLite snapshots are export-only. Selecting an entry does not start a restore or allow a legacy JSONL backup to overwrite a SQLite session.
+
 With history tools and proactive compaction enabled, the four definitions (`history_list`, `history_read`, `history_search`, `context_compact`) total **2,696 chars / 674 DSH tokens** (actual billing and hard limits follow the target tokenizer; BPE counts vary by tokenizer). Summary budgeting uses a heuristic: `summaryCjkTokensPerChar` defaults to `0.75`, with ASCII estimated at ~`0.25` tokens per character. When `summarizationProvider`/`summarizationModel` stays on "Follow conversation", Settings displays an inline tip recommending an independent lightweight summary model for high-reasoning or zero-cache proxy routes while keeping "Follow conversation" optimal for direct high-cache-hit routes.
 
 | Setting | Field | Default | Range |

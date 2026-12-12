@@ -93,7 +93,7 @@ GitHub Actions 在 Windows 与 Linux 上使用 Node.js 24 运行离线测试、�
 
 ## 发布顺序
 
-1. 修改 `package.json` 中的版本、文档里的安装包示例和 `CHANGELOG.md`；诊断版本直接读取包版本。
+1. 修改 `package.json` 中的版本、文档里的安装包示例和 `CHANGELOG.md`，然后执行 `npm run build:bundles`。两个运行入口分别记录构建版本，`npm run check` 独立核对版本与源码 SHA-256。即使仅修改版本号也需重建并提交两个 bundle。
 2. 运行离线测试和宿主集成测试，查看所有失败日志。
 3. 运行发布打包，在独立目录解压源码包后再次执行测试。
 4. 将源码提交到项目仓库，创建同版本标签，并上传安装包、源码包和校验清单。
