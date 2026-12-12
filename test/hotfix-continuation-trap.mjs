@@ -464,6 +464,30 @@ await test('3-ordinary-manual-compact-zero-page-unlocks-paid-resumes-corrupt-fai
   }
 });
 
+await test('3b-count-paid-map-pages-before-the-first-gap-closes', async () => {
+  const f = await createTrapFixture();
+  try {
+    const progressKey = 'a'.repeat(64);
+    const priorKey = 'b'.repeat(64);
+    const store = (key) => new ContinuationProgressStore(join(f.root, 'continuation-progress'), f.session.id, key);
+    const accepted = (progressHistory = []) =>
+      f.engine._readPendingContinuationAcceptedPages(f.session, { progressKey, progressHistory });
+    const buffered = { 2: { rawText: CONT_NOTES, receipt: { page: 2 } } };
+    store(priorKey).write({ next: 0, completedMapPages: buffered }, 0);
+    store(progressKey).write({ next: 0 }, 0);
+    assert.equal(accepted([priorKey]), 1, 'a prior policy still has a paid page');
+    store(progressKey).write({ next: 0, completedMapPages: buffered }, 1);
+    assert.equal(accepted(), 1, 'a paid page must survive failure of the first page');
+    assert.equal(accepted([priorKey]), 1, 'count the current receipt without adding prior policies');
+    store(progressKey).write({ next: 1, completedMapPages: buffered }, 2);
+    assert.equal(accepted(), 2, 'both the contiguous prefix and the buffered page are paid');
+    store(progressKey).write({ next: 3, completedMapPages: buffered }, 3);
+    assert.equal(accepted(), null, 'an overlapping receipt is invalid');
+  } finally {
+    await f.dispose();
+  }
+});
+
 // ── 4. agent/pre-step non-blocking below thresholdTokens for exhausted budget / paused_budget / paused_failure, blocking >= thresholdTokens
 await test('4-agent-pre-step-non-blocking-below-threshold-and-blocking-above-threshold', async () => {
   // (a) Exhausted CONTINUATION_CALL_BUDGET (requestsThisAttempt === 0) via pendingContinuation

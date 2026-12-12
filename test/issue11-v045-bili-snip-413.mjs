@@ -418,6 +418,7 @@ await test('bili-conflict-classifiers-and-no-false-positives', async () => {
   const ollamaProviders = [
     { id: 'ollama', name: 'Local Ollama', baseUrl: 'http://127.0.0.1:11434/v1' },
     { id: 'local-vllm', baseUrl: 'http://localhost:8000/v1' },
+    { id: 'local', name: 'OpenAI compatibility proxy', baseUrl: 'http://localhost:8080/v1' },
   ];
   assert.deepEqual(detectLoopbackBiliProviders({ listProviders: () => ollamaProviders }), []);
   assert.deepEqual(

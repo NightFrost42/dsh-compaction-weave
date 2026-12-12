@@ -21,6 +21,7 @@ import { ContinuationProgressStore } from '../lib/continuation-progress.js';
 import { StockTransactionAdapter } from '../lib/transaction.js';
 import { safeSessionRequestHeader, safeSessionToolHistory } from '../lib/meter.js';
 import { apply as applyWeavePlugin } from '../lib/index.js';
+import { decorateCompactCommand } from '../lib/command-compact.js';
 
 const results = [];
 async function test(name, fn) {
@@ -141,6 +142,9 @@ await test('zstd-raw-byte-fidelity-and-zero-foreign-files-in-dsh-session-dir', a
     },
   };
 
+  await assert.rejects(createSessionBackup(ws.backupStore, {
+    session, sessions: { flush: async () => false }, logPath: zstdPath,
+  }), { code: 'BILI_BACKUP_FAILED' });
   const created = await createSessionBackup(ws.backupStore, {
     session,
     sessions,
@@ -590,6 +594,20 @@ await test('sqlite-snapshot-backup-creation-reuse-and-structured-restore-refusal
   });
   assert.equal(reused.reused, true);
   assert.equal(reused.backupId, created.backupId);
+
+  assert.equal(ws.backupStore.list(sessionId)[0].snapshotOnly, true);
+  assert.equal(ws.backupStore.summarize(sessionId).items[0].snapshotOnly, true);
+  const command = decorateCompactCommand({ name: 'compact', handler() {} }, {
+    backupStore: ws.backupStore,
+    restoreSessionBackupFor: id => restoreSessionBackup(ws.backupStore, { sessionId: id }),
+  });
+  const run = rawInput => command.handler({ rawInput, agent: { session: fakeSession } });
+  const list = await run('/compact backups');
+  assert.match(list.text, /SQLite.*不支持.*还原/);
+  assert.doesNotMatch(list.text, /可执行 \/compact restore/);
+  const restore = await run('/compact restore');
+  assert.equal(restore.kind, 'error');
+  assert.match(restore.text, /SQLite.*不支持.*还原/);
 
   await assert.rejects(
     restoreSessionBackup(ws.backupStore, {

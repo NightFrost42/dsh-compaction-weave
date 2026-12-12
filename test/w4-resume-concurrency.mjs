@@ -20,7 +20,7 @@ import {
 import { freezeContinuation, readPendingContinuation } from '../lib/continuation-pending.js';
 import { createSessionBackup, summarizeBackups } from '../lib/session-backup.js';
 import { apply as applyRootPlugin, SUMMARY_RPC_PATH } from '../lib/index.js';
-import { apply as applyCompactCommand } from '../lib/command-compact.js';
+import { apply as applyCompactCommand, decorateCompactCommand } from '../lib/command-compact.js';
 
 const results = [];
 async function test(name, fn) {
@@ -395,6 +395,32 @@ function createRpcHarness(root, engine, session) {
 
   return { rpc, runtime, sessionLogPath };
 }
+
+await test('full-fold-reports-resume-instead-of-claiming-new-tail-was-folded', async () => {
+  const f = await createFixture({
+    config: { summaryConcurrency: 1, summaryRetryCount: 0 },
+    groups: 5, groupSize: 55000,
+    streamHandler: async function* (_opts, idx) {
+      if (idx === 1) throw Object.assign(new Error('interrupted'), { code: 'SUMMARY_TIMEOUT' });
+      yield { type: 'text-delta', text: makeValidSummary() };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  });
+  try {
+    await assert.rejects(() => f.engine.compactNow(f.agent, new AbortController().signal));
+    assert.ok(readResumableCompaction(f.engine.sessionState, f.session.id));
+    addUser(f.session, 'Keep this new message outside the saved range.');
+    const tail = f.session.surface.nodes.at(-1);
+    const cmd = decorateCompactCommand({ name: 'compact', handler() {} }, f.engine);
+    const result = await cmd.handler({ rawInput: '/compact --all', agent: f.agent, signal: new AbortController().signal });
+    assert.equal(result.kind, 'success', result.text);
+    assert.ok(f.session.surface.nodes.includes(tail));
+    assert.match(result.text, /断点/);
+    assert.doesNotMatch(result.text, /已折叠尾部保留区/);
+  } finally {
+    await f.dispose();
+  }
+});
 
 // ── 1. Interrupted manual /compact -> auto-resumes in agent/pre-step (even with auto: false)
 await test('w4-01-interrupted-manual-auto-resumes-in-pre-step-with-auto-false', async () => {
@@ -1433,7 +1459,7 @@ await test('continuation-pending-source-changed-explanation-and-orphaned-pending
     const msg = failureExplanation({ code });
     assert.match(msg, /原对话历史完整保留未被破坏/);
     assert.match(msg, /\/compact discard/);
-    assert.match(msg, /\/compact reset/);
+    assert.doesNotMatch(msg, /\/compact reset/);
     assert.match(msg, /放弃/);
   }
 

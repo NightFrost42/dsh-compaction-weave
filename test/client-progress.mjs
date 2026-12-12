@@ -697,6 +697,7 @@ for (const language of ['zh', 'en']) {
     assert.ok(confirmBox);
     assert.equal(h.requests.some(r => r.method === 'bili-migrate'), false);
     assert.match(textOf(confirmBox), /SHA-256/);
+    assert.match(textOf(confirmBox), /SQLite/);
 
     // Cancel closes confirm cleanly without RPC
     h.byAction(tree, 'bili-convert-cancel').props.onClick();
@@ -745,6 +746,30 @@ await test('bili-convert-disabled-during-open-turn-or-active-compaction', async 
   tree = await h.fireNextTimer();
   assert.equal(h.byAction(tree, 'bili-convert').props.disabled, true);
   assert.match(textOf(tree), /当前压缩结束后/);
+  h.unmount();
+});
+
+await test('sqlite-snapshot-keeps-copy-action-and-cannot-arm-restore', async () => {
+  const h = mountProgressCard({
+    language: 'zh',
+    handler: () => ({
+      active: false, phase: 'done', trigger: 'migration', runId: 'sqlite', seq: 1,
+      backup: {
+        count: 2, originalBackupId: 'snapshot', latestBackupId: 'log',
+        items: [
+          { backupId: 'snapshot', snapshotOnly: true, backupPath: '/backup/snapshot' },
+          { backupId: 'log', backupPath: '/backup/log' },
+        ],
+      },
+    }),
+  });
+  h.render({ sessionId: 'sqlite' });
+  const tree = await h.settle();
+  assert.match(textOf(tree), /SQLite.*不支持.*还原/);
+  assert.ok(h.byAction(tree, 'copy-backup-path'));
+  assert.equal(h.byAction(tree, 'backup-restore'), null);
+  find(tree, n => n.props?.['data-backup-select']).props.onChange({ target: { value: 'log' } });
+  assert.ok(h.byAction(h.render(), 'backup-restore'));
   h.unmount();
 });
 
@@ -1831,6 +1856,25 @@ for (const language of ['zh', 'en']) {
     hFailClip.unmount();
   });
 
+  await test(`${language}-failed-settings-load-disables-override-clears-until-reload`, async () => {
+    let attempts = 0;
+    const h = await mountSettingsSection({
+      language,
+      initialConfig: { windowFallback: 90000, cachePreservePrefix: false },
+      rpcHandler: ({ method }) => {
+        if (method === 'get' && ++attempts === 1) {
+          return { status: 503, text: async () => JSON.stringify({ ok: false, error: { message: 'busy' } }) };
+        }
+      },
+    });
+    const clearIds = ['weave-cache-preserve-prefix-clear', 'weave-window-clear-overrides'];
+    for (const id of clearIds) assert.equal(h.field(id).props.disabled, true);
+    await h.click('reloadSettings');
+    assert.equal(h.field('weave-window-fallback').props.value, '90000');
+    assert.equal(h.field('weave-cache-preserve-prefix').props.value, 'false');
+    for (const id of clearIds) assert.equal(h.field(id).props.disabled, false);
+  });
+
   await test(`${language}-settings-concurrency-reasoning-effort-and-per-field-validation`, async () => {
     const h = await mountSettingsSection({ language });
 
@@ -2055,6 +2099,51 @@ await test('p2-4-progress-card-messageParams-node-fallback-and-stream-timing', a
   assert.match(txt, /首字 1\.2s/);
   assert.match(txt, /静默 5\.5s/);
   h.unmount();
+});
+
+await test('migration-receipt-dismiss-stays-hidden-after-clearing-local-receipt', async () => {
+  let migrated = false;
+  const h = mountProgressCard({
+    handler: ({ method }) => {
+      if (method === 'bili-migrate') {
+        migrated = true;
+        return { accepted: true, completed: true, backupId: 'snapshot' };
+      }
+      if (!migrated) return { bili: { detected: true, canConvert: true } };
+      return {
+        phase: 'done', trigger: 'migration',
+        backup: {
+          count: 2, originalBackupId: 'original', latestBackupId: 'snapshot',
+          items: [{ backupId: 'original' }, { backupId: 'snapshot' }],
+        },
+      };
+    },
+  });
+  h.render({ sessionId: 'migrated' });
+  h.byAction(await h.settle(), 'bili-convert').props.onClick();
+  h.byAction(h.render(), 'bili-convert-confirm').props.onClick();
+  h.byAction(await h.settle(), 'dismiss-backup').props.onClick();
+  assert.equal(h.byAction(h.render(), 'backup-restore'), null);
+  assert.equal(h.byAction(await h.fireNextTimer(), 'backup-restore'), null);
+  h.unmount();
+});
+
+await test('slow-nudge-enable-shows-rpc-error-without-replaying-progress', async () => {
+  for (const language of ['zh', 'en']) {
+    const h = mountProgressCard({
+      language,
+      handler: ({ method }) => method === 'set'
+        ? { __error: { message: 'write failed' } }
+        : { phase: 'done', sessionMemory: { mode: 'off' }, slowCompactionNudge: { elapsedMs: 14000 } },
+    });
+    h.render({ sessionId: 'slow' });
+    h.byAction(await h.settle(), 'enable-session-memory-jit').props.onClick();
+    assert.equal(find(h.render(), n => n.props?.role === 'progressbar'), null);
+    const tree = await h.settle();
+    assert.match(textOf(tree), language === 'zh' ? /预热失败：write failed/ : /pre-warm: write failed/);
+    assert.equal(h.byAction(tree, 'enable-session-memory-jit').props.disabled, false);
+    h.unmount();
+  }
 });
 
 await test('w002-backup-dismiss-persists-across-session-switch-remount-and-reopens-on-new-backup', async () => {

@@ -44,9 +44,56 @@ await test('caller-abort-cancels-hung-beforeRequest-without-calling-stream',asyn
  await assert.rejects(summarizeWithChain(f.args),e=>e.code==='ABORTED');
  assert.equal(f.calls.length,0);
 });
+await test('caller abort cancels an unresponsive image capability probe before dispatch', async () => {
+  const f = fixture(async function* () { throw new Error('unexpected stream'); });
+  const controller = new AbortController();
+  const reason = new Error('cancelled image capability probe');
+  let probeSignal;
+  f.args.signal = controller.signal;
+  f.args.input = { messages: [{ role: 'user', content: [{ type: 'image', attachment: { bytes: 16 } }] }] };
+  f.args.ctx.llm.resolveModelInfo = (provider, model, signal) => {
+    probeSignal = signal;
+    queueMicrotask(() => controller.abort(reason));
+    return new Promise(() => {}); // Adapter ignores the signal.
+  };
+  let timer;
+  try {
+    const watchdog = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('image probe ignored cancellation')), 1000);
+    });
+    await assert.rejects(Promise.race([summarizeWithChain(f.args), watchdog]), (error) => error === reason);
+    assert.equal(probeSignal.aborted, true);
+    assert.equal(f.calls.length, 0);
+  } finally {
+    clearTimeout(timer);
+  }
+});
 await test('successful-stream-remains-unchanged',async()=>{const f=fixture(async function*(){yield {type:'text-delta',text:'Complete summary.'};yield {type:'finish',kind:'stop'};});const result=await summarizeWithChain(f.args);assert.equal(result.rawText,'Complete summary.');assert.equal(f.calls.length,1);});
 await test('actual-hard-deadline-captures-counts-without-text-and-no-fallback',async()=>{let returned=0;const f=fixture(()=>({[Symbol.asyncIterator](){let n=0;return {next(){n++;if(n===1)return Promise.resolve({done:false,value:{type:'reasoning-delta',text:'SECRET_REASONING'}});if(n===2)return Promise.resolve({done:false,value:{type:'text-delta',text:'SECRET_DRAFT'}});return new Promise(()=>{});},return(){returned++;return Promise.resolve({done:true});}};}}));f.args.options.timeoutMs=5000;const started=performance.now();let error;try{await summarizeWithChain(f.args);}catch(e){error=e;}assert.equal(error?.code,'SUMMARY_TIMEOUT');assert.equal(error.timeoutMs,5000);assert.equal(error.diagnostics.chunks,2);assert.ok(error.diagnostics.reasoningChars>0);assert.match(error.message,/textChars=/);assert.doesNotMatch(JSON.stringify(error)+error.message,/SECRET_/);assert.equal(f.calls.length,1);assert.equal(returned,1);assert.ok(f.calls[0].signal.aborted);const elapsed=performance.now()-started;assert.ok(elapsed>=4900&&elapsed<12000,`monotonic deadline elapsed ${elapsed}ms`);});
 await test('deduplication-does-not-fabricate-a-backup',()=>{const agent={session:{requestHeader:()=>({config:{provider:'shep',model:'m'}})},options:{provider:'shep',model:'m'}};assert.equal(resolveSummaryTargets({config:{summarizationProvider:'shep',summarizationModel:'m'},agent}).targets.length,1);});
+await test('configured Claude route keeps live or durable controls after deduplication', async () => {
+  const current = { provider: 'anthropic', model: 'claude', reasoningEffort: 'max' };
+  const stale = { provider: 'old', model: 'other', reasoningEffort: 'medium' };
+  const config = { summarizationProvider: current.provider, summarizationModel: current.model };
+  for (const modelSelection of [current, undefined]) {
+    const f = fixture(async function* () {
+      yield { type: 'text-delta', text: 'Complete summary.' };
+      yield { type: 'finish', kind: 'stop' };
+    });
+    f.args.agent.options = stale;
+    f.args.agent.session.requestHeader = () => ({ config: modelSelection ? stale : current });
+    f.args.chain = resolveSummaryTargets({ config, agent: f.args.agent, modelSelection });
+    f.args.options.singleTarget = true;
+    f.args.options.reasoningEffortPolicy = 'auto';
+    assert.equal(f.args.chain.targets.length, 2);
+    assert.equal(f.args.chain.source, 'config');
+    await summarizeWithChain(f.args);
+    assert.equal(f.calls[0].reasoningEffort, 'max');
+    f.args.options.primary = { ...current, reasoningEffort: 'high' };
+    await summarizeWithChain(f.args);
+    assert.equal(f.calls[1].reasoningEffort, 'high');
+  }
+});
 await test('timeout-text-is-specific-and-bounded',()=>{const text=summaryTimeoutText(timeout());assert.match(text,/摘要请求超时（180 秒）/);assert.match(text,/原上下文仍保留/);assert.match(text,/手动/);});
 await test('cause-wrapped-timeout-is-recognized',()=>{assert.equal(summaryTimeoutInfo(Object.assign(new Error('capacity'),{code:'COMPACTION_CAPACITY_BLOCKED',cause:timeout()})).timeoutMs,180000);});
 await test('legacy-all-timeout-aggregate-is-recognized',()=>{assert.equal(summaryTimeoutInfo({code:'SUMMARY_ALL_FAILED',failures:[timeout()]}).timeoutMs,180000);});

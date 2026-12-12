@@ -3813,6 +3813,37 @@ await test('8c05d59-audit-remediation-all-p0-p1-p2-guards', async () => {
   }
 });
 
+await test('parallel-fold-stops-when-the-fold-alone-crosses-the-target', async () => {
+  for (const [stopBelowTokens, shouldStop] of [[98000, true], [92000, false], [null, false]]) {
+    const session = { surface: { nodes: [10, 1, 2] } };
+    const state = { remaining: [1, 2], currentBatchCps: [10], currentWaveCount: 0, committedCount: 0, stoppedEarly: false };
+    const earlyStopController = new AbortController();
+    await handleConcurrentSliceReady({
+      _getBudgetSpec: () => null,
+      async _compactRegionCore() {
+        session.surface.nodes = [10, 11, 2];
+        return { replacementSeq: 11 };
+      },
+      async _tryHierarchicalFold() {
+        session.surface.nodes = [12, 2];
+        return { replacementSeq: 12 };
+      },
+      _measure: async () => ({ totalTokens: session.surface.nodes.includes(12) ? 92000 : 102000 }),
+      _lastTotal: new WeakMap(),
+      _trackUpdate() {},
+      _computeCompressionProgress: () => ({}),
+    }, {
+      session, state, earlyStopController, stopBelowTokens,
+      spec: { start: 1, end: 1 }, results: [], foldResults: [],
+      sliceSpecsLength: 2, chunkBase: 0, totalChunks: 2, effectiveFoldThreshold: 2, maxWaves: 1,
+    });
+    assert.deepEqual(state.currentBatchCps, [12]);
+    assert.deepEqual(state.remaining, [2]);
+    assert.equal(state.stoppedEarly, shouldStop);
+    assert.equal(earlyStopController.signal.aborted, shouldStop);
+  }
+});
+
 await test('1da260d-audit-remediation-all-6-p1-and-3-p2-guards', async () => {
   const root = await mkdtemp(join(TEST_BASE, 'weave-1da260d-fixes-'));
   const priorHome = process.env.DSH_HOME;

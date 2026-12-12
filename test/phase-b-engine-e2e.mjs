@@ -697,9 +697,17 @@ await test('microcompact-tier3-gates-minTokens-idleFullSummaryEnabled-and-fallba
       hotToolChars: 500,
       proseChars: 16000,
     });
+    const hooks = [];
+    fFallback.engine.hookBus = {
+      serial(name, payload) { hooks.push([name, payload.trigger, payload.manual]); },
+    };
     const { enteredMain } = await fFallback.runPreStep([seeded.newInput]);
     assert.equal(enteredMain, true);
     assert.equal(fFallback.llmCalls.length, 1, 'insufficient microcompact reduction must fall back to Tier 3 idle LLM summary');
+    assert.deepEqual(hooks, [
+      ['weave/pre-compact', 'idle', false],
+      ['weave/post-compact', 'idle', false],
+    ]);
     assert.ok(
       fFallback.session.surface.nodes.some(
         (seq) => fFallback.session.deriveEventMessage(fFallback.session.eventAt(seq))?.source?.kind === 'compact-checkpoint',

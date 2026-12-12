@@ -450,6 +450,16 @@ await test('disk-liveness-workspace-roots-changes-traversal-tags-and-truncation'
     const roots = resolveSessionWorkspaceRoots(session);
     assert.equal(roots.length, 2);
 
+    const readBeforeCd = { seq: 0, type: 'tool/call', data: { name: 'read', arguments: { path: 'src/keep.js' } } };
+    const beforeCd = { ...session, eventAt: seq => seq === 0 ? readBeforeCd : events[seq] };
+    for (const archivedFiles of [[], ['src/keep.js']]) {
+      const historical = probeDiskLiveness({
+        session: beforeCd, shadowedSeqs: [0], archivedFiles, summaryText: 'Checked `src/keep.js`.',
+      });
+      assert.deepEqual(historical.missing, ['src/keep.js']);
+      assert.deepEqual(historical.existing, []);
+    }
+
     const summaryText = [
       `Checked \`src/keep.js\`, \`src/edited.js\`, \`src/gone.js\`, and ${unchangedWs1} plus ${deletedWs1}.`,
       `Ignored traversal \`../outside-dir/secret-outside.txt\`, \`src/../../outside-dir/missing-outside.txt\`, and ${outsideExisting} and ${outsideMissing}.`,

@@ -7,6 +7,32 @@ import {WeaveCompactionEngine} from '../lib/engine.js';
 const results=[];async function test(name,fn){try{await fn();results.push({name,pass:true});}catch(error){results.push({name,pass:false,error:error.message,stack:error.stack});}}
 const err=(code,extras={})=>Object.assign(new Error(code),{code,...extras});
 const timeout=()=>err('SUMMARY_TIMEOUT',{timeoutMs:5000});
+for (const [code, message] of [
+  ['STREAM_CLOSED', 'DeepSeek Messages stream ended before message_stop'],
+  ['EMPTY_RESPONSE', 'DeepSeek Messages returned no content'],
+]) await test(code+'-respects-retry-budget-and-keeps-prefix', async () => {
+  for (const retryCount of [0, 1]) {
+    const f = fixture(() => '', { retryCount, singleTarget: true });
+    f.args.ctx.llm.stream = async function* (opts) {
+      f.calls.push(opts);
+      if (f.calls.length === 1) {
+        if (code === 'STREAM_CLOSED') yield { type: 'text-delta', text: 'discard partial' };
+        yield { type: 'finish', reason: { kind: 'error', failure: { code, message } } };
+        return;
+      }
+      yield { type: 'text-delta', text: 'accepted' };
+      yield { type: 'finish', kind: 'stop' };
+    };
+    if (retryCount === 0) {
+      await assert.rejects(summarizeWithChain(f.args));
+    } else {
+      assert.equal((await summarizeWithChain(f.args)).rawText, 'accepted');
+      assert.deepEqual(f.calls[0].messages, f.calls[1].messages);
+    }
+    assert.equal(f.calls.length, retryCount + 1);
+  }
+  assert.equal(retryableSummaryError(err(code, { httpStatus: 402 })), false);
+});
 function fixture(respond,options={}){
  const calls=[];const args={ctx:{llm:{async *stream(o){calls.push(o);const r=respond(calls.length,o);if(r instanceof Error)throw r;if(r==='partial-reset'){yield {type:'text-delta',text:'REJECTED_PARTIAL'};throw err('ECONNRESET');}yield {type:'text-delta',text:r};yield {type:'usage',usage:{inputTokens:12,outputTokens:3}};yield {type:'finish',kind:'stop'};}}},agent:{session:{id:'retry-fixture'}},input:{messages:[{role:'user',content:[{type:'text',text:'Stable source. Never change production data.'}]}]},chain:{targets:[{provider:'fixture',model:'test'}]},options:{maxTokens:1024,timeoutMs:5000,language:'en',retryDelayMs:0,...options},signal:new AbortController().signal};return {args,calls};
 }

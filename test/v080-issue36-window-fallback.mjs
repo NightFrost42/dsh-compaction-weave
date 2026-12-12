@@ -103,9 +103,10 @@ function makeSessionHarness(root, { provider = 'p', model = 'm', resolveModelInf
     return { nodes, totalTokens: nodes.reduce((a, b) => a + b.tokens, 0) };
   };
 
+  let preStep;
   const engine = new WeaveCompactionEngine(
     {
-      on() {},
+      on(event, fn) { if (event === 'agent/pre-step') preStep = fn; },
       provide() {},
       logger: {
         info: (m) => logs.push({ level: 'info', msg: String(m) }),
@@ -132,7 +133,7 @@ function makeSessionHarness(root, { provider = 'p', model = 'm', resolveModelInf
   );
   engine.historyToolsAvailable = true;
   const agent = { session, options: { provider, model, maxTokens: 4096 }, runMaintenance: (fn) => fn(new AbortController().signal) };
-  return { engine, session, agent, add, measure, logs };
+  return { engine, session, agent, add, measure, logs, preStep };
 }
 
 // ── 1. windowProviderMap Key Sanitization & Slash-Safe Lookup ────────────────
@@ -258,6 +259,118 @@ await test('lockWindow-and-summary-capacity-tier-priority-and-conservative-min',
   assert.equal(capWildcard.targets[0].window, 1_000_000);
   assert.equal(capWildcard.targets[0].source, 'target-metadata/config');
   assert.equal(capWildcard.windowLookupFailure, undefined);
+});
+
+for (const [key, cap, headerMax] of [
+  ['p/m', 196608], ['p/m', 200000], ['p/m', 196608, 256000], ['p/*', 200000],
+]) {
+  await test(`mapped-reserve-${key}-${cap}-${headerMax ? 'header' : 'default'}-survives-reopen`, async () => {
+    const root = await mkdtemp(join(testBaseRoot, 'weave-mapped-reserve-'));
+    const budget = cap - Math.floor(cap / 4);
+    const open = () => {
+      const h = makeSessionHarness(root, {
+        resolveModelInfo: async () => ({ contextWindow: 1048576, defaultMaxTokens: headerMax ? 8192 : 256000 }),
+        extraConfig: { windowProviderMap: { [key]: cap }, manualRetainTokens: 0 },
+      });
+      h.session.requestHeader = () => ({ config: { provider: 'p', model: 'm', maxTokens: headerMax } });
+      return h;
+    };
+    let h = open();
+    try {
+      const id = h.session.id;
+      for (const reopened of [false, true]) {
+        if (reopened) {
+          h.engine.dispose();
+          resetWindowCache();
+          h = open();
+          h.session.id = id;
+          assert.equal(h.engine.sessionState.read(id).window.byRoute['p/m'].safetyWindow, cap);
+        }
+        await h.engine._preStepCache.run({ measures: new Map(), specs: new Map() }, async () => {
+          const resolve = (budgetOnly) => h.engine._resolveSpec(h.agent, h.measure(), undefined, { budgetOnly });
+          if (reopened) assert.equal((await resolve(true)).messageBudgetTokens, budget);
+          const spec = await resolve(false);
+          assert.equal(spec.windowSource, reopened ? 'locked' : key === 'p/*' ? 'adapter' : 'config');
+          assert.equal(spec.messageBudgetTokens, budget);
+          assert.equal(spec.thresholdTokens, budget - 33000);
+          assert.equal((await resolve(true)).messageBudgetTokens, budget);
+          assert.equal(await resolve(false), spec);
+        });
+        assert.equal(h.logs.filter(l => l.level === 'info' && l.msg.includes('reservedCompletionTokens')).length, 1);
+      }
+      const input = { id: randomUUID(), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Hello' }] };
+      const entered = await h.preStep({ agent: h.agent, signal: new AbortController().signal, messages: [input] }, async () => true);
+      assert.equal(entered, true);
+      h.add('system', 'System prompt.');
+      h.add('user', 'Preserve invariants.');
+      h.add('assistant', 'Detailed analysis block. '.repeat(400));
+      h.add('user', 'Tail check.');
+      h.session.append('turn/end', { turn: 1 });
+      const cmd = decorateCompactCommand({ name: 'compact', async handler(inv) {
+        const result = await h.engine.compactNow(inv.agent, inv.signal, inv.commandId);
+        assert.ok(result?.shadowedSeqs?.length);
+        return { kind: 'success', text: 'Compaction completed.' };
+      } }, h.engine);
+      const receipt = await cmd.handler({ rawInput: '/compact', agent: h.agent, signal: new AbortController().signal, commandId: 'cmd-cap' });
+      assert.equal(receipt.kind, 'success', receipt.text);
+      assert.ok(h.session.surface.replaceGeneration > 0);
+      assert.equal(h.session.requestHeader().config.maxTokens, headerMax);
+      assert.equal(h.logs.filter(l => l.level === 'info' && l.msg.includes('reservedCompletionTokens')).length, 1);
+    } finally {
+      h.engine.dispose();
+      resetWindowCache();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}
+
+await test('mapped-reserve-never-hides-unknown-or-impossible-physical-budgets', async () => {
+  const root = await mkdtemp(join(testBaseRoot, 'weave-invalid-reserve-'));
+  try {
+    for (const [contextWindow, defaultMaxTokens, cap] of [
+      [4096, 8192], [4096, 8192, 2048], [256000, 256000, 196608],
+      [undefined, 256000], [undefined, 256000, 196608],
+    ]) {
+      const h = makeSessionHarness(root, {
+        resolveModelInfo: async () => ({ contextWindow, defaultMaxTokens }),
+        extraConfig: { windowFallback: 196608, windowProviderMap: cap ? { 'p/m': cap } : {} },
+      });
+      h.session.requestHeader = () => ({ config: { provider: 'p', model: 'm' } });
+      await assert.rejects(h.engine._resolveSpec(h.agent, null), {
+        code: 'COMPACTION_INVALID_BUDGET', reservedCompletionTokens: defaultMaxTokens,
+      });
+      await assert.rejects(h.engine._resolveSpec(h.agent, null, undefined, { budgetOnly: true }), {
+        code: 'COMPACTION_REQUEST_BUDGET_EXCEEDED',
+      });
+      h.engine.dispose();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+await test('unmapped-reserves-are-unchanged-and-mapped-reserves-must-exceed-half', async () => {
+  const root = await mkdtemp(join(testBaseRoot, 'weave-reserve-baseline-'));
+  try {
+    for (const [contextWindow, defaultMaxTokens, budget, threshold, cap] of [
+      [128000, 8192, 119808, 86808], [200000, 8192, 191808, 158808],
+      [1048576, 8192, 1040384, 838860], [1048576, 256000, 792576, 759576],
+      [1048576, 100000, 100000, 67000, 200000], [1048576, 100001, 150000, 117000, 200000],
+      [200000, 120000, 80000, 56500, 200000],
+    ]) {
+      const h = makeSessionHarness(root, {
+        resolveModelInfo: async () => ({ contextWindow, defaultMaxTokens }),
+        extraConfig: { windowProviderMap: cap ? { 'p/m': cap } : {} },
+      });
+      h.session.requestHeader = () => ({ config: { provider: 'p', model: 'm' } });
+      const spec = await h.engine._resolveSpec(h.agent, null);
+      assert.equal(spec.messageBudgetTokens, budget);
+      assert.equal(spec.thresholdTokens, threshold);
+      h.engine.dispose();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 // ── 3. missing-window First-Class Status, Zero-Noise on Match & Guidance Text ─

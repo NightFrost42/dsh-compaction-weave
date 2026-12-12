@@ -16,7 +16,7 @@ import {
 import { resolveConfig } from '../lib/config.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
 import { CompactionArchive, HISTORY_SNAPSHOT_WARNING, HISTORY_TOOLS } from '../lib/history.js';
-import { boundMemoryQuotes, selectMemoryMessages } from '../lib/memory-policy.js';
+import { boundMemoryQuotes, memoryPolicyInstruction, selectMemoryMessages } from '../lib/memory-policy.js';
 import { planMicrocompact } from '../lib/microcompact.js';
 import { buildCompactionInstruction, buildCompactionRepairBlock } from '../lib/prompt.js';
 import { EN_V2_SECTION_TITLES } from '../lib/validate.js';
@@ -93,6 +93,43 @@ function validSummaryEn(extra = 'Recorded state.', userBody = '[filled by engine
 }
 
 // ── M1: history_read batch seqs, throughput caps & full:true guard, history_search ─
+
+await test('automatic summary language ignores the appended English policy without dropping it', () => {
+  const policy = memoryPolicyInstruction({ active: [], decisions: [] });
+  const messages = ['请继续检查这个错误并修好它。', policy].map(text => ({ role: 'user', content: [{ type: 'text', text }] }));
+  const request = buildSummaryRequest({ messages }, { language: 'auto' });
+  assert.equal(request.language, 'zh');
+  assert.ok(JSON.stringify(request.messages).includes('Working-memory policy:'));
+  assert.equal(buildSummaryRequest({ messages }, { language: 'en' }).language, 'en');
+});
+
+await test('history_read retries transient misses in the same turn, then deduplicates successful reads', async () => {
+  const entries = [1, 2].map(seq => ({ seq, type: 'user/message', text: 'restored text' }));
+  const exec = { session: { id: 'retry', surface: { replaceGeneration: 1 }, events: [{ seq: 1, type: 'user/message' }] } };
+  for (const args of [{ seqs: [1, 2] }, { seq: 1 }, { compactionId: 'id', seqs: [1, 2] }, { compactionId: 'id', seq: 1 }]) {
+    const tracker = createTurnRecallTracker();
+    let broken = true;
+    const store = {
+      readSpan: async () => broken ? { ok: false, reason: 'unreadable', entries: [] } : { ok: true, entries },
+      findSpanBySeq: async () => broken
+        ? { found: false, unreadable: [{ compactionId: 'id', reason: 'unreadable' }] }
+        : { found: true, compactionId: 'id', result: { ok: true, entries } },
+    };
+    const read = () => runTool('history_read', store, args, exec, tracker);
+    assert.match(await read(), /⚠|unreadable/);
+    broken = false;
+    assert.match(await read(), /restored text/);
+    assert.match(await read(), /Already retrieved/);
+  }
+});
+
+await test('history_read pattern shows the matching text in a long single line', async () => {
+  const entries = [{ seq: 1, text: '😀'.repeat(6000) + 'build FAILED here' + 'a'.repeat(6000) }];
+  const text = await runTool('history_read', { readSpan: async () => ({ ok: true, entries }) },
+    { compactionId: 'long', seq: 1, pattern: 'failed' }, { session: { id: 'log' } });
+  assert.match(text, /L1\*: .*build FAILED here/);
+  assert.ok(!/[\uD800-\uDFFF]/u.test(text));
+});
 
 await test('m1-history-read-batch-seqs-and-cross-span-cache', async () => {
   const root = await mkdtemp(join(baseRoot, 'weave-v071-m1-batch-'));
@@ -274,13 +311,19 @@ await test('m1-history-read-throughput-caps-and-full-true-guard', async () => {
 
     // Non-raw limit defaults to 12 and caps at 40; RAW_CHAR_BUDGET=24000 triggers early stop + nextOffset
     const pageDefault = await runTool('history_read', archive, { compactionId: 'cmp-cap', limit: 200 }, { session: { id: sid } });
-    assert.match(pageDefault, /# cmp-cap \(entries 1-40 of 52\)/);
+    assert.match(pageDefault, /# cmp-cap \(entries 1-13 of 52\)/);
+    const small = { readSpan: async () => ({ ok: true, entries: entries.map(({ seq }) => ({ seq, text: 'short' })) }) };
+    assert.match(await runTool('history_read', small, { compactionId: 'cmp-cap', limit: 200 }, { session: { id: sid } }),
+      /# cmp-cap \(entries 1-40 of 52\)/);
     assert.ok(pageDefault.length <= 26500, `page must stop near 24000 RAW_CHAR_BUDGET, got ${pageDefault.length}`);
     assert.match(pageDefault, /Next page: offset=13/);
 
     // raw=true caps limit at RAW_PAGE_LIMIT=10
     const rawPage = await runTool('history_read', archive, { compactionId: 'cmp-cap', raw: true, limit: 50 }, { session: { id: sid } });
-    assert.match(rawPage, /# cmp-cap \(entries 1-10 of 52\) \[raw\]/);
+    assert.match(rawPage, /# cmp-cap \(entries 1-6 of 52\) \[raw\]/);
+    assert.match(rawPage, /Next page: offset=6/);
+    assert.match(await runTool('history_read', small, { compactionId: 'cmp-cap', raw: true, limit: 50 }, { session: { id: sid } }),
+      /# cmp-cap \(entries 1-10 of 52\) \[raw\]/);
     assert.ok(rawPage.length <= 26500);
 
     // onlySeq + full=true with huge reasoning block returns bounded head+tail preview instead of dumping 80k+
@@ -516,6 +559,7 @@ await test('m3-retry-places-repair-feedback-in-trailing-content-block', () => {
   assert.equal(tail3.content[0].text, tail1.content[0].text, 'Attempt 3 content[0] must be byte-identical to Attempt 1');
   assert.match(tail2.content[1].text, /previous attempt/i);
   assert.match(tail3.content[1].text, /SIZE BUDGET CONSTRAINT/);
+  assert.match(tail3.content[1].text, /Keep all three slot blocks in order\. Omit Section 4/);
 
   // Direct buildCompactionInstruction default compatibility preserved
   const inlineDirect = buildCompactionInstruction('en', {

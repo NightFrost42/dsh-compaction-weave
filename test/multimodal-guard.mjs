@@ -796,6 +796,16 @@ await test('2a-hysteresis-batch-offload-session-memory-contentGeneration-and-cal
     assert.equal(secondPass, null, 'hysteresis must not evict on every turn below high watermark');
     assert.equal(f.events.filter((e) => e.type === 'image/offload').length, 1);
 
+    // Configured count thresholds below the default hot set must still take effect.
+    for (const [limit, remaining] of [[1, 1], [2, 1], [6, 5], [7, 6]]) {
+      const plan = planVisibleImageOffload(f.session, { maxVisibleImages: limit, maxVisibleAttachmentBytes: 0 });
+      assert.equal(plan.reason, 'visible_count');
+      assert.equal(plan.remainingCount, remaining);
+      assert.equal(plan.offloadCount, 7 - remaining);
+      assert.ok(!plan.targets.some(t => t.seq === f.session.surface.nodes.at(-1)));
+    }
+    assert.equal(planVisibleImageOffload(f.session, { maxVisibleImages: 0, maxVisibleAttachmentBytes: 0 }), null);
+
     // Test byte-trigger hysteresis too: newest 3 images = 400KB + 400KB + 200KB = 1,024,000 B <= 1 MiB low watermark
     f.engine.config = resolveConfig({
       archiveDir: join(root, 'archive'),

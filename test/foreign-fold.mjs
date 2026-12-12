@@ -303,6 +303,16 @@ await test('tyan-billion-context-dsh-and-v3-to-v4-plugin-acp-block-and-post-migr
     assert.equal(after.detected, false, `must clear detected after migration for ${eventType}`);
     assert.equal(after.canConvert, false);
     assert.equal(after.variant, null);
+
+    const foldedSeq = f.addUser('Later summary', { kind: 'compact-checkpoint', compactionId: 'weave-002' }, false);
+    f.events[foldedSeq].surfaceOp = { op: 'replace', startSeq: migratedSeq, endSeq: migratedSeq };
+    f.events[foldedSeq].sourceEventSeqs = [migratedSeq];
+    f.surface.nodes = [f.surface.nodes[0], foldedSeq];
+    f.surface.replaceGeneration += 1;
+    assert.equal(detectBiliSession(f.session).detected, false, 'refolding must not reactivate a migrated block');
+
+    f.pushRaw({ type: eventType, data: { blockId: 'b2' }, ignorable: true }, false);
+    assert.equal(detectBiliSession(f.session).detected, true, 'a new block still requires migration');
   }
 });
 

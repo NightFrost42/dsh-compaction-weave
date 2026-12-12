@@ -770,6 +770,46 @@ await test('sessionMemoryMaxBytes-rejects-oversized-payload-without-writing', as
   }
 });
 
+await test('oversized-backoff-allows-retry-only-after-raising-the-storage-limit', async () => {
+  const root = await createTempRoot('weave-sm-oversized-backoff-');
+  try {
+    const fx = makeFakeEngine(root, {
+      streamHandler: async function* () {
+        yield { type: 'text-delta', text: makeSummary('Detail. '.repeat(600)) };
+        yield { type: 'finish', kind: 'stop' };
+      },
+    });
+    const manager = new SessionMemoryManager(fx.engine);
+    const s = makeSession();
+    s.addSystem('Sys.');
+    s.addUser('Keep API stable.');
+    s.addAssistant('Work. '.repeat(3000));
+    s.addUser('Tail.');
+    const schedule = (sessionMemoryMaxBytes) => manager.maybeSchedule({
+      session: s.session,
+      policy: { sessionMemoryEnabled: true, sessionMemoryMinTokens: 300, sessionMemoryCooldownMs: 0, retainTokens: 1, sessionMemoryMaxBytes },
+    });
+
+    for (let i = 0; i < 2; i++) {
+      const attempt = await schedule(4096);
+      assert.equal(attempt.scheduled, true);
+      assert.equal((await attempt.promise).reason, 'oversized');
+    }
+    for (const limit of [4096, 2048]) {
+      assert.deepEqual(await schedule(limit), { scheduled: false, reason: 'oversized-backoff' });
+    }
+    assert.equal(fx.calls.length, 2);
+    const retry = await schedule(8192);
+    assert.equal(retry.scheduled, true);
+    assert.equal((await retry.promise).ok, true);
+    const status = manager.status(s.session.id);
+    assert.equal(status.ready, true);
+    assert.equal(status.callsUsed, 3);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 // ── 7. withExtraReferenceSourceKinds Isolation & Provenance Defense ───────────
 
 await test('extraReferenceSourceKinds-isolation-in-turns-preserved-and-audit', async () => {

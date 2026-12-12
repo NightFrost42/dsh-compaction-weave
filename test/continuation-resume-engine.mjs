@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import {decorateCompactCommand} from '../lib/command-compact.js';
+import {clearResumableCompaction} from '../lib/state.js';
 import fs from 'node:fs';import {syncBuiltinESMExports} from 'node:module';
 import {mkdtemp,readFile,readdir} from 'node:fs/promises';import {join} from 'node:path';import {tmpdir} from 'node:os';import {randomUUID} from 'node:crypto';
 import {WeaveCompactionEngine} from '../lib/engine.js';import {resolveConfig} from '../lib/config.js';import {approxTokens,blocksToText} from '../lib/meter.js';
@@ -20,6 +22,17 @@ async function fixture(extra={},response=NOTES){
 }
 const interrupted=()=>fixture({},(o,n)=>n===3?Object.assign(new Error('controlled transport failure'),{code:'ECONNRESET'}):NOTES);
 const pending=f=>f.engine.sessionState.read(f.session.id).continuationPending;
+await test('full-fold-reports-paid-continuation-even-without-a-resumable-job',async()=>{
+ const f=await interrupted();await assert.rejects(f.run());
+ clearResumableCompaction(f.engine.sessionState,f.session.id);
+ const tail=f.add('TAIL AFTER FAILURE');
+ const cmd=decorateCompactCommand({name:'compact',handler(){}},f.engine);
+ const result=await cmd.handler({rawInput:'/compact --all',agent:f.agent,signal:new AbortController().signal});
+ assert.equal(result.kind,'success',result.text);
+ assert.ok(f.surface.nodes.includes(tail.seq));
+ assert.match(result.text,/断点/);
+ assert.doesNotMatch(result.text,/已完成全量/);
+});
 const resumeAuto=async(f,engine=f.engine)=>{f.session.append('turn/start',{turn:99});try{return await engine.compactIfNeeded(f.agent,'pressure',new AbortController().signal);}finally{f.session.append('turn/end',{turn:99,reason:{kind:'completed'}});}};
 await test('append-tail-resumes-before-threshold-without-restarting-pages',async()=>{
  const f=await interrupted();await assert.rejects(f.run());const saved=structuredClone(pending(f)),before=f.calls.length;const tail=f.add('NEW TAIL AFTER FAILURE');

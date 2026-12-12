@@ -146,6 +146,19 @@ await test('large-input-512kib-caps-scan-at-256kib-and-stays-fast', () => {
   assert.ok(elapsedHit < 150, `diagnostic scan too slow: ${elapsedHit.toFixed(1)}ms`);
 });
 
+await test('dense-test-tail-keeps-final-failure-and-exit-code', () => {
+  const prefix = 'TAP version 13\nok 1 - setup\n' + 'x'.repeat(LARGE_PREVIEW_INPUT_BYTES) + '\n';
+  const tail = 'ok 2 - sample\n'.repeat(450) + 'not ok 452 - final case\n# fail 1\n[exit code: 1]';
+  for (const ending of ['', '\r\n']) {
+    const preview = buildToolPreview(prefix + tail + ending, { headChars: 300, tailChars: 300 });
+    assert.equal(preview?.kind, 'test-output');
+    assert.ok(preview.middle.includes('FAILED'));
+    assert.ok(preview.middle.includes('not ok 452 - final case'));
+    assert.ok(preview.middle.includes('[exit code: 1]'));
+    assert.ok(preview.keptChars <= 600);
+  }
+});
+
 await test('code-skeleton-allowlist-line-numbers-and-fail-open', () => {
   const numberedTs = [
     '   1 | import { createHash } from "node:crypto";',

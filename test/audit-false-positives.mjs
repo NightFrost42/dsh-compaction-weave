@@ -160,6 +160,40 @@ test('distinct-unit-multi-number-bullets-pass-while-same-family-conflicts-fail',
   }
 });
 
+test('later-sentence-in-one-message-revises-only-earlier-settings', () => {
+  for (const [stale, current, reason] of [
+    ['cache=true.', 'cache=false.', 'polarity'],
+    ['Use --cache.', 'Use --no-cache.', 'polarity'],
+    ['timeout=30s.', 'timeout=60s.', 'value'],
+  ]) {
+    const userMessages = [{ seq: 9, text: stale + ' ' + current }];
+    const good = auditCompaction({ userMessages, summaryText: current });
+    assert.equal(good.checked, 1);
+    assert.deepEqual(good.lost, []);
+    const bad = auditCompaction({ userMessages, summaryText: stale });
+    assert.equal(bad.lost[0]?.reason, reason);
+    assert.equal(bad.lost[0]?.seq, 9);
+    assert.equal(bad.lost[0]?.line.trim(), current);
+  }
+});
+
+test('additional-explicit-assignments-detect-conflicts-without-tightening-coverage', () => {
+  const audit = (source, summaryText) => auditCompaction({
+    userMessages: [{ seq: 1, text: source }], summaryText, includeAllConflicts: true,
+  });
+  const source = 'timeout=30s, retries=3, delay=200ms.';
+  for (const bad of ['timeout=30s, retries=30.', 'timeout=30s, delay=2s.']) {
+    const r = audit(source, bad);
+    assert.equal(r.lost[0]?.reason, 'value');
+    assert.equal(r.lost[0]?.conflicts[0]?.candidate, bad);
+  }
+  assert.deepEqual(audit(source, 'timeout=30s, retries=3, delay=0.2s.').lost, []);
+  assert.deepEqual(audit(source, 'timeout=30s.').lost, []);
+  assert.deepEqual(audit('timeout=30s, retries=3-5.', 'timeout=30s, retries=4.').lost, []);
+  assert.deepEqual(audit(source + ' retries=5.', 'timeout=30s, retries=5.').lost, []);
+  assert.equal(audit(source + ' timeout=60s.', 'timeout=60s, retries=30.').lost[0]?.reason, 'value');
+});
+
 const passed = results.filter((r) => r.pass).length;
 const failed = results.filter((r) => !r.pass).length;
 console.log(JSON.stringify({ passed, failed, results }, null, 2));

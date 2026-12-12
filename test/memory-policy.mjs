@@ -8,6 +8,17 @@ import {projectSummaryMessage} from '../lib/reference-input.js';
 const results=[];async function test(name,fn){try{await fn();results.push({name,pass:true});}catch(e){results.push({name,pass:false,error:e.message,stack:e.stack});}}
 const msg=(seq,text)=>({seq,text,blocks:[{type:'text',text}]});
 const select=(...texts)=>selectMemoryMessages(texts.map((s,i)=>msg(i,s)));
+await test('repeated headings preserve independent instructions, named fields still update',()=>{
+ for(const pair of [['要求：不要删除主库。','要求：必须写报告。'],['注意：保持格式。','注意：保留单元测试。'],['Task: preserve the database.','Task: write reports.']]){
+   assert.deepEqual(select(...pair).active.map(m=>m.text),pair);
+ }
+ assert.deepEqual(select('输出格式：JSON','输出格式：Markdown').active.map(m=>m.text),['输出格式：Markdown']);
+});
+await test('changing one comma-separated switch keeps the other and its source text',()=>{
+ const s=select('cache=true, debug=false.','cache=false.');
+ assert.deepEqual(s.active.map(m=>m.text.trim()),['debug=false.','cache=false.']);
+ assert.equal(select('cache=true, debug=false.').active[0].text,'cache=true, debug=false.');
+});
 function fixture(items){const events=items.map(([kind,text],seq)=>({seq,type:'user/message',data:{role:'user',content:[{type:'text',text}],source:{kind}},surfaceOp:'append'}));return {events,seq:events.length,surface:{nodes:events.map(e=>e.seq)},eventAt:i=>events[i],deriveEventMessage:e=>e?.data};}
 const refs=['runtime-context','session-reference','skill-catalog','agent-message','subagent-settled','tool-jobs','time-context','msg-state'];
 for(const kind of refs)await test('reference-'+kind,()=>{const s=fixture([[kind,'必须保留全部技能正文。']]);const raw=collectRecentUserMessages(s,[0]);assert.equal(raw[0].sourceKind,kind);assert.equal(collectInstructionMessages(s,[0]).length,0);assert.equal(residentConstraints(raw,s).length,0);assert.equal(auditCompaction({userMessages:raw,summaryText:'notes'}).lost.length,0);});

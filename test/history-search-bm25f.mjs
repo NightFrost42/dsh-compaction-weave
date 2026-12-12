@@ -10,6 +10,7 @@ import {
   CompactBM25FIndex,
   lightEnglishStem,
   prepareSpanForSearch,
+  prepareStreamingBatchFromRawSpan,
   searchPreparedSpans,
   tokenizeForSearch,
 } from '../lib/history-search.js';
@@ -26,6 +27,30 @@ async function test(name, fn) {
 }
 
 const TEST_BASE = process.env.WEAVE_TEST_ROOT ?? tmpdir();
+
+await test('streaming multi-term matches survive clipping only for the original query', () => {
+  const entries = [
+    { seq: 1, role: 'user', text: 'Please remove this. ' + 'alpha '.repeat(500) + 'check timeout' },
+    { seq: 2, role: 'assistant', text: 'remove timeout carefully' },
+    { seq: 3, role: 'assistant', text: 'remove audit' },
+  ];
+  const queries = ['remove timeout', 'remove audit'];
+  const order = 'chronological';
+  const batch = prepareStreamingBatchFromRawSpan({
+    compactionId: 'span',
+    entries,
+    queries,
+    order,
+    compactTextChars: 2048,
+  });
+  const search = (span, query) => searchPreparedSpans([span], query, { order }).hits.map(hit => hit.seq);
+  const first = batch[0].candidateSpan;
+  assert.ok(first.docs[0].primary.length <= 2048);
+  assert.deepEqual(search(first, queries[0]), [1, 2]);
+  assert.deepEqual(search(batch[1].candidateSpan, queries[1]), [3]);
+  // Reusing the first compact candidate with a different query must not transfer its exact match.
+  assert.deepEqual(search(first, 'timeout carefully'), [2]);
+});
 
 function makeEntry(seq, role, text, extras = {}) {
   return {

@@ -349,7 +349,7 @@ await test('manual-compact-retains-tail-unifies-cachePreservePrefix-and-throws-N
       fSmall.addSystem('Sys.');
       fSmall.addUser('First user instruction to retain.');
       fSmall.addAssistant([{ type: 'text', text: 'Detailed earlier notes. ' + 'note '.repeat(450) }]);
-      fSmall.addUser('Second follow-up.');
+      const unanswered = fSmall.addUser('Second follow-up.');
 
       await assert.rejects(
         () => fSmall.engine.compactNow(fSmall.agent, new AbortController().signal),
@@ -362,8 +362,38 @@ await test('manual-compact-retains-tail-unifies-cachePreservePrefix-and-throws-N
       assert.ok(fullRes);
       assert.equal(fSmall.llmCalls.length, 1);
       assert.ok(fullRes.shadowedSeqs.length >= 2);
+      assert.ok(fSmall.surface.nodes.includes(unanswered.seq), 'keep unanswered user input available to the next model turn');
     } finally {
       await fSmall.cleanup();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+await test('manual --all folds a completed final reply without a prior continuation', async () => {
+  const root = await mkdtemp(join(testBaseRoot, 'weave-full-reply-'));
+  try {
+    for (const cachePreservePrefix of [false, true]) {
+      const f = makeManualFixture(root, { extraConfig: { cachePreservePrefix } });
+      try {
+        f.addSystem('sys');
+        const user = f.addUser('Please review these notes.');
+        const answer = f.addAssistant([{ type: 'text', text: 'Current information. '.repeat(800) }]);
+        const res = await f.engine.compactNow(f.agent, new AbortController().signal, undefined, false, { fullFold: true });
+        assert.deepEqual(res.shadowedSeqs, [user.seq, answer.seq]);
+        assert.equal(f.surface.nodes.length, 2);
+        assert.equal(f.llmCalls.length, 1);
+
+        f.addUser('Review the next batch.');
+        f.addAssistant([{ type: 'text', text: 'New information. '.repeat(1000) }]);
+        const next = await f.engine.compactNow(f.agent, new AbortController().signal, undefined, false, { fullFold: true });
+        assert.ok(next.beforeTokens >= next.shadowedTokenCount);
+        assert.ok(next.beforeTokens > res.afterTokens);
+        assert.ok(next.compressionRatio > 1);
+      } finally {
+        await f.cleanup();
+      }
     }
   } finally {
     await rm(root, { recursive: true, force: true });
