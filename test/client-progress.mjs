@@ -2418,6 +2418,49 @@ await test('settings-inherited-policy-without-local-overrides-zh-en', async () =
   }
 });
 
+for (const language of ['zh', 'en']) {
+  await test(`${language}-sqlite-backup-selector-browses-and-copies-without-restore`, async () => {
+    const original = { backupId: 'old-log', isBaseline: true, backupPath: '/backups/old/session.v4.jsonl.zstd' };
+    const snapshot = { backupId: 'latest', snapshotOnly: true, backupPath: '/backups/latest/session-snapshot.jsonl.zstd' };
+    const copied = [];
+    let hasOpenTurn = false;
+    const h = mountProgressCard({
+      language,
+      clipboard: { writeText: async value => { copied.push(value); } },
+      handler: () => ({
+        active: false, phase: 'idle', bili: { detected: false, hasOpenTurn },
+        backup: {
+          count: 2, restoreUnsupported: true, originalBackupId: original.backupId, latestBackupId: snapshot.backupId,
+          backupPath: original.backupPath, items: [snapshot, original],
+        },
+      }),
+    });
+    h.render({ sessionId: 'sqlite' });
+    let tree = await h.settle();
+    const selector = () => find(tree, n => n.props?.['data-backup-select'] === 'true');
+    assert.equal(selector().props.value, original.backupId);
+    for (const item of [snapshot, original]) {
+      assert.equal(selector().props.disabled, false, 'Export-only backups must remain browsable');
+      assert.equal(selector().props['aria-label'], language === 'zh' ? '选择要查看的备份' : 'Select backup to view');
+      selector().props.onChange({ target: { value: item.backupId } });
+      tree = h.render();
+      assert.equal(selector().props.value, item.backupId);
+      assert.equal(textOf(find(tree, n => n.props?.['data-backup-path'] === 'true')), item.backupPath);
+      assert.ok(textOf(tree).includes(h.dictionaries[language][item.snapshotOnly ? 'backupSnapshotOnly' : 'backupSqliteTarget']));
+      assert.equal(h.byAction(tree, 'backup-restore'), null);
+      assert.equal(h.byAction(tree, 'backup-restore-confirm'), null);
+      h.byAction(tree, 'copy-backup-path').props.onClick();
+      tree = await h.settle();
+    }
+    assert.deepEqual(copied, [snapshot.backupPath, original.backupPath]);
+    hasOpenTurn = true;
+    tree = await h.fireNextTimer();
+    assert.equal(selector().props.disabled, true);
+    assert.ok(h.requests.every(request => request.method === 'status'));
+    h.unmount();
+  });
+}
+
 await test('loaded-sqlite-session-hides-old-jsonl-restore-and-open-confirmation', async () => {
   for (const language of ['zh', 'en']) {
     let restoreUnsupported = false;
