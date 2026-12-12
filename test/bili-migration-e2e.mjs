@@ -5,7 +5,11 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { apply as mountGate, SUMMARY_RPC_PATH, renameOfficialRows } from '../lib/index.js';
+import {
+  apply as mountGate, SUMMARY_RPC_PATH, renameOfficialRows, injectBesideOfficial,
+  countEngineRows, hasReplaceableEngine, hasNonOfficialCompactionEngine,
+} from '../lib/index.js';
+import { findEnabledBiliPluginRows } from '../lib/bili-conflict.js';
 import { apply as mountEngine } from '../lib/engine-entry.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
 import { decorateCompactCommand } from '../lib/command-compact.js';
@@ -1638,6 +1642,56 @@ await test('e2e-migration-cancel-and-abort-emit-zero-diagnostics-and-zero-failur
   } finally {
     hostCancel.cleanup();
     await rm(homeCancel, { recursive: true, force: true });
+  }
+});
+
+await test('disabled-containers-do-not-rewrite-live-commands-or-trigger-bili', () => {
+  const command = { name: '@deepseek-ai/dsh-command-compact' };
+  const engine = { id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic', disabled: true };
+  const children = [engine, { name: 'billion-context' }];
+  for (const flag of [{ disabled: true }, { enabled: false }]) {
+    for (const container of [
+      { name: 'cordis:group', group: true, config: children, ...flag },
+      { name: '@deepseek-ai/dsh-agent-preset', config: { plugins: children }, ...flag },
+    ]) {
+      const tree = [command, container];
+      assert.equal(findEnabledBiliPluginRows(tree), 0);
+      assert.equal(hasReplaceableEngine(tree), false);
+      assert.equal(countEngineRows(tree), 0);
+      for (const rewrite of [renameOfficialRows, injectBesideOfficial]) {
+        assert.equal(rewrite(tree, {}), null);
+        const active = rewrite([...tree, engine], {});
+        assert.equal(active.plugins[0].name, 'dsh-compaction-weave/command-compact');
+        assert.equal(active.plugins[1], container);
+        assert.equal(active.rewritten, 1);
+      }
+    }
+  }
+  assert.equal(findEnabledBiliPluginRows([{ name: 'cordis:group', config: children }]), 1);
+});
+
+await test('official-compaction-pruner-does-not-claim-a-custom-engine', () => {
+  for (const name of ['@deepseek-ai/dsh-compaction-tool-result-pruner', '@deepseek-ai/dsh-tool-result-pruner']) {
+    const row = { name: 'cordis:group', id: 'compaction', config: [{ name }] };
+    assert.equal(hasNonOfficialCompactionEngine([row]), false);
+    row.config.push({ name: 'third-party-engine' });
+    assert.equal(hasNonOfficialCompactionEngine([row]), true);
+  }
+});
+
+await test('inherited-policy-rpc-only-discloses-safe-explicit-base-settings', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'weave-policy-rpc-'));
+  const config = { auditBlockOnLoss: false, summaryRetryCount: 0, summaryConcurrency: 1 };
+  const host = makeFullHostFixture({ home, windowTokens: 200000,
+    extraEngineConfig: { ...config, sessionMemoryEnabled: false, archiveDir: join(home, 'private') } });
+  try {
+    for (const response of [await host.rpc('get'), await host.rpc('set', { summaryConcurrency: 3 })]) {
+      assert.deepEqual(response.body.value.inheritedPolicyConfig,
+        { ...config, cachePreservePrefix: true, sessionMemoryMode: 'off' });
+    }
+  } finally {
+    host.cleanup();
+    await rm(home, { recursive: true, force: true });
   }
 });
 

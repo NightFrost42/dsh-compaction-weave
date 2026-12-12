@@ -409,6 +409,54 @@ await test('store-validates-coveredThroughSeq-checksum-and-billing-counter', asy
 
 // ── 3. End-to-End Scheduling, coveredThroughSeq, Status, Low Reasoning Default ─
 
+for (const failure of ['global-budget', 'store-locked']) {
+  await test(`jit-${failure}-before-dispatch-does-not-consume-either-budget`, async () => {
+    const root = await createTempRoot('weave-sm-budget-');
+    const fx = makeFakeEngine(root);
+    fx.engine._resolveSpec = async () => ({ thresholdTokens: 2400, retainTokens: 1 });
+    const manager = new SessionMemoryManager(fx.engine, { globalMaxInputTokensPerWindow: 10000 });
+    try {
+      const s = makeSession();
+      s.addSystem('System prompt.');
+      s.addUser('Must preserve API compatibility.');
+      s.addAssistant('Analysis block. '.repeat(700));
+      s.addUser('Recent tail prompt.');
+      const policy = {
+        sessionMemoryMode: 'jit', sessionMemoryCooldownMs: 0, retainTokens: 1,
+        observationMaskingEnabled: false, microcompactEnabled: false,
+      };
+      const schedule = async () => {
+        const ticket = await manager.maybeSchedule({ session: s.session, policy, triggerSource: 'step-end' });
+        assert.equal(ticket.scheduled, true, JSON.stringify(ticket));
+        return ticket.promise;
+      };
+      const prior = manager._reserveGlobalBudget(Date.now(), failure === 'global-budget' ? 9999 : 1);
+      const store = manager._store();
+      const record = store.recordAttempt.bind(store);
+      manager._store = () => store;
+      if (failure === 'store-locked') {
+        store.recordAttempt = () => { throw Object.assign(new Error('locked'), { code: 'SESSION_MEMORY_LOCKED' }); };
+      }
+      const result = await schedule();
+      assert.equal(result.reason, failure === 'global-budget' ? 'SESSION_MEMORY_GLOBAL_BUDGET' : 'SESSION_MEMORY_LOCKED');
+      assert.equal(fx.calls.length, 0);
+      assert.equal(store.read(s.session.id), null);
+      assert.deepEqual(manager._globalCalls, [prior]);
+      store.recordAttempt = record;
+      manager._pruneGlobalBudget(prior.at + manager._globalBudgetWindowMs);
+      assert.equal((await schedule()).ok, true);
+      assert.equal(fx.calls.length, 1);
+      const saved = store.read(s.session.id);
+      assert.equal(saved.callsUsed, 1);
+      assert.equal(saved.totalCallsUsed, 1);
+      assert.equal(manager._globalCalls.length, 1);
+    } finally {
+      manager.dispose();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}
+
 await test('end-to-end-schedule-saves-watermark-status-and-reasoning-effort', async () => {
   const root = await createTempRoot('weave-sm-e2e-');
   try {

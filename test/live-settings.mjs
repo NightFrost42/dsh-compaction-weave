@@ -45,6 +45,31 @@ function userTurn(id, ageMinutes = 31) {
 }
 const priorHome = process.env.DSH_HOME;
 try {
+  for (const key of ['sessionMemoryMode', 'sessionMemoryEnabled']) {
+    await test(`clearing-${key}-restores-inherited-mode-and-removes-both-overrides`, async () => {
+      const f = fixture({ sessionMemoryMode: 'off' });
+      let reopened;
+      try {
+        await f.set({ sessionMemoryMode: 'jit', summaryRetryCount: 0 });
+        assert.equal(f.peek().sessionMemoryMode, 'jit');
+        const { config } = await f.set({ clear: [key] });
+        assert.equal(config.sessionMemoryMode, undefined);
+        assert.equal(config.sessionMemoryEnabled, undefined);
+        assert.equal(config.summaryRetryCount, 0);
+        assert.equal(f.peek().sessionMemoryMode, 'off');
+        assert.equal(f.peek().sessionMemoryEnabled, false);
+        reopened = fixture({ sessionMemoryMode: 'off' }, process.env.DSH_HOME);
+        assert.equal(reopened.peek().sessionMemoryMode, 'off');
+        await f.set({ clear: ['sessionMemoryMode'], sessionMemoryEnabled: true });
+        assert.equal(f.peek().sessionMemoryMode, 'continuous');
+        await f.set({ clear: ['sessionMemoryEnabled'], sessionMemoryMode: 'jit' });
+        assert.equal(f.peek().sessionMemoryMode, 'jit');
+      } finally {
+        reopened?.dispose();
+        f.dispose();
+      }
+    });
+  }
   await test('existing-engine-enables-disables-and-changes-idle-without-restart', async () => {
     const f=fixture(); let summaries=0, main=0;
     f.engine._compactManual=async()=>{summaries++;return {compactionId:'fixture'};};

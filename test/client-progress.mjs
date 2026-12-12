@@ -947,7 +947,11 @@ await test('async-rolling-wave-bili-migrate-tracks-live-progress-and-unlocks-res
           bili: { detected: true, variant: 'ranxianglei-proxy-raw', foldBlockCount: 0, biliToolCount: 15, hasBrokenToolPairing: false, canConvert: true, needsBackup: true, hasOpenTurn: false, reasons: [] },
         };
       }
-      if (stage === 'running') {
+    if (stage === 'expired') {
+      return { active: false, phase: 'idle', bili: { detected: false },
+        backup: { count: 1, latestBackupId: backupId, backupPath, pendingRestore: null } };
+    }
+    if (stage === 'running') {
         return {
           active: true,
           runId: 'run-wave',
@@ -1000,6 +1004,10 @@ await test('async-rolling-wave-bili-migrate-tracks-live-progress-and-unlocks-res
   assert.equal(h.byAction(tree, 'bili-convert'), null, 'Convert button gone after async migration finishes');
   assert.equal(h.byAction(tree, 'backup-restore').props.disabled, false, 'Restore unlocked once done');
   assert.equal(h.scheduledDelays.at(-1), 3000);
+  stage = 'expired';
+  tree = await h.fireNextTimer();
+  assert.doesNotMatch(textOf(tree), /正在执行转换/);
+  assert.ok(h.byAction(tree, 'backup-restore'), 'Backup remains available after the terminal status expires');
   h.unmount();
 });
 
@@ -2382,6 +2390,60 @@ await test('summary-config-cachePreservePrefix-validation-inheritance-override-a
     assert.throws(() => writeSummaryConfig(file, { cachePreservePrefix: 'bad' }), { code: 'INVALID_CACHE_PRESERVE_PREFIX' });
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+await test('settings-inherited-policy-without-local-overrides-zh-en', async () => {
+  for (const language of ['zh', 'en']) {
+    const inheritedPolicyConfig = {
+      auditBlockOnLoss: false, summaryRetryCount: 0, summaryConcurrency: 1, sessionMemoryMode: 'off',
+    };
+    const h = await mountSettingsSection({ language, rpcHandler: async payload => ({
+      status: 200, text: async () => JSON.stringify({ ok: true, value: payload.method === 'models' ? null :
+        { config: payload.method === 'set' ? { summaryConcurrency: 4 } : null, inheritedPolicyConfig } }),
+    }) });
+    assert.equal(h.field('weave-session-memory-mode').props.value, 'off');
+    assert.equal(h.field('weave-summary-concurrency').props.value, '1');
+    assert.equal(h.field('weave-summary-retry-count').props.value, '0');
+    assert.equal(h.field('weave-audit-block-on-loss').props.value, 'false');
+    h.change('weave-summary-concurrency', '4');
+    await h.click('save');
+    const sent = h.requests.filter(r => r.method === 'set').at(-1).params;
+    assert.equal(sent.summaryConcurrency, 4);
+    for (const name of ['sessionMemoryMode', 'sessionMemoryEnabled', 'auditBlockOnLoss', 'summaryRetryCount']) {
+      assert.equal(Object.hasOwn(sent, name), false);
+    }
+    assert.equal(h.field('weave-summary-concurrency').props.value, '4');
+    assert.equal(h.field('weave-session-memory-mode').props.value, 'off');
+  }
+});
+
+await test('loaded-sqlite-session-hides-old-jsonl-restore-and-open-confirmation', async () => {
+  for (const language of ['zh', 'en']) {
+    let restoreUnsupported = false;
+    let pendingRestore = null;
+    const id = 'bkp-20261122T010500Z-aaaa1111';
+    const h = mountProgressCard({ language, handler: () => ({
+      active: false, phase: 'idle', bili: { detected: true, canConvert: true, reasons: [] },
+      backup: { count: 1, originalBackupId: id, latestBackupId: id, restoreUnsupported, pendingRestore,
+        items: [{ backupId: id, isBaseline: true, snapshotOnly: false }] },
+    }) });
+    h.render({ sessionId: 'current' });
+    let tree = await h.settle();
+    h.byAction(tree, 'backup-restore').props.onClick();
+    tree = h.render();
+    assert.ok(h.byAction(tree, 'backup-restore-confirm'));
+    restoreUnsupported = true;
+    tree = await h.fireNextTimer();
+    assert.equal(h.byAction(tree, 'backup-restore'), null);
+    assert.equal(h.byAction(tree, 'backup-restore-confirm'), null);
+    assert.match(textOf(tree), /SQLite/);
+    pendingRestore = { backupId: id, backupPath: '/old/session.jsonl' };
+    tree = await h.fireNextTimer();
+    assert.ok(find(tree, n => n.props?.['data-backup-pending-restore'] === id));
+    assert.match(textOf(tree), /SQLite/);
+    assert.doesNotMatch(textOf(tree), /Fully restart DSH|完全重启 DSH/);
+    h.unmount();
   }
 });
 
