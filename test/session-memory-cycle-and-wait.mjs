@@ -373,6 +373,12 @@ function counters(f, callsUsed, totalCallsUsed = callsUsed) {
   assert.equal(s.maxCalls, f.engine.config.sessionMemoryMaxCallsPerSession);
   assert.equal(typeof s.ready, 'boolean'); assert.equal(typeof s.updating, 'boolean');
 }
+function expectActivity(f, counts = {}) {
+  const { requests, warmups, incomplete, missingUsage, reused } = f.engine.summaryActivity.snapshot();
+  assert.deepEqual({ requests, warmups, incomplete, missingUsage, reused }, {
+    requests: 0, warmups: 0, incomplete: 0, missingUsage: 0, reused: 0, ...counts,
+  });
+}
 function charge(f, count = 2) {
   for (let i = 0; i < count; i++) f.engine.sessionMemory._store().recordAttempt(f.session.id);
   counters(f, count);
@@ -428,6 +434,8 @@ for (const mode of ['pressure', 'manual']) {
       assert.ok(measurement.totalTokens - plan.totalTokensSaved > target);
     }
     const gate = f.gate(), scheduled = await schedule(f, gate), before = snapshot(f);
+    assert.equal(f.llmCalls.length, 1);
+    expectActivity(f); // The adapter is still streaming. No settled request or adoption yet.
     const manager = f.engine.sessionMemory, wait = manager.waitForWithin.bind(manager);
     let waits = 0, outcome;
     manager.waitForWithin = async (sid, options) => {
@@ -441,6 +449,7 @@ for (const mode of ['pressure', 'manual']) {
     assert.ok(res?.compactionId);
     assert.ok(res.sessionMemoryReused, JSON.stringify({ calls: f.llmCalls.length, keys: Object.keys(res), logs: f.logs }));
     assert.equal(f.llmCalls.length, 1); assert.equal(gate.aborted, false);
+    expectActivity(f, { requests: 1, warmups: 1, reused: 1 });
     assert.equal(f.events.some(e => e.type === 'compaction/prune'), false);
     assertIdle(f); noBreakerFailures(f);
   }));
@@ -461,6 +470,7 @@ await test('pressure-mask-alone-skips-wait-and-cancels-in-flight-immediately', (
   assert.ok(f.events.some(e => e.type === 'compaction/prune'));
   assert.ok(f.surface.nodes.some(seq => blocksToText(f.session.deriveEventMessage(f.session.eventAt(seq))?.content).includes(OBSERVATION_MASK_MARKER)));
   assert.ok(f.measure().totalTokens <= target); assert.equal(f.llmCalls.length, 1);
+  expectActivity(f, { requests: 1, warmups: 1, incomplete: 1, missingUsage: 1 });
   counters(f, 1); assertIdle(f); noBreakerFailures(f);
 }));
 
@@ -479,6 +489,7 @@ for (const mode of ['pressure', 'manual']) {
     assert.equal(outcome.status, 'timeout'); assert.ok(elapsed >= 60 && elapsed < 400, `timeout took ${elapsed}ms`);
     assert.equal(gate.aborted, true); assert.equal((await scheduled.promise).reason, 'aborted');
     assert.ok(res?.compactionId); assert.equal(res.sessionMemoryReused, undefined); assert.equal(f.llmCalls.length, 2);
+    expectActivity(f, { requests: 2, warmups: 1, incomplete: 1, missingUsage: 1 });
     assertIdle(f); noBreakerFailures(f);
   }));
 }
@@ -514,6 +525,7 @@ await test('focused-compact-skips-wait-under-50ms-and-cancels-cleanly', () => wi
   assert.ok(res?.compactionId); assert.equal(res.sessionMemoryReused, undefined);
   assert.ok(cancelMs < 50); assert.equal(nextGate.aborted, true); assert.equal((await next.promise).reason, 'aborted');
   assert.equal(f.llmCalls.length, 3); assertIdle(f); noBreakerFailures(f);
+  expectActivity(f, { requests: 3, warmups: 2, incomplete: 2, missingUsage: 2 });
 }));
 for (const mismatch of ['policy', 'start-seq']) {
   await test(`${mismatch}-mismatch-skips-under-50ms-and-cancels-cleanly`, () => withFixture({}, async f => {
@@ -545,6 +557,7 @@ await test('idle-and-pure-scheduling-skip-under-50ms-and-cancel-planning', () =>
     assert.ok(performance.now() - t < 50); assert.equal(manager._scheduling.get(f.session.id).signal.aborted, true);
   } finally { release.resolve(); f.engine._measure = measure; await bounded(pending); }
   assert.equal((await pending).reason, 'aborted'); assert.equal(f.llmCalls.length, 0); assertIdle(f);
+  expectActivity(f);
 }));
 
 // 3. Successful durable checkpoints alone reset the cycle.
@@ -555,6 +568,7 @@ await test('weave-commit-resets-cycle-and-resumes-after-two-call-fuse', () => wi
   f.engine.sessionMemory.clear(f.session.id); await schedule(f); counters(f, 2);
   const refused = await f.engine.sessionMemory.maybeSchedule({ session: f.session, agent: f.agent });
   assert.equal(refused.scheduled, false); assert.equal(refused.reason, 'max-calls-reached'); assert.equal(f.llmCalls.length, 2);
+  expectActivity(f, { requests: 2, warmups: 2 }); // Ready on disk does not mean adopted.
   const res = await foreground(f, 'manual'); assert.ok(res?.compactionId);
   assert.equal(f.session.deriveEventMessage(f.session.eventAt(res.replacementSeq)).source.kind, 'compact-checkpoint');
   assert.ok(f.events.some(e => e.type === 'compaction/end' && e.data.compactionId === res.compactionId && !e.data.error));
@@ -577,6 +591,7 @@ await test('bili-fold-adopt-commit-resets-cycle-and-preserves-total', () => with
   assert.equal(res.completed, true); assert.equal(res.accepted, true);
   assert.ok(f.events.some(e => e.type === 'compaction/summary' && e.data.model === 'fold-adopt'));
   assert.equal(detectBiliSession(f.session).detected, false); counters(f, 0, 2); assert.equal(f.llmCalls.length, 0);
+  expectActivity(f); // Adopting a foreign fold does not reuse Session Memory.
   f.engine.sessionMemory._store().recordAttempt(f.session.id); counters(f, 1, 3);
 }));
 
@@ -675,9 +690,11 @@ await test('failed-background-retries-charge-both-counters-and-stop-at-fuse', ()
     const res = await f.engine.sessionMemory.maybeSchedule({ session: f.session, agent: f.agent }); assert.equal(res.scheduled, true);
     const outcome = await bounded(res.promise); assert.equal(outcome.ok, false); assert.notEqual(outcome.reason, 'aborted');
     counters(f, n); assert.equal(attempts, n); assert.equal(status(f).ready, false); assertIdle(f);
+    expectActivity(f, { requests: n, warmups: n, incomplete: n, missingUsage: n });
   }
   const refused = await f.engine.sessionMemory.maybeSchedule({ session: f.session, agent: f.agent });
   assert.equal(refused.reason, 'max-calls-reached'); assert.equal(f.llmCalls.length, 2); counters(f, 2); noBreakerFailures(f);
+  expectActivity(f, { requests: 2, warmups: 2, incomplete: 2, missingUsage: 2 });
 }));
 
 // ── 5. Legacy v1 disk compatibility + Settings UI disambiguation (ZH & EN) ───
