@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, stat, truncate, unlink, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, stat, truncate, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -910,6 +911,139 @@ await test('streaming-raw-jsonl-prescreens-blocks-tool-args-keeps-deictic-and-un
     const missRes = outcomes[2].result;
     assert.equal(missRes.hits.length, 0);
     assert.ok(missRes.unreadable.some((u) => u.compactionId === 'cmp-04' && u.reason === 'missing'));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+await test('issue66-capability-scoped-cross-fork-read-only-archive-resolution', async () => {
+  const root = await mkdtemp(join(TEST_BASE, 'weave-i66-fork-'));
+  try {
+    const imgBytes = Buffer.from('pngbytes-cross-fork');
+    const imgDigest = createHash('sha256').update(imgBytes).digest('hex');
+    const imgAttachmentId = `sha256:${imgDigest}`;
+    const archive = new CompactionArchive({ root });
+    archive.attachments = {
+      async readImage(ref) {
+        assert.equal(ref?.attachmentId, imgAttachmentId);
+        return { data: imgBytes };
+      },
+    };
+    const parentSid = 'parent-session-orig';
+    const childSid = 'child-session-fork';
+    const otherSid = 'unrelated-session-xyz';
+
+    const writtenAllowed = await archive.writeSpan({
+      sessionId: parentSid,
+      compactionId: 'weave-parent-allowed',
+      entries: [
+        { seq: 4, type: 'user/message', role: 'user', text: 'PARENT_ALLOWED_NEEDLE keep strict constraint alpha' },
+        {
+          seq: 5,
+          type: 'tool/result',
+          role: 'tool',
+          text: 'tool output for allowed span',
+          blocks: [
+            { type: 'text', text: 'image attachment inside parent span' },
+            { type: 'image', attachment: { attachmentId: imgAttachmentId, bytes: imgBytes.length, mediaType: 'image/png' } },
+          ],
+        },
+      ],
+    });
+    assert.ok(writtenAllowed, 'parent allowed span write must succeed');
+    await archive.writeSpan({
+      sessionId: parentSid,
+      compactionId: 'weave-parent-secret',
+      entries: [{ seq: 9, type: 'user/message', role: 'user', text: 'PARENT_UNREFERENCED_SECRET_NEEDLE' }],
+    });
+    await archive.writeSpan({
+      sessionId: otherSid,
+      compactionId: 'weave-other-secret',
+      entries: [{ seq: 2, type: 'user/message', role: 'user', text: 'OTHER_SESSION_SECRET_NEEDLE' }],
+    });
+    // Poison unrelated session's index.jsonl to prove cross-fork resolution never reads foreign index.jsonl
+    await writeFile(join(archive.dirFor(otherSid), 'index.jsonl'), '{broken-json-never-touch\n', 'utf8');
+
+    // Create a spoofed dir whose basename does NOT match sha256(header.sessionId)
+    const fakeOwnerDir = join(root, 's-' + createHash('sha256').update('fake-owner-dir').digest('hex'));
+    await mkdir(fakeOwnerDir, { recursive: true });
+    const realSrc = join(archive.dirFor(otherSid), 'weave-other-secret.jsonl.zstd');
+    await writeFile(join(fakeOwnerDir, 'weave-spoofed-span.jsonl.zstd'), await readFile(realSrc));
+
+    const parentEvents = [
+      {
+        seq: 0,
+        type: 'session/header',
+        data: { sessionId: childSid, parentSession: parentSid },
+      },
+      {
+        seq: 1,
+        type: 'user/message',
+        data: {
+          role: 'user',
+          source: { kind: 'compact-checkpoint', compactionId: 'weave-parent-allowed', archive: { compactionId: 'weave-parent-allowed' } },
+          content: [{ type: 'text', text: 'History archive: weave-parent-allowed (seq 4-5).' }],
+        },
+      },
+    ];
+    const exec = {
+      session: {
+        id: childSid,
+        header: { parentSession: parentSid },
+        surface: { nodes: [1] },
+        get seq() { return parentEvents.length; },
+        eventAt: (i) => parentEvents[i],
+        deriveEventMessage: (e) => e?.data,
+      },
+    };
+
+    const parentAllowedStatBefore = await stat(join(archive.dirFor(parentSid), 'weave-parent-allowed.jsonl.zstd'));
+
+    // 1. history_list sees ONLY allowlisted inherited span, never unreferenced parent or unrelated spans
+    const listed = await tools.runTool('history_list', archive, {}, exec);
+    assert.match(listed, /weave-parent-allowed/);
+    assert.equal(listed.includes('weave-parent-secret'), false);
+    assert.equal(listed.includes('weave-other-secret'), false);
+
+    // 2. history_search finds allowlisted span needle, never leaks secret spans or fails on foreign index
+    const searchedOk = await tools.runTool('history_search', archive, { query: 'PARENT_ALLOWED_NEEDLE' }, exec);
+    assert.match(searchedOk, /PARENT_ALLOWED_NEEDLE/);
+    const searchedSecret = await tools.runTool('history_search', archive, { query: 'PARENT_UNREFERENCED_SECRET_NEEDLE' }, exec);
+    assert.match(searchedSecret, /No literal match for/i);
+    assert.equal(searchedSecret.includes('weave-parent-secret'), false);
+    const searchedOther = await tools.runTool('history_search', archive, { query: 'OTHER_SESSION_SECRET_NEEDLE' }, exec);
+    assert.match(searchedOther, /No literal match for/i);
+    assert.equal(searchedOther.includes('weave-other-secret'), false);
+
+    // 3. history_read works by compactionId, seq, seqs, and attachments on allowlisted span; rejects unauthorized IDs
+    const readByCid = await tools.runTool('history_read', archive, { compactionId: 'weave-parent-allowed', seq: 4 }, exec);
+    assert.match(readByCid, /PARENT_ALLOWED_NEEDLE/);
+    const readBySeqOnly = await tools.runTool('history_read', archive, { seq: 4 }, exec);
+    assert.match(readBySeqOnly, /PARENT_ALLOWED_NEEDLE/);
+    const readSecret = await tools.runTool('history_read', archive, { compactionId: 'weave-parent-secret' }, exec);
+    assert.match(readSecret, /does not exist|missing|INCOMPLETE/i);
+
+    // Attachment inspect + read on allowlisted parent span
+    const parentSpan = await archive.readSpanScoped(childSid, 'weave-parent-allowed', { allowedCompactionIds: ['weave-parent-allowed'] });
+    assert.equal(parentSpan.entries[1].blocks[1].attachment.attachmentId, imgAttachmentId);
+    const inspected = await tools.runTool('history_read', archive, { compactionId: 'weave-parent-allowed', attachmentId: imgAttachmentId }, exec);
+    assert.match(inspected, /metadata-only/);
+    const rawAttachment = await tools.runTool('history_read', archive, { compactionId: 'weave-parent-allowed', attachmentId: imgAttachmentId, rawBase64: true }, exec);
+    assert.equal(JSON.parse(rawAttachment).base64, imgBytes.toString('base64'));
+
+    // 4. Spoofed ownerDir basename != sha256(header.sessionId) must fail ownership verification
+    const spoofedRead = await archive.readSpanScoped(childSid, 'weave-spoofed-span', {
+      allowedCompactionIds: ['weave-spoofed-span'],
+      parentSessionHints: ['fake-owner-dir'],
+    });
+    assert.equal(spoofedRead.ok, false);
+
+    // 5. Read-only guarantee: parent archive dir & file untouched; child deleteSpan never mutates parent
+    await archive.deleteSpan(childSid, 'weave-parent-allowed');
+    const parentAllowedStatAfter = await stat(join(archive.dirFor(parentSid), 'weave-parent-allowed.jsonl.zstd'));
+    assert.equal(parentAllowedStatAfter.size, parentAllowedStatBefore.size);
+    const parentStillReadable = await archive.readSpan(parentSid, 'weave-parent-allowed');
+    assert.equal(parentStillReadable.ok, true);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

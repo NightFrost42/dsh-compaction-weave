@@ -203,8 +203,8 @@ await test('adr043-atomic-replace-backoff-ebusy-and-sanitized-storageTarget', as
     }),
     (e) => e === asyncErr,
   );
-  assert.equal(asyncCalls, 8);
-  assert.deepEqual(asyncWaits, [10, 20, 40, 80, 160, 320, 500]);
+  assert.equal(asyncCalls, 10);
+  assert.deepEqual(asyncWaits, [10, 20, 40, 80, 160, 320, 500, 600, 800]);
   assert.equal(asyncErr.storageTarget, 'state/session-abc.json');
 
   const syncErr = Object.assign(new Error('ebusy sync'), { code: 'EBUSY', syscall: 'rename' });

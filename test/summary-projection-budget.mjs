@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import {measureSummaryRange,planSummaryRange} from '../lib/summary-budget.js';
+import {buildSummaryRequest,measureSummaryRange,planSummaryRange} from '../lib/summary-budget.js';
+import {buildCompactionInstruction,buildCompactionRepairBlock,sanitizeAdditionalContext,sanitizeFocusInstruction} from '../lib/prompt.js';
 const results=[];
 async function test(name,fn){try{await fn();results.push({name,pass:true});}catch(e){results.push({name,pass:false,error:e.stack});}}
 const text=t=>[{type:'text',text:t}];
@@ -33,5 +34,24 @@ await test('successful-skill-body-is-projected-but-failed-read-remains-priced',(
   const r=measureSummaryRange(s,{start:2,end:2},{language:'en',pricedInput:seqs=>{calls++;assert.deepEqual(seqs,[2]);return 500000;}});
   assert.equal(calls,isError?1:0);assert.equal(r.inputTokens>500000,isError);
  }
+});
+await test('issue161-unpaired-utf16-surrogates-sanitized-without-mutating-source',()=>{
+ const high='A\uD83D',low='\uDE00B';
+ const srcUser={role:'user',content:[{type:'text',text:`rule ${high} and ${low}`}]};
+ const input={messages:[srcUser],tools:[]};
+ const req=buildSummaryRequest(input,{language:'en'});
+ assert.equal(req.messages[0].content[0].text.isWellFormed(),true);
+ assert.equal(srcUser.content[0].text,`rule ${high} and ${low}`,'source message must never be mutated');
+ const emojiRun='😀'.repeat(600);
+ const focus=sanitizeFocusInstruction(emojiRun);
+ assert.equal(focus.isWellFormed(),true);
+ assert.equal([...focus].length,500);
+ const addCtx=sanitizeAdditionalContext('🚀'.repeat(1100));
+ assert.equal(addCtx.isWellFormed(),true);
+ assert.equal([...addCtx].length,1000);
+ const inst=buildCompactionInstruction('en',{userMessages:[{seq:1,text:'🎉'.repeat(180)}],omitRepairFeedback:true});
+ assert.equal(inst.isWellFormed(),true);
+ const repair=buildCompactionRepairBlock({repairFeedback:{code:'SUMMARY_NOT_SMALLER',message:'🔥'.repeat(700)}});
+ assert.equal(repair.isWellFormed(),true);
 });
 console.log(JSON.stringify({passed:results.filter(r=>r.pass).length,failed:results.filter(r=>!r.pass).length,results},null,2));if(results.some(r=>!r.pass))process.exitCode=1;

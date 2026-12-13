@@ -17,6 +17,8 @@ import {
 } from '../lib/failure-diagnostics.js';
 import { CompactionArchive } from '../lib/history.js';
 import { approxTokens, blocksToText } from '../lib/meter.js';
+import { safeErrorText } from '../lib/redact.js';
+import { asManualError } from '../lib/manual-error.js';
 import { summarizeWithChain } from '../lib/summary.js';
 import {
   compileCheckpointSlots,
@@ -1497,6 +1499,232 @@ await test('w010-archive-failed-oversize-retains-safeDetail-and-oversize-explana
     assert.match(explain, /512/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+await test('issue65-end-seed-recovery-and-plain-object-error-formatting', async () => {
+  const { CompactionJournal } = await import('../lib/journal.js');
+  // (a) Non-replacement uncommitted journal closed before session/end-seed must clear journal without appending compaction/end
+  for (const withReplacement of [false, true]) {
+    const root = fs.mkdtempSync(join(tmpdir(), 'weave-i65-'));
+    try {
+      const events = [];
+      const surface = { nodes: [], replaceGeneration: 0 };
+      const session = {
+        id: `sess-i65-${withReplacement ? 'rep' : 'clean'}`,
+        surface,
+        get seq() { return events.length; },
+        eventAt: (i) => events[i],
+        snapshotEvents: () => events,
+        deriveEventMessage: (e) => e?.data?.message ?? e?.data,
+        append(type, data, opts = {}) {
+          const ev = { seq: events.length, type, data };
+          events.push(ev);
+          if (opts.surfaceOp === 'append') surface.nodes.push(ev.seq);
+          else if (opts.surfaceOp?.op === 'replace') {
+            ev.surfaceOp = 'replace';
+            surface.nodes.splice(0, 1, ev.seq);
+            surface.replaceGeneration += 1;
+          }
+          return ev;
+        },
+      };
+      session.append('system/message', { role: 'system', content: [{ type: 'text', text: 'Sys' }] }, { surfaceOp: 'append' });
+      session.append('user/message', { role: 'user', content: [{ type: 'text', text: 'Hello' }] }, { surfaceOp: 'append' });
+      const cid = 'weave-i65-cmp';
+      session.append('compaction/start', { compactionId: cid, turn: 1 });
+      if (withReplacement) {
+        session.append(
+          'user/message',
+          { role: 'user', source: { kind: 'compact-checkpoint', compactionId: cid }, content: [{ type: 'text', text: 'CP' }] },
+          { surfaceOp: { op: 'replace', startSeq: 1, endSeq: 1 } },
+        );
+      }
+      session.append('session/end-seed', { reason: 'seed-reset' });
+
+      const archiveDir = join(root, 'archive');
+      const journalDir = join(root, 'journal');
+      const ctx = {
+        on() {},
+        provide() {},
+        logger: { info() {}, warn() {} },
+        sessions: { async flush() {} },
+        tokenMeter: { measure: () => ({ nodes: [], totalTokens: 0 }) },
+        llm: {},
+      };
+      const engine = new WeaveCompactionEngine(ctx, resolveConfig({ archiveDir, diagnosticDir: join(root, 'diag') }).config);
+      engine.journal = new CompactionJournal({ root: journalDir });
+      await engine.journal.record({ sessionId: session.id, compactionId: cid, phase: withReplacement ? 'committing' : 'started', startEventSeq: 2 });
+      await engine.archive.writeSpan({ sessionId: session.id, compactionId: cid, entries: [{ seq: 1, type: 'user/message', role: 'user', text: 'Hello' }] });
+
+      const preCount = events.length;
+      if (withReplacement) {
+        await assert.rejects(
+          () => engine.recoverPending(session),
+          (err) => err?.code === 'RECOVERY_REQUIRED',
+        );
+        assert.equal(engine._recoveryBlocked.has(engine._keyOf(session)), true);
+      } else {
+        await engine.recoverPending(session);
+        assert.equal(engine.journal.listSync?.(session.id)?.length ?? 0, 0);
+        const spanAfter = await engine.archive.readSpan(session.id, cid);
+        assert.equal(spanAfter.reason, 'missing', 'uncommitted archive must be cleaned up');
+      }
+      const appendedEnd = events.slice(preCount).filter((e) => e.type === 'compaction/end');
+      assert.equal(appendedEnd.length, 0, 'must NEVER append compaction/end after session/end-seed');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // (b) Plain object error formatting must never emit [object Object] and must redact credentials
+  const plainDetail = safeErrorText({ code: 'EIO', detail: 'disk read failed Bearer tok_secret1234567890' });
+  assert.equal(plainDetail.includes('[object Object]'), false);
+  assert.equal(plainDetail.includes('tok_secret1234567890'), false);
+  assert.match(plainDetail, /EIO: disk read failed/);
+
+  const nestedGateway = safeErrorText({ status: 502, error: { code: 'BAD_GW', message: 'upstream unavailable' } });
+  assert.equal(nestedGateway.includes('[object Object]'), false);
+  assert.match(nestedGateway, /BAD_GW: upstream unavailable/);
+
+  const manualErr = asManualError({ code: 'ERR_PIPE', status: 503 });
+  assert.equal(manualErr.message.includes('[object Object]'), false);
+  assert.match(manualErr.message, /ERR_PIPE/);
+
+  const rootDiag = fs.mkdtempSync(join(tmpdir(), 'weave-i65-diag-'));
+  try {
+    const diag = new FailureDiagnostics(rootDiag);
+    const rec = await diag.capture({ id: 'sess-plain-obj' }, { code: 'STREAM_ERROR', detail: 'socket closed Bearer secret_token_xyz123' }, { trigger: 'manual' });
+    const saved = JSON.parse(fs.readFileSync(rec.path, 'utf8'));
+    assert.equal(JSON.stringify(saved).includes('[object Object]'), false);
+    assert.equal(JSON.stringify(saved).includes('secret_token_xyz123'), false);
+  } finally {
+    fs.rmSync(rootDiag, { recursive: true, force: true });
+  }
+});
+
+await test('issue68-continuation-budget-excludes-conversation-usage-delta-and-preserves-giant-system-rejection', async () => {
+  const { selectContinuationRange } = await import('../lib/continuation.js');
+  // Case 1: Reproduce #68 (baseline.kind='usage', totalTokens=934579 vs sumAllNodes=72679, thresholdTokens=750000)
+  // Full-range continuation archiving all non-system turns eliminates conversation delta cleanly and computes positive available budget.
+  for (const scenario of ['delta-eliminated', 'giant-system-rejected']) {
+    const root = fs.mkdtempSync(join(tmpdir(), `weave-i68-${scenario}-`));
+    try {
+      const events = [];
+      const surface = { nodes: [], replaceGeneration: 0 };
+      const session = {
+        id: `sess-i68-${scenario}`,
+        surface,
+        get seq() { return events.length; },
+        eventAt: (i) => events[i],
+        snapshotEvents: () => events,
+        deriveEventMessage: (e) => e?.data?.message ?? e?.data,
+        append(type, data, opts = {}) {
+          const ev = { seq: events.length, type, data };
+          events.push(ev);
+          if (opts.surfaceOp === 'append') surface.nodes.push(ev.seq);
+          return ev;
+        },
+      };
+      const sysTokens = scenario === 'delta-eliminated' ? 3000 : 800000;
+      const turnTokens = 450; // 154 turns -> sum = 69679 + 3000 = 72679 when sys=3000
+      session.append('system/message', { message: { role: 'system', content: [{ type: 'text', text: 'System rule.' }] } }, { surfaceOp: 'append' });
+      for (let i = 0; i < 153; i += 1) {
+        const isAssistant = i === 152;
+        session.append(
+          isAssistant ? 'assistant/message' : 'user/message',
+          isAssistant
+            ? { message: { role: 'assistant', content: [{ type: 'text', text: 'Assistant turn.' }] }, usage: { totalTokens: 934579 } }
+            : { role: 'user', content: [{ type: 'text', text: `User turn ${i}.` }], source: { kind: 'user' } },
+          { surfaceOp: 'append' },
+        );
+      }
+
+      const measure = () => {
+        const nodes = surface.nodes.map((seq, idx) => ({
+          seq,
+          tokens: idx === 0 ? sysTokens : idx === 153 ? 1279 : turnTokens,
+        }));
+        return {
+          nodes,
+          totalTokens: scenario === 'delta-eliminated' ? 934579 : 870000,
+          baseline: { kind: 'usage', coveredThroughSeq: 153 },
+          raw: { baseline: { kind: 'usage', coveredThroughSeq: 153 }, surfaceDeltaTokens: 0 },
+        };
+      };
+
+      const observedContBudgets = [];
+      const ctx = {
+        on() {},
+        provide() {},
+        logger: { info() {}, warn() {} },
+        sessions: { async flush() {} },
+        tokenMeter: {
+          estimateMessage: () => turnTokens,
+          measure,
+        },
+        llm: {
+          async resolveModelInfo() { return { contextWindow: 1000000, maxTokens: 8192 }; },
+          async *stream() {
+            yield { type: 'text-delta', text: 'invalid-never-reached' };
+            yield { type: 'finish', kind: 'stop' };
+          },
+        },
+      };
+      const engine = new WeaveCompactionEngine(ctx, resolveConfig({
+        archiveDir: join(root, 'archive'),
+        diagnosticDir: join(root, 'diag'),
+        summaryRetryCount: 0,
+        minimumReductionRatio: 0.20,
+        retainRatio: 0.10,
+        observationMaskingEnabled: false,
+        microcompactEnabled: false,
+        persistedOutputEnabled: false,
+        snipEnabled: false,
+        sessionMemoryMode: 'off',
+        auditEnabled: false,
+      }).config);
+      engine.historyToolsAvailable = true;
+      engine._resolveSpec = async () => ({
+        thresholdTokens: 750000,
+        messageBudgetTokens: 800000,
+        retainTokens: 75000,
+        maxTokens: 8192,
+        policy: engine.config,
+      });
+      // Regular batch rejects with SUMMARY_NOT_SMALLER to force continuationBudget check on selectContinuationRange
+      let sawContinuationCall = false;
+      engine._compactRegionCore = async (_start, _end, _agent, _sig, opts) => {
+        if (!opts?.continuation) {
+          throw Object.assign(new Error('not smaller'), { code: 'SUMMARY_NOT_SMALLER' });
+        }
+        sawContinuationCall = true;
+        observedContBudgets.push(opts.continuationBudgetTokens);
+        return { compactionId: 'weave-i68-ok', continuation: true };
+      };
+      const agent = {
+        session,
+        options: { provider: 'p', model: 'm' },
+        runMaintenance: (fn) => fn(new AbortController().signal),
+      };
+      const fullRange = selectContinuationRange(session);
+      assert.ok(fullRange && fullRange.start === 1 && fullRange.end === 153);
+
+      if (scenario === 'delta-eliminated') {
+        const res = await engine.compactIfNeeded(agent, 'pressure', new AbortController().signal);
+        assert.equal(res?.continuation, true);
+        assert.equal(sawContinuationCall, true);
+        assert.ok(observedContBudgets[0] > 0, `expected positive continuation budget, got ${observedContBudgets[0]}`);
+      } else {
+        await assert.rejects(
+          () => engine.compactIfNeeded(agent, 'pressure', new AbortController().signal),
+          (e) => e?.code === 'CONTINUATION_TOO_LARGE' && e?.throwSite === 'budget-arith-exhausted',
+        );
+        assert.equal(sawContinuationCall, false);
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 

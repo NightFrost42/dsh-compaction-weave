@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp} from 'node:fs/promises';import {join} from 'node:path';import {tmpdir} from 'node:os';import {randomUUID} from 'node:crypto';
 import {WeaveCompactionEngine} from '../lib/engine.js';import {resolveConfig} from '../lib/config.js';import {approxTokens,blocksToText} from '../lib/meter.js';
 import {planContinuationMemory} from '../lib/continuation.js';
+import {failureExplanation} from '../lib/failure-diagnostics.js';
 const rows=[];async function test(name,fn){try{await fn();rows.push({name,pass:true});}catch(e){rows.push({name,pass:false,error:e.message,stack:e.stack});}}
 const NOTES='## Goal\nContinue diagnostics.\n## State\nVerified evidence remains archived.\n## Next\nReview pending results.\n## Uncertain\nRuntime verification remains pending.';
 async function fixture(extra={},response=NOTES){
@@ -58,5 +59,24 @@ for(const continuation of [true,false])await test('incremental-'+(continuation?'
  if(error){assert.equal(f.surface.replaceGeneration,before);assert.ok(f.surface.nodes.includes(start));}
  else{assert.ok(!JSON.stringify(f.request()).includes('可以写库'));assert.ok(JSON.stringify(f.request()).includes('不要写库'));}
  assert.ok(f.calls.some(c=>JSON.stringify(c.messages).includes('Other active requirements already visible outside this span')));
+});
+await test('bug08-usable-note-floor-under-heavy-constraints-and-cordis-patch-hint',()=>{
+ const policy=resolveConfig({continuationMaxBytes:8192,continuationMemoryBytes:12288}).config;
+ const baseEmpty=planContinuationMemory([],defaults).base;
+ const targetReqBytes=Math.max(500,8192-1024-1200-Buffer.byteLength(baseEmpty,'utf8'));
+ const heavyReq=[{seq:1,text:'Must keep rule '.repeat(Math.ceil(targetReqBytes/15)).slice(0,targetReqBytes)}];
+ const plan=planContinuationMemory(heavyReq,policy,{budgetTokens:12000});
+ assert.ok(plan.memoryLimit>=512&&plan.memoryLimit<2048,'usable note budget floor >=512 must succeed even below 2048 bytes');
+ const overReq=[{seq:1,text:'Must keep rule '.repeat(1000)}];
+ assert.throws(
+  ()=>planContinuationMemory(overReq,policy),
+  err=>err?.code==='CONTINUATION_REQUIREMENTS_TOO_LARGE'&&/cordis\.patch\.yml/.test(err.message)&&/262144/.test(err.message),
+ );
+ const explainReqTooLarge=failureExplanation({code:'CONTINUATION_REQUIREMENTS_TOO_LARGE',message:'exceeds'});
+ assert.match(explainReqTooLarge,/cordis\.patch\.yml/);
+ assert.match(explainReqTooLarge,/262144/);
+ const explainPre=failureExplanation({code:'CONTINUATION_TOO_LARGE',throwSite:'continuation-preflight-budget',message:'exceeds'});
+ assert.match(explainPre,/cordis\.patch\.yml/);
+ assert.match(explainPre,/262144/);
 });
 console.log(JSON.stringify({passed:rows.filter(r=>r.pass).length,failed:rows.filter(r=>!r.pass).length,results:rows},null,2));if(rows.some(r=>!r.pass))process.exitCode=1;

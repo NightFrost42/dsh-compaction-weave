@@ -1933,6 +1933,141 @@ await test('detectBiliSession-ignores-known-non-bili-tools-quoting-acp-markers-a
   assert.ok(detAcpBlock.reasons.includes('bili_acp_block_event'));
 });
 
+await test('bug04-bug05-migration-async-command-and-not-smaller-tail-handling', async () => {
+  // BUG-05: `/compact migrate` passes asyncRollingWave: true and returns verified backup message immediately
+  let receivedOpts = null;
+  const sessionStub = {
+    id: 'sess-cmd-mig',
+    seq: 1,
+    surface: { nodes: [0] },
+    eventAt: () => ({ type: 'acp/block', data: { blockId: 'b1' } }),
+  };
+  const fakeCommand = {
+    name: 'compact',
+    async handler() { return { kind: 'success', text: 'stock' }; },
+  };
+  const decorated = decorateCompactCommand(fakeCommand, {
+    async migrateBiliSession(_session, opts) {
+      receivedOpts = opts;
+      return {
+        accepted: true,
+        completed: false,
+        beforeTokens: 120000,
+        backupId: 'bkp-1',
+        originalBackupId: 'bkp-1',
+        backupPath: '/tmp/bkp-1',
+        snapshotOnly: false,
+      };
+    },
+  });
+  const cmdRes = await decorated.handler({
+    rawArgs: 'migrate',
+    agent: { session: sessionStub },
+    signal: new AbortController().signal,
+    commandId: 'cmd-m1',
+  });
+  assert.equal(receivedOpts?.asyncRollingWave, true);
+  assert.equal(cmdRes.kind, 'success');
+  assert.match(cmdRes.text, /已完成全量备份校验并启动.*120000 tok/);
+  assert.match(cmdRes.text, /bkp-1/);
+
+  // BUG-04: Foreign bili migration chunk with massive resident constraints must not deadlock on CONTINUATION_NOT_SMALLER
+  const root = await mkdtemp(join(tmpdir(), 'weave-bug04-mig-'));
+  try {
+    const s = makeSessionFixture({ id: 'sess-mig-not-smaller', sessionDir: join(root, 'sess'), rawFilename: 'session.v4.jsonl' });
+    s.addSystem('System.');
+    // Resident constraint repeated on user message pushes continuation checkpoint tokens >= raw tokens of bili span
+    s.addUser('Do not delete production database.\n' + 'Rule constraint item '.repeat(260));
+    s.addToolPair('acp_status', {}, '[ACP] active=true');
+    s.addAssistant('Done work.');
+    const calls = [];
+    const ctx = {
+      logger: { info() {}, warn() {} },
+      on() { return () => {}; },
+      provide() {},
+      sessions: { get: () => s.session, async flush() { return true; } },
+      tokenMeter: {
+        estimateMessage: (m) => approxTokens(blocksToText(m?.content)),
+        measure(sess) {
+          const nodes = sess.surface.nodes.map((seq) => ({
+            seq,
+            tokens: approxTokens(blocksToText(sess.deriveEventMessage(sess.eventAt(seq))?.content)),
+          }));
+          return { nodes, totalTokens: nodes.reduce((sum, n) => sum + n.tokens, 0) };
+        },
+      },
+      llm: {
+        async resolveModelInfo() { return { contextWindow: 200000, defaultMaxTokens: 8192 }; },
+        async *stream(opts) {
+          calls.push(opts);
+          const isCont = JSON.stringify(opts?.messages ?? []).includes('BEGIN ARCHIVED TRANSCRIPT DATA');
+          const text = isCont
+            ? '## Goal\nMigrate.\n## State\nPreserved user rules.\n## Next\nContinue.\n## Uncertain\nNone.'
+            : EN_V2_SECTION_TITLES.map((h, i) => `## ${i + 1}. ${h}\n${i === 5 ? '[filled by engine]' : 'Migrated ' + 'detail '.repeat(300)}`).join('\n\n');
+          yield { type: 'text-delta', text };
+          yield { type: 'finish', kind: 'stop' };
+        },
+      },
+    };
+    const engine = new WeaveCompactionEngine(ctx, resolveConfig({
+      archiveDir: join(root, 'archive'),
+      diagnosticDir: join(root, 'diag'),
+      language: 'en',
+      summaryRetryCount: 0,
+      auditEnabled: false,
+      continuationMemoryBytes: 4096,
+    }).config);
+    engine.historyToolsAvailable = true;
+    engine.backupStore = new SessionBackupStore({ root: join(root, 'backups') });
+    const agent = {
+      session: s.session,
+      options: { provider: 'p', model: 'm' },
+      runMaintenance: (fn) => fn(new AbortController().signal),
+    };
+    // Direct continuation commit on a migration chunk containing external bili tool succeeds even if checkpoint >= chunk tokens
+    const nodes = [...s.session.surface.nodes];
+    const contRes = await engine._compactRegionCore(nodes[1], nodes.at(-1), agent, new AbortController().signal, {
+      manual: true,
+      trigger: 'migration',
+      policy: engine.config,
+      continuation: true,
+      allowForeignFallback: true,
+      checkpointMeta: { migratedFrom: 'billion-context' },
+    });
+    assert.ok(contRes.compactionId, 'migration continuation chunk containing bili nodes must commit without CONTINUATION_NOT_SMALLER deadlock');
+    assert.equal(detectBiliSession(s.session).detected, false);
+
+    // Meanwhile, ordinary non-migration single-span continuation that fails to shrink MUST still reject with CONTINUATION_NOT_SMALLER
+    const sPlain = makeSessionFixture({ id: 'sess-plain-not-smaller', sessionDir: join(root, 'sess-plain'), rawFilename: 'session.v4.jsonl' });
+    sPlain.addSystem('System.');
+    sPlain.addUser('Short rule A.');
+    sPlain.addAssistant('Tiny reply.');
+    const enginePlain = new WeaveCompactionEngine({
+      ...ctx,
+      llm: {
+        async resolveModelInfo() { return { contextWindow: 200000, defaultMaxTokens: 8192 }; },
+        async *stream() {
+          yield { type: 'text-delta', text: '## Goal\n' + 'Very verbose working note '.repeat(120) + '\n## State\nDone.\n## Next\nContinue.\n## Uncertain\nNone.' };
+          yield { type: 'finish', kind: 'stop' };
+        },
+      },
+    }, resolveConfig({ archiveDir: join(root, 'archive-plain'), diagnosticDir: join(root, 'diag-plain'), language: 'en', summaryRetryCount: 0, auditEnabled: false }).config);
+    enginePlain.historyToolsAvailable = true;
+    const pNodes = [...sPlain.session.surface.nodes];
+    await assert.rejects(
+      () => enginePlain._compactRegionCore(pNodes[1], pNodes.at(-1), { session: sPlain.session, options: { provider: 'p', model: 'm' }, runMaintenance: (fn) => fn(new AbortController().signal) }, new AbortController().signal, {
+        manual: true,
+        policy: enginePlain.config,
+        continuation: true,
+      }),
+      (err) => err?.code === 'CONTINUATION_NOT_SMALLER',
+      'ordinary non-migration single-span continuation must still enforce strict shrinkage',
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 console.log(JSON.stringify({
   passed: results.filter((r) => r.pass).length,
   failed: results.filter((r) => !r.pass).length,

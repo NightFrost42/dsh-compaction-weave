@@ -4212,6 +4212,91 @@ await test('577e0de-P2-5-settings-reload-aborts-prior-and-current-controller-on-
   } finally { client.unmount(); }
 });
 
+await test('bug01-provenance-scale-5000-grants-20000-revocations-and-correctness', () => {
+  const userMessages = [];
+  for (let i = 0; i < 5000; i += 1) {
+    userMessages.push({
+      seq: i + 1,
+      role: 'user',
+      sourceKind: 'user',
+      text: `You may deploy tenant-${i} cluster-${i} service-${i}.`,
+    });
+  }
+  for (let j = 5000; j < 25000; j += 1) {
+    userMessages.push({
+      seq: j + 1,
+      role: 'user',
+      sourceKind: 'user',
+      text: `Do not execute job-${j} queue-${j} shard-${j}.`,
+    });
+  }
+  userMessages.push({
+    seq: 25001,
+    role: 'user',
+    sourceKind: 'user',
+    text: 'Revoke permission to deploy tenant-42 cluster-42 service-42.',
+  });
+
+  const t0 = performance.now();
+  const resRevoked = auditInstructionProvenance({
+    userMessages,
+    summaryText: 'The user approved deploying tenant-42 cluster-42 service-42.',
+  });
+  const elapsedMs = performance.now() - t0;
+  assert.ok(Array.isArray(resRevoked) && resRevoked.length > 0, 'revoked targeted grant must still fail provenance');
+  assert.ok(elapsedMs < 4000, `5000 active grants x 20000 revocations took ${elapsedMs.toFixed(1)}ms (>4000ms)`);
+
+  const resActive = auditInstructionProvenance({
+    userMessages,
+    summaryText: 'The user approved deploying tenant-43 cluster-43 service-43.',
+  });
+  assert.deepEqual(resActive, [], 'unrevoked grant tenant-43 must remain active');
+});
+
+await test('bug02-polarity-excludes-probe-observations-while-blocking-real-switches', () => {
+  assert.equal(extractBooleanSwitches('探活返回 reachable=false（端口未监听）').size, 0);
+  assert.equal(extractBooleanSwitches('health check returned healthy=false, port=18789').size, 0);
+  assert.equal(extractBooleanSwitches('日志显示 status=err, connected=false').size, 0);
+
+  const probeAudit = auditCompaction({
+    userMessages: [{ seq: 1, role: 'user', text: '刚才探活返回 reachable=false，请排查重启网关。' }],
+    summaryText: [
+      '## 1. 当前目标与意图',
+      '排查网关端口并重启后探活恢复 reachable=true。',
+      '## 2. 已完成的推进、状态与关键决策',
+      '- 重启网关并验证服务已就绪。',
+      '## 3. 下一步与未竟事项',
+      '- 继续观察网关运行状态。',
+      '## 4. 近期用户原话锚点',
+      '> [seq 1 | 用户] 刚才探活返回 reachable=false，请排查重启网关。',
+    ].join('\n'),
+    language: 'zh',
+  });
+  assert.equal(
+    probeAudit.lost?.some((item) => item?.reason === 'polarity'),
+    false,
+    'probe observation status update must not trigger false CONSTRAINT_POLARITY_LOST',
+  );
+
+  // True user boolean switch constraint must still be strictly extracted and conflict-blocked
+  assert.equal(extractBooleanSwitches('设置 dry_run=false').get('dry_run')?.has(false), true);
+  const realFlip = auditCompaction({
+    userMessages: [{ seq: 1, role: 'user', text: '设置 dry_run=false 后执行清理。' }],
+    summaryText: [
+      '## 1. 当前目标与意图',
+      '设置 dry_run=true 后执行清理。',
+      '## 2. 已完成的推进、状态与关键决策',
+      '- 使用 dry_run=true 模式执行。',
+      '## 3. 下一步与未竟事项',
+      '- 无。',
+      '## 4. 近期用户原话锚点',
+      '> [seq 1 | 用户] 设置 dry_run=false 后执行清理。',
+    ].join('\n'),
+    language: 'zh',
+  });
+  assert.equal(realFlip.lost?.some((item) => item?.reason === 'polarity'), true);
+});
+
 console.log(JSON.stringify({
   passed: results.filter((r) => r.pass).length,
   failed: results.filter((r) => !r.pass).length,

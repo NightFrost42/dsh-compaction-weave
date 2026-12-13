@@ -26,6 +26,7 @@ import {
 import {
   defaultSummaryConfigPath,
   handleSummaryConfigRpc,
+  invalidateSummaryConfigCache,
   mergeSummaryConfig,
   readSummaryConfig,
   validateSummaryConfig,
@@ -666,6 +667,57 @@ await test('client-preserves-literal-commas-in-saved-reinject-globs-until-edited
     h.change('weave-reinject-exclude-globs', 'journal/**, *.log\nnotes/draft.md');
     await h.click('save');
     assert.deepEqual(read().postCompactReinjectExcludeGlobs, ['journal/**', '*.log', 'notes/draft.md']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+await test('bug06-summary-config-unknown-key-warning-dedup-and-strict-cause-message', async () => {
+  const root = await mkdtemp(join(testBaseRoot, 'weave-bug06-'));
+  try {
+    const fileA = join(root, 'summary-config-unknown.json');
+    await writeFile(
+      fileA,
+      JSON.stringify({
+        version: 1,
+        provider: 'p1',
+        model: 'm1',
+        custom_unknown_flag: true,
+      }),
+      'utf8',
+    );
+    const warnings = [];
+    const warn = (msg) => warnings.push(msg);
+    // Repeated reads without cache invalidation must emit the unknown-key warning only once
+    readSummaryConfig(fileA, { warn });
+    invalidateSummaryConfigCache(fileA);
+    // Wait: invalidate clears warning dedup too, so verify without invalidating:
+    const fileB = join(root, 'summary-config-unknown-b.json');
+    await writeFile(fileB, JSON.stringify({ version: 1, provider: 'p1', model: 'm1' }), 'utf8');
+    const warningsB = [];
+    readSummaryConfig(fileB, { warn: (m) => warningsB.push(m) });
+    readSummaryConfig(fileB, { warn: (m) => warningsB.push(m) });
+    assert.equal(warningsB.length, 1);
+    assert.match(warningsB[0], /"provider".*summarizationProvider/);
+    assert.match(warningsB[0], /"model".*summarizationModel/);
+
+    const fileInvalid = join(root, 'summary-config-invalid.json');
+    await writeFile(
+      fileInvalid,
+      JSON.stringify({
+        version: 1,
+        summarizationProvider: 'p1',
+        summarizationModel: 'm1',
+        summaryRetryCount: 99,
+      }),
+      'utf8',
+    );
+    assert.throws(
+      () => readSummaryConfig(fileInvalid, { strict: true, warn: () => {} }),
+      (err) =>
+        err?.code === 'INVALID_SAVED_SETTINGS' &&
+        /summaryRetryCount/i.test(err.message),
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {isNonSnippableCompactionError} from '../lib/bili-conflict.js';
 import {failureExplanation} from '../lib/failure-diagnostics.js';
 import {isOutputTokenTruncationError,isUnavailableIndependentTarget,summarizeWithChain} from '../lib/summary.js';
+import {SummaryAssembler} from '../lib/meter.js';
 import {isExplicitHttp4xxError,retryableSummaryError,waitForSummaryRetry} from '../lib/summary-retry.js';
 import {WeaveCompactionEngine} from '../lib/engine.js';
 const results=[];async function test(name,fn){try{await fn();results.push({name,pass:true});}catch(error){results.push({name,pass:false,error:error.message,stack:error.stack});}}
@@ -231,4 +232,83 @@ await test('http-402-and-quota-failover-non-snippable-and-429-retry-preserved',a
   assert.equal(calls,2);
  }
 });
+
+await test('bug07-finish-length-non-empty-and-structure-invalid-truncation-escalates-maxTokens', async () => {
+  // (a) SummaryAssembler converts finish=length to MAX_TOKENS with truncation diagnostics
+  const asm = new SummaryAssembler();
+  asm.push({ type: 'text-delta', text: '## 1. Goal\nPartial output' });
+  asm.push({ type: 'finish', kind: 'length' });
+  assert.throws(
+    () => asm.throwIfFailed(),
+    (err) => err?.code === 'MAX_TOKENS' && err?.truncationFinishKind === 'length' && err?.textChars > 0,
+  );
+
+  // (b) finish=length with non-empty text escalates maxTokensOverride (8192 -> 16384) without changing default 8192
+  const fLength = fixture(() => 'accepted', { maxTokens: 8192, retryCount: 2 });
+  fLength.args.ctx.llm.stream = async function* (opts) {
+    fLength.calls.push(opts);
+    if (fLength.calls.length === 1) {
+      yield { type: 'text-delta', text: '## 1. Goal\nTruncated at 8192' };
+      yield { type: 'finish', kind: 'length', usage: { outputTokens: 8192 } };
+      return;
+    }
+    yield { type: 'text-delta', text: 'accepted' };
+    yield { type: 'finish', kind: 'stop' };
+  };
+  const resLen = await summarizeWithChain(fLength.args);
+  assert.equal(resLen.rawText, 'accepted');
+  assert.equal(fLength.calls.length, 2);
+  assert.equal(fLength.calls[0].maxTokens, 8192);
+  assert.equal(fLength.calls[1].maxTokens, 16384);
+  assert.equal(fLength.args.options.maxTokens, 8192);
+
+  // (c) Thinking model non-empty partial draft truncated at max-tokens escalates maxTokens & lowers reasoningEffort
+  const fThinkPartial = fixture(() => 'accepted', {
+    maxTokens: 8192,
+    summaryReasoningEffort: 'auto',
+    primary: { provider: 'fixture', model: 'test', reasoningEffort: 'high' },
+  });
+  fThinkPartial.args.ctx.llm.stream = async function* (opts) {
+    fThinkPartial.calls.push(opts);
+    if (fThinkPartial.calls.length === 1) {
+      yield { type: 'reasoning-delta', text: 'thinking'.repeat(100) };
+      yield { type: 'text-delta', text: 'partial text' };
+      yield { type: 'finish', kind: 'max-tokens', usage: { outputTokens: 8192, reasoningTokens: 7800 } };
+      return;
+    }
+    yield { type: 'text-delta', text: 'accepted' };
+    yield { type: 'finish', kind: 'stop' };
+  };
+  const resThink = await summarizeWithChain(fThinkPartial.args);
+  assert.equal(resThink.rawText, 'accepted');
+  assert.equal(fThinkPartial.calls.length, 2);
+  assert.ok(fThinkPartial.calls[1].maxTokens >= 16384, `expected escalated maxTokens >= 16384, got ${fThinkPartial.calls[1].maxTokens}`);
+  assert.equal(fThinkPartial.calls[1].reasoningEffort, 'none');
+
+  // (d) SUMMARY_STRUCTURE_INVALID when non-empty draft hit >=95% of maxTokens escalates maxTokensOverride on retry
+  const fStruct = fixture(() => 'accepted', {
+    maxTokens: 8192,
+    retryCount: 2,
+    validate: (res) =>
+      res.rawText.includes('truncated_draft')
+        ? { ok: false, code: 'SUMMARY_STRUCTURE_INVALID', message: 'missing sections' }
+        : { ok: true },
+  });
+  fStruct.args.ctx.llm.stream = async function* (opts) {
+    fStruct.calls.push(opts);
+    if (fStruct.calls.length === 1) {
+      yield { type: 'text-delta', text: 'truncated_draft' };
+      yield { type: 'finish', kind: 'stop', usage: { outputTokens: 8190 } };
+      return;
+    }
+    yield { type: 'text-delta', text: 'accepted' };
+    yield { type: 'finish', kind: 'stop', usage: { outputTokens: 200 } };
+  };
+  const resStruct = await summarizeWithChain(fStruct.args);
+  assert.equal(resStruct.rawText, 'accepted');
+  assert.equal(fStruct.calls.length, 2);
+  assert.equal(fStruct.calls[0].maxTokens, 8192);
+  assert.equal(fStruct.calls[1].maxTokens, 16384);
+});
+
 console.log(JSON.stringify({passed:results.filter(x=>x.pass).length,failed:results.filter(x=>!x.pass).length,results},null,2));if(results.some(x=>!x.pass))process.exitCode=1;
