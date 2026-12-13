@@ -7,7 +7,7 @@ import {
   hasExplicitPositiveImperativeFlip,
   hasExplicitShortProhibitionFlip,
 } from '../lib/audit/polarity.js';
-import { atomicReplace, atomicReplaceSync } from '../lib/atomic-replace.js';
+import { atomicReplace, atomicReplaceSync, DEFAULT_SYNC_DELAYS, MAX_SYNC_TOTAL_WAIT_MS } from '../lib/atomic-replace.js';
 import {
   beginDiagnosticAttempt,
   FailureDiagnostics,
@@ -224,9 +224,12 @@ await test('adr043-atomic-replace-backoff-ebusy-and-sanitized-storageTarget', as
     }),
     (e) => e === syncErr,
   );
-  assert.equal(syncCalls, 6);
+  assert.equal(syncCalls, DEFAULT_SYNC_DELAYS.length + 1);
   const totalSyncMs = syncWaits.reduce((a, b) => a + b, 0);
-  assert.ok(totalSyncMs > 0 && totalSyncMs <= 500, `sync wait exceeded 500ms: ${totalSyncMs}`);
+  assert.ok(
+    totalSyncMs >= 1200 && totalSyncMs <= MAX_SYNC_TOTAL_WAIT_MS,
+    `sync wait out of [1200, ${MAX_SYNC_TOTAL_WAIT_MS}]ms: ${totalSyncMs}`,
+  );
   assert.equal(syncErr.storageTarget, 'journal/compaction.jsonl');
 
   const diagRoot = fs.mkdtempSync(join(tmpdir(), 'weave-adr043-'));

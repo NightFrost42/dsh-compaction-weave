@@ -22,7 +22,10 @@ import { EN_V2_SECTION_TITLES } from '../lib/validate.js';
 import { detectBiliSession } from '../lib/foreign-fold.js';
 import { OBSERVATION_MASK_MARKER } from '../lib/observation-mask.js';
 import { StockTransactionAdapter } from '../lib/transaction.js';
-import { SessionBackupStore, applyPendingRestoreBeforeOpen } from '../lib/session-backup.js';
+import { SessionBackupStore, applyPendingRestoreBeforeOpen, createSessionBackup } from '../lib/session-backup.js';
+import { readPendingContinuation } from '../lib/continuation-pending.js';
+import { ContinuationProgressStore } from '../lib/continuation-progress.js';
+import { canonicalMessageBytes } from '../lib/summary-budget.js';
 
 const results = [];
 async function test(name, fn) {
@@ -1971,16 +1974,17 @@ await test('bug04-bug05-migration-async-command-and-not-smaller-tail-handling', 
   assert.match(cmdRes.text, /已完成全量备份校验并启动.*120000 tok/);
   assert.match(cmdRes.text, /bkp-1/);
 
-  // BUG-04: Foreign bili migration chunk with massive resident constraints must not deadlock on CONTINUATION_NOT_SMALLER
+  // BUG-04: Foreign bili proxy-raw tool residue (`acp_status`) migration chunk with checkpoint >= source tokens/bytes
+  // must commit when a verified backup exists, while unbacked/plain single-span bloat must still reject.
   const root = await mkdtemp(join(tmpdir(), 'weave-bug04-mig-'));
   try {
     const s = makeSessionFixture({ id: 'sess-mig-not-smaller', sessionDir: join(root, 'sess'), rawFilename: 'session.v4.jsonl' });
     s.addSystem('System.');
-    // Resident constraint repeated on user message pushes continuation checkpoint tokens >= raw tokens of bili span
-    s.addUser('Do not delete production database.\n' + 'Rule constraint item '.repeat(260));
+    s.addUser('Do not delete production database.');
     s.addToolPair('acp_status', {}, '[ACP] active=true');
-    s.addAssistant('Done work.');
+    s.addAssistant('Ok.');
     const calls = [];
+    const verboseContNote = '## Goal\nMigrate.\n## State\n' + 'Verified preserved rule state '.repeat(80) + '\n## Next\nContinue.\n## Uncertain\nNone.';
     const ctx = {
       logger: { info() {}, warn() {} },
       on() { return () => {}; },
@@ -2002,20 +2006,23 @@ await test('bug04-bug05-migration-async-command-and-not-smaller-tail-handling', 
           calls.push(opts);
           const isCont = JSON.stringify(opts?.messages ?? []).includes('BEGIN ARCHIVED TRANSCRIPT DATA');
           const text = isCont
-            ? '## Goal\nMigrate.\n## State\nPreserved user rules.\n## Next\nContinue.\n## Uncertain\nNone.'
+            ? verboseContNote
             : EN_V2_SECTION_TITLES.map((h, i) => `## ${i + 1}. ${h}\n${i === 5 ? '[filled by engine]' : 'Migrated ' + 'detail '.repeat(300)}`).join('\n\n');
           yield { type: 'text-delta', text };
+          yield { type: 'usage', usage: { inputTokens: 120, outputTokens: 45, totalTokens: 165 } };
           yield { type: 'finish', kind: 'stop' };
         },
       },
     };
     const engine = new WeaveCompactionEngine(ctx, resolveConfig({
       archiveDir: join(root, 'archive'),
+      stateDir: join(root, 'state'),
+      continuationProgressDir: join(root, 'cont-progress'),
       diagnosticDir: join(root, 'diag'),
       language: 'en',
       summaryRetryCount: 0,
       auditEnabled: false,
-      continuationMemoryBytes: 4096,
+      continuationMemoryBytes: 8192,
     }).config);
     engine.historyToolsAvailable = true;
     engine.backupStore = new SessionBackupStore({ root: join(root, 'backups') });
@@ -2024,18 +2031,124 @@ await test('bug04-bug05-migration-async-command-and-not-smaller-tail-handling', 
       options: { provider: 'p', model: 'm' },
       runMaintenance: (fn) => fn(new AbortController().signal),
     };
-    // Direct continuation commit on a migration chunk containing external bili tool succeeds even if checkpoint >= chunk tokens
     const nodes = [...s.session.surface.nodes];
+    const sourceMsgs = nodes.slice(1).map((seq) => s.session.deriveEventMessage(s.session.eventAt(seq)));
+    const sourceSpanTokens = sourceMsgs.reduce((sum, m) => sum + approxTokens(blocksToText(m?.content)), 0);
+    const sourceSpanBytes = canonicalMessageBytes(sourceMsgs);
+    const checkpointTokens = approxTokens(verboseContNote);
+    const checkpointBytes = canonicalMessageBytes([{ role: 'user', content: [{ type: 'text', text: verboseContNote }] }]);
+    assert.ok(
+      checkpointTokens > sourceSpanTokens && checkpointBytes > sourceSpanBytes,
+      `test precondition failed: expected checkpoint (${checkpointTokens} tok / ${checkpointBytes} B) > source (${sourceSpanTokens} tok / ${sourceSpanBytes} B)`,
+    );
+
+    // Without a verified backup, even migration trigger refuses unshrinkable continuation
+    await assert.rejects(
+      () => engine._compactRegionCore(nodes[1], nodes.at(-1), agent, new AbortController().signal, {
+        manual: true,
+        trigger: 'migration',
+        policy: engine.config,
+        continuation: true,
+        allowForeignFallback: true,
+        checkpointMeta: { migratedFrom: 'billion-context' },
+      }),
+      (err) => err?.code === 'CONTINUATION_NOT_SMALLER',
+      'migration without verified backup must still enforce shrinkage',
+    );
+    // Clean uncommitted pending lock from the unbacked refusal test before backed run
+    engine.sessionState.update(s.session.id, (st) => {
+      const next = { ...st };
+      delete next.continuationPending;
+      return next;
+    });
+
+    const verifiedBackup = await createSessionBackup(engine.backupStore, {
+      session: s.session,
+      stateStore: engine.sessionState,
+      logPath: s.logPath,
+      reason: 'bili-migration-test',
+    });
+    assert.equal(verifiedBackup.ok, true);
+
+    // With verified backup, proxy-raw-rolling (`acp_status`) continuation commits even though checkpoint > source tokens/bytes
     const contRes = await engine._compactRegionCore(nodes[1], nodes.at(-1), agent, new AbortController().signal, {
       manual: true,
       trigger: 'migration',
       policy: engine.config,
       continuation: true,
       allowForeignFallback: true,
-      checkpointMeta: { migratedFrom: 'billion-context' },
+      originalBackupId: verifiedBackup.backupId,
+      checkpointMeta: { migratedFrom: 'billion-context', migrationBackupId: verifiedBackup.backupId },
     });
-    assert.ok(contRes.compactionId, 'migration continuation chunk containing bili nodes must commit without CONTINUATION_NOT_SMALLER deadlock');
+    assert.ok(contRes.compactionId, 'migration continuation chunk containing acp_status must commit without CONTINUATION_NOT_SMALLER deadlock');
     assert.equal(detectBiliSession(s.session).detected, false);
+
+    // Full multi-wave rolling continuation: Wave 1 commits chunk, Wave 2 tail hits CONTINUATION_NOT_SMALLER ->
+    // keeps Wave 1, clears continuationPending, retains ContinuationProgressStore receipts & 0 failures, and re-compact does not replay stale lock
+    const sRoll = makeSessionFixture({ id: 'sess-roll-tail-clean', sessionDir: join(root, 'sess-roll'), rawFilename: 'session.v4.jsonl' });
+    sRoll.addSystem('System.');
+    sRoll.addUser('Rule X.');
+    sRoll.addAssistant('Batch 1 ' + 'chunkdata '.repeat(2800));
+    sRoll.addUser('Tail data ' + 'taildata '.repeat(1200));
+    sRoll.addAssistant('Ack.');
+    let rollStreamCalls = 0;
+    let rollPhase = 'run1';
+    const rollEngine = new WeaveCompactionEngine({
+      ...ctx,
+      sessions: { get: () => sRoll.session, async flush() { return true; } },
+      llm: {
+        async resolveModelInfo() { return { contextWindow: 200000, defaultMaxTokens: 8192 }; },
+        async *stream(opts) {
+          rollStreamCalls += 1;
+          const isCont = JSON.stringify(opts?.messages ?? []).includes('BEGIN ARCHIVED TRANSCRIPT DATA');
+          const text = rollPhase === 'run2'
+            ? (isCont
+                ? '## Goal\nRule X.\n## State\nCompacted new batch cleanly.\n## Next\nContinue.\n## Uncertain\nNone.'
+                : makeStructuredSummary('Wave 2 clean.'))
+            : isCont
+              ? '## Goal\nRule X.\n## State\n' + 'Verbose continuation summary note '.repeat(450) + '\n## Next\nContinue.\n## Uncertain\nNone.'
+              : rollStreamCalls === 1
+                ? makeStructuredSummary('Wave 1 summary.')
+                : makeStructuredSummary('Verbose unshrinkable chunk summary '.repeat(450));
+          yield { type: 'text-delta', text };
+          yield { type: 'usage', usage: { inputTokens: 90, outputTokens: 40, totalTokens: 130 } };
+          yield { type: 'finish', kind: 'stop' };
+        },
+      },
+    }, resolveConfig({
+      archiveDir: join(root, 'archive-roll'),
+      stateDir: join(root, 'state-roll'),
+      continuationProgressDir: join(root, 'cont-progress-roll'),
+      diagnosticDir: join(root, 'diag-roll'),
+      language: 'en',
+      summaryRetryCount: 0,
+      auditEnabled: false,
+      summaryInputMaxBytes: 36000,
+      maxSummaryChunks: 4,
+      manualRetainTokens: 0,
+      continuationMemoryBytes: 32768,
+    }).config);
+    rollEngine.historyToolsAvailable = true;
+    const rollAgent = { session: sRoll.session, options: { provider: 'p', model: 'm' }, runMaintenance: (fn) => fn(new AbortController().signal) };
+    const rollRes = await rollEngine.compactNow(rollAgent, new AbortController().signal, 'cmd-roll-1', false);
+    assert.ok((rollRes.compactionIds?.length ?? (rollRes.compactionId ? 1 : 0)) >= 1, 'at least one wave must commit');
+    assert.ok(Array.isArray(rollRes.retainedOriginalSeqs) && rollRes.retainedOriginalSeqs.length > 0, 'unshrinkable tail seqs must be retained');
+    assert.equal(readPendingContinuation(rollEngine.sessionState, sRoll.session), null, 'unshrinkable retained tail must clear continuationPending');
+    assert.equal(rollEngine.sessionState.read(sRoll.session.id).failures, 0, 'clean tail retention must not increment breaker failures');
+    const progDir = join(root, 'continuation-progress', sha256(sRoll.session.id));
+    const progFiles = existsSync(progDir) ? readdirSync(progDir).filter((n) => n.endsWith('.json')) : [];
+    assert.ok(progFiles.length > 0, 'usage receipt ledger must remain on disk');
+    const progKey = progFiles[0].slice(0, -'.json'.length);
+    const savedProgress = new ContinuationProgressStore(join(root, 'continuation-progress'), sRoll.session.id, progKey).read();
+    assert.ok(savedProgress && Array.isArray(savedProgress.data?.calls) && savedProgress.data.calls.length > 0, 'usage receipts must remain intact');
+    // Adding new work after tail retention + re-compacting must NOT replay or deadlock on stale Wave 2 continuationPending
+    rollPhase = 'run2';
+    sRoll.addAssistant('New batch ' + 'newdata '.repeat(2000));
+    const rollRes2 = await rollEngine.compactNow(rollAgent, new AbortController().signal, 'cmd-roll-2', false);
+    assert.ok(rollRes2 && (rollRes2.compactionId || (rollRes2.compactionIds?.length ?? 0) >= 1), 'second compact must proceed without replaying stale pending lock');
+    // Prior Wave 2 progressKey ledger must not have been replayed by cmd-roll-2
+    const afterProgress = new ContinuationProgressStore(join(root, 'continuation-progress'), sRoll.session.id, progKey).read();
+    assert.equal(afterProgress.data.calls.length, savedProgress.data.calls.length, 'failed tail progress ledger must remain intact without replay');
 
     // Meanwhile, ordinary non-migration single-span continuation that fails to shrink MUST still reject with CONTINUATION_NOT_SMALLER
     const sPlain = makeSessionFixture({ id: 'sess-plain-not-smaller', sessionDir: join(root, 'sess-plain'), rawFilename: 'session.v4.jsonl' });

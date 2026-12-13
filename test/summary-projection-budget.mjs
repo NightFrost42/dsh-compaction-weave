@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {buildSummaryRequest,measureSummaryRange,planSummaryRange} from '../lib/summary-budget.js';
+import {summarizeWithTarget} from '../lib/summary.js';
 import {buildCompactionInstruction,buildCompactionRepairBlock,sanitizeAdditionalContext,sanitizeFocusInstruction} from '../lib/prompt.js';
 const results=[];
 async function test(name,fn){try{await fn();results.push({name,pass:true});}catch(e){results.push({name,pass:false,error:e.stack});}}
@@ -53,5 +54,45 @@ await test('issue161-unpaired-utf16-surrogates-sanitized-without-mutating-source
  assert.equal(inst.isWellFormed(),true);
  const repair=buildCompactionRepairBlock({repairFeedback:{code:'SUMMARY_NOT_SMALLER',message:'🔥'.repeat(700)}});
  assert.equal(repair.isWellFormed(),true);
+});
+await test('auramem-sanitizes-tool-arguments-definitions-and-tool-history-without-mutating-source',async ()=>{
+ const rawBad='bad-\uD800-val';
+ const jsonEncodedBad='{"query":"search-\\uD800-tail","nested":{"arr":["ok","\uDFFF-end"]}}';
+ const srcAssistant={
+  role:'assistant',
+  content:[
+   {type:'text',text:'calling tool \uD83D'},
+   {type:'tool-call',id:'tc_1',name:'search_\uD800',arguments:jsonEncodedBad,args:{raw:rawBad}},
+  ],
+ };
+ const srcToolResult={
+  role:'toolResult',
+  toolCallId:'tc_1',
+  toolName:'search_\uD800',
+  content:[{type:'text',text:'result \uDC00'}],
+ };
+ const srcTools=[{name:'search_\uD800',description:'desc \uD83D',parameters:{type:'object',properties:{q:{description:'param \uDE00'}}}}];
+ const srcToolHistory=[{name:'hist_\uD800',args:{k:'val-\uDFFF'}}];
+ const req=buildSummaryRequest({messages:[srcAssistant,srcToolResult],tools:srcTools},{language:'en'});
+ assert.equal(JSON.stringify(req.messages).isWellFormed(),true);
+ assert.equal(JSON.stringify(req.tools).isWellFormed(),true);
+ const emittedCall=req.messages[0].content.find(b=>b.type==='tool-call');
+ assert.equal(JSON.parse(emittedCall.arguments).query.isWellFormed(),true);
+ assert.equal(srcAssistant.content[1].arguments,jsonEncodedBad,'source arguments must never be mutated');
+ assert.equal(srcTools[0].description,'desc \uD83D','source tool schema must never be mutated');
+ let wiredOpts=null;
+ await summarizeWithTarget({
+  ctx:{llm:{async *stream(opts){wiredOpts=opts;yield {type:'text-delta',text:'ok'};yield {type:'finish',kind:'stop'};}}},
+  agent:{session:{id:'sess-auramem',toolHistory:()=>srcToolHistory}},
+  input:{messages:[srcAssistant,srcToolResult],tools:srcTools},
+  target:{provider:'p',model:'m'},
+  options:{maxTokens:512,timeoutMs:5000},
+  signal:new AbortController().signal,
+ });
+ assert.ok(wiredOpts,'wire options captured');
+ assert.equal(JSON.stringify(wiredOpts.messages).isWellFormed(),true);
+ assert.equal(JSON.stringify(wiredOpts.tools).isWellFormed(),true);
+ assert.equal(JSON.stringify(wiredOpts.toolHistory).isWellFormed(),true);
+ assert.deepEqual(wiredOpts.tools,req.tools,'wire tools must match metered sanitized request.tools');
 });
 console.log(JSON.stringify({passed:results.filter(r=>r.pass).length,failed:results.filter(r=>!r.pass).length,results},null,2));if(results.some(r=>!r.pass))process.exitCode=1;

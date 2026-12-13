@@ -507,6 +507,27 @@ await test('parseCompactSubcommand-and-decorateCompactCommand-handle-all-variant
   assert.equal(resEmpty.kind, 'error');
   assert.equal(calls.length, 3);
   assert.equal(hostCalls, 0);
+
+  // When retainedOriginalSeqs is non-empty, /compact --all reports retained tail honestly instead of claiming full fold
+  const cmdRetained = decorateCompactCommand(
+    { name: 'compact', input: {}, async handler() { return { kind: 'success', text: 'host' }; } },
+    {
+      async compactNow() {
+        return {
+          chunks: 2,
+          shadowedTokenCount: 15000,
+          checkpointTokens: 1200,
+          shadowedSeqs: [1, 2, 3],
+          retainedOriginalSeqs: [4, 5],
+        };
+      },
+    },
+  );
+  const resRetained = await cmdRetained.handler({ rawInput: '/compact --all', agent, commandId: 'c5' });
+  assert.equal(resRetained.kind, 'success');
+  assert.match(resRetained.text, /共提交 2 段检查点/);
+  assert.match(resRetained.text, /尾部 2 条消息无法继续缩减/);
+  assert.equal(resRetained.text.includes('已完成全量手动压缩（已折叠尾部保留区）'), false);
 });
 
 await test('history-index-jsonl-records-surface-bounds-and-preserves-legacy-compat', async () => {

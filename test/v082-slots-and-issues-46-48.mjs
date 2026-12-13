@@ -8,6 +8,7 @@ import { auditInstructionProvenance } from '../lib/audit.js';
 import { resolveConfig } from '../lib/config.js';
 import { planContinuationMemory } from '../lib/continuation.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
+import { computeContinuationRetainedTokens, guardRequestBudget } from '../lib/engine/routing-budget.js';
 import { attachArchiveWriteFailure } from '../lib/engine/shared.js';
 import {
   beginDiagnosticAttempt,
@@ -1566,7 +1567,7 @@ await test('issue65-end-seed-recovery-and-plain-object-error-formatting', async 
         assert.equal(engine._recoveryBlocked.has(engine._keyOf(session)), true);
       } else {
         await engine.recoverPending(session);
-        assert.equal(engine.journal.listSync?.(session.id)?.length ?? 0, 0);
+        assert.equal((await engine.journal.pending(session.id)).length, 0);
         const spanAfter = await engine.archive.readSpan(session.id, cid);
         assert.equal(spanAfter.reason, 'missing', 'uncommitted archive must be cleaned up');
       }
@@ -1606,28 +1607,38 @@ await test('issue65-end-seed-recovery-and-plain-object-error-formatting', async 
 await test('issue68-continuation-budget-excludes-conversation-usage-delta-and-preserves-giant-system-rejection', async () => {
   const { selectContinuationRange } = await import('../lib/continuation.js');
   // Case 1: Reproduce #68 (baseline.kind='usage', totalTokens=934579 vs sumAllNodes=72679, thresholdTokens=750000)
-  // Full-range continuation archiving all non-system turns eliminates conversation delta cleanly and computes positive available budget.
+  // Run REAL _compactRegionCore + commit + post-commit guardRequestBudget (no _compactRegionCore / _resolveSpec mocks).
   for (const scenario of ['delta-eliminated', 'giant-system-rejected']) {
     const root = fs.mkdtempSync(join(tmpdir(), `weave-i68-${scenario}-`));
     try {
       const events = [];
-      const surface = { nodes: [], replaceGeneration: 0 };
+      const surface = { nodes: [], replaceGeneration: 0, contentGeneration: 0 };
       const session = {
         id: `sess-i68-${scenario}`,
         surface,
         get seq() { return events.length; },
         eventAt: (i) => events[i],
         snapshotEvents: () => events,
+        requestHeader: () => ({}),
         deriveEventMessage: (e) => e?.data?.message ?? e?.data,
         append(type, data, opts = {}) {
           const ev = { seq: events.length, type, data };
           events.push(ev);
-          if (opts.surfaceOp === 'append') surface.nodes.push(ev.seq);
+          const op = opts.surfaceOp;
+          if (op?.op === 'replace') {
+            const a = surface.nodes.indexOf(op.startSeq);
+            const b = surface.nodes.indexOf(op.endSeq);
+            assert.ok(a >= 0 && b >= a, `invalid replace range ${op.startSeq}..${op.endSeq}`);
+            surface.nodes.splice(a, b - a + 1, ev.seq);
+            surface.replaceGeneration += 1;
+          } else if (op === 'append') {
+            surface.nodes.push(ev.seq);
+          }
           return ev;
         },
       };
-      const sysTokens = scenario === 'delta-eliminated' ? 3000 : 800000;
-      const turnTokens = 450; // 154 turns -> sum = 69679 + 3000 = 72679 when sys=3000
+      const sysTokens = scenario === 'delta-eliminated' ? 3000 : 960000;
+      const turnTokens = 450; // 153 conv turns: 152 * 450 + 1279 = 69679; + 3000 sys = 72679
       session.append('system/message', { message: { role: 'system', content: [{ type: 'text', text: 'System rule.' }] } }, { surfaceOp: 'append' });
       for (let i = 0; i < 153; i += 1) {
         const isAssistant = i === 152;
@@ -1639,34 +1650,68 @@ await test('issue68-continuation-budget-excludes-conversation-usage-delta-and-pr
           { surfaceOp: 'append' },
         );
       }
+      session.append('turn/start', { turn: 1 });
 
+      let postCommitDeltaTokens = 0;
       const measure = () => {
-        const nodes = surface.nodes.map((seq, idx) => ({
+        const hasAnchoredTurn = surface.nodes.includes(153);
+        const nodes = surface.nodes.map((seq) => ({
           seq,
-          tokens: idx === 0 ? sysTokens : idx === 153 ? 1279 : turnTokens,
+          tokens: seq === 0
+            ? sysTokens
+            : seq === 153
+              ? 1279
+              : seq > 153
+                ? approxTokens(blocksToText(session.deriveEventMessage(events[seq])?.content))
+                : turnTokens,
         }));
+        const sumNodes = nodes.reduce((n, x) => n + x.tokens, 0);
+        const totalTokens = hasAnchoredTurn
+          ? (scenario === 'delta-eliminated' ? 934579 : 1030000)
+          : Math.max(0, sumNodes + postCommitDeltaTokens);
         return {
           nodes,
-          totalTokens: scenario === 'delta-eliminated' ? 934579 : 870000,
+          totalTokens,
           baseline: { kind: 'usage', coveredThroughSeq: 153 },
-          raw: { baseline: { kind: 'usage', coveredThroughSeq: 153 }, surfaceDeltaTokens: 0 },
+          raw: {
+            baseline: { kind: 'usage', coveredThroughSeq: 153 },
+            surfaceDeltaTokens: hasAnchoredTurn ? 0 : postCommitDeltaTokens,
+          },
         };
       };
 
-      const observedContBudgets = [];
+      let regularCalls = 0;
+      let contCalls = 0;
+      const oversizedV2Reply = [
+        `## 1. ${EN_V2_SECTION_TITLES[0]}\nKeep rules.`,
+        `## 2. ${EN_V2_SECTION_TITLES[1]}\n${'oversized_state_blob '.repeat(8000)}`,
+        `## 3. ${EN_V2_SECTION_TITLES[2]}\nContinue.`,
+        `## 4. ${EN_V2_SECTION_TITLES[3]}\n[filled by engine]`,
+      ].join('\n\n');
+      const contReply = '## Goal\nContinue work.\n## State\nArchived earlier turns.\n## Next\nProceed.\n## Uncertain\nNone.';
       const ctx = {
         on() {},
         provide() {},
         logger: { info() {}, warn() {} },
         sessions: { async flush() {} },
         tokenMeter: {
-          estimateMessage: () => turnTokens,
+          estimateMessage: (msg) => {
+            const txt = blocksToText(msg?.content);
+            return txt.includes('oversized_state_blob') ? 80000 : approxTokens(txt) || turnTokens;
+          },
           measure,
         },
         llm: {
           async resolveModelInfo() { return { contextWindow: 1000000, maxTokens: 8192 }; },
-          async *stream() {
-            yield { type: 'text-delta', text: 'invalid-never-reached' };
+          async *stream(options) {
+            const isCont = JSON.stringify(options?.messages ?? []).includes('BEGIN ARCHIVED TRANSCRIPT DATA');
+            if (isCont) {
+              contCalls += 1;
+              yield { type: 'text-delta', text: contReply };
+            } else {
+              regularCalls += 1;
+              yield { type: 'text-delta', text: oversizedV2Reply };
+            }
             yield { type: 'finish', kind: 'stop' };
           },
         },
@@ -1674,7 +1719,9 @@ await test('issue68-continuation-budget-excludes-conversation-usage-delta-and-pr
       const engine = new WeaveCompactionEngine(ctx, resolveConfig({
         archiveDir: join(root, 'archive'),
         diagnosticDir: join(root, 'diag'),
+        thresholdRatio: 0.75,
         summaryRetryCount: 0,
+        maxSummaryChunks: 1,
         minimumReductionRatio: 0.20,
         retainRatio: 0.10,
         observationMaskingEnabled: false,
@@ -1685,23 +1732,6 @@ await test('issue68-continuation-budget-excludes-conversation-usage-delta-and-pr
         auditEnabled: false,
       }).config);
       engine.historyToolsAvailable = true;
-      engine._resolveSpec = async () => ({
-        thresholdTokens: 750000,
-        messageBudgetTokens: 800000,
-        retainTokens: 75000,
-        maxTokens: 8192,
-        policy: engine.config,
-      });
-      // Regular batch rejects with SUMMARY_NOT_SMALLER to force continuationBudget check on selectContinuationRange
-      let sawContinuationCall = false;
-      engine._compactRegionCore = async (_start, _end, _agent, _sig, opts) => {
-        if (!opts?.continuation) {
-          throw Object.assign(new Error('not smaller'), { code: 'SUMMARY_NOT_SMALLER' });
-        }
-        sawContinuationCall = true;
-        observedContBudgets.push(opts.continuationBudgetTokens);
-        return { compactionId: 'weave-i68-ok', continuation: true };
-      };
       const agent = {
         session,
         options: { provider: 'p', model: 'm' },
@@ -1712,19 +1742,68 @@ await test('issue68-continuation-budget-excludes-conversation-usage-delta-and-pr
 
       if (scenario === 'delta-eliminated') {
         const res = await engine.compactIfNeeded(agent, 'pressure', new AbortController().signal);
-        assert.equal(res?.continuation, true);
-        assert.equal(sawContinuationCall, true);
-        assert.ok(observedContBudgets[0] > 0, `expected positive continuation budget, got ${observedContBudgets[0]}`);
+        assert.ok(Boolean(res?.continuation), 'expected real continuation result object');
+        assert.equal(contCalls, 1, 'real continuation commit must execute once');
+        assert.equal(surface.nodes.includes(153), false, 'usage anchor seq 153 must be archived off surface');
+        assert.ok(surface.replaceGeneration >= 1, 'real surface replace must commit');
+
+        // Post-commit guardRequestBudget with orphaned usage anchor (153 missing from surface):
+        // must rebase cleanly under BOTH negative and positive (+191) surfaceDeltaTokens!
+        for (const delta of [-800000, 191]) {
+          postCommitDeltaTokens = delta;
+          const guard = await guardRequestBudget(engine, agent, new AbortController().signal, true);
+          assert.equal(guard?.blocked ?? false, false, `post-commit guard must not block for delta=${delta}`);
+        }
       } else {
         await assert.rejects(
           () => engine.compactIfNeeded(agent, 'pressure', new AbortController().signal),
           (e) => e?.code === 'CONTINUATION_TOO_LARGE' && e?.throwSite === 'budget-arith-exhausted',
         );
-        assert.equal(sawContinuationCall, false);
+        assert.equal(contCalls, 0);
       }
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  }
+
+  // Case 2: computeContinuationRetainedTokens fallback when anchoredWeightTotal === 0 uses count ratio (not 0)
+  const zwRoot = fs.mkdtempSync(join(tmpdir(), 'weave-i68-zw-'));
+  try {
+    const zeroWeightSession = {
+      id: 'sess-i68-zw',
+      surface: { nodes: [0, 1, 2, 3] },
+      eventAt: (seq) => (seq === 0
+        ? { seq: 0, type: 'system/message', data: { message: { role: 'system', content: [{ type: 'text', text: 'sys' }] } } }
+        : { seq, type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '' }] } }),
+      requestHeader: () => ({}),
+    };
+    const zeroWeightEngine = new WeaveCompactionEngine(
+      {
+        on() {},
+        provide() {},
+        logger: { info() {}, warn() {} },
+        tokenMeter: { estimateMessage: () => 0 },
+      },
+      resolveConfig({ archiveDir: join(zwRoot, 'archive'), diagnosticDir: join(zwRoot, 'diag') }).config,
+    );
+    const zwMeasurement = {
+      nodes: [{ seq: 0, tokens: 100 }, { seq: 1, tokens: 0 }, { seq: 2, tokens: 0 }, { seq: 3, tokens: 0 }],
+      totalTokens: 1000,
+      baseline: { kind: 'usage', coveredThroughSeq: 3 },
+      raw: { baseline: { kind: 'usage', coveredThroughSeq: 3 } },
+    };
+    const retainedEst = computeContinuationRetainedTokens(
+      zeroWeightEngine,
+      zeroWeightSession,
+      zwMeasurement,
+      zwMeasurement,
+      [1, 2], // archive 2 of 3 anchored non-system seqs; retain 1 of 3
+      0,
+      1000,
+    );
+    assert.equal(retainedEst, 400, 'zero-weight anchored seqs must retain 100 sys + round(900 * 1/3) = 400');
+  } finally {
+    fs.rmSync(zwRoot, { recursive: true, force: true });
   }
 });
 

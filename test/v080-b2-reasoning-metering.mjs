@@ -872,7 +872,7 @@ await test('case-8-fresh-assistant-message-restores-gross-mode', async () => {
   }
 });
 
-await test('case-9-non-negative-surface-delta-never-rebases', async () => {
+await test('case-9-shadowed-anchor-with-positive-surface-delta-still-rebases', async () => {
   const h = await createStaleAnchorHarness();
   try {
     h.session.append(
@@ -883,20 +883,26 @@ await test('case-9-non-negative-surface-delta-never-rebases', async () => {
       },
       { surfaceOp: { op: 'replace', startSeq: h.firstUser.seq, endSeq: h.anchoredAssistant.seq } },
     );
-    const raw = await h.engine._measure(h.session);
-    const nonShrunk = {
-      ...raw,
-      raw: { ...raw.raw, surfaceDeltaTokens: 0 },
+    const rawMeter = h.engine.ctx.tokenMeter.measure(h.session);
+    const slightlyLargerMeter = {
+      ...rawMeter,
+      surfaceDeltaTokens: 191,
+      totalTokens: rawMeter.baseline.tokens + 191,
     };
-    const cap = resolveEffectiveCapacityMeasurement(h.engine, h.session, nonShrunk, h.agent);
-    assert.equal(cap.staleAnchorRebasedTokens, 0);
-    assert.equal(cap.effectiveTotalTokens, nonShrunk.totalTokens);
+    h.engine.ctx.tokenMeter.measure = () => slightlyLargerMeter;
+    const raw = await h.engine._measure(h.session);
+    const cap = resolveEffectiveCapacityMeasurement(h.engine, h.session, raw, h.agent);
+    assert.equal(cap.effectiveCapacityMode, 'stale-usage-anchor-rebased');
+    assert.ok(cap.staleAnchorRebasedTokens > 200000);
+    assert.ok(cap.effectiveTotalTokens < 20000);
+    // Unblocks post-commit guardRequestBudget even when checkpoint heuristic exceeds prior anchor by +191
+    await guardRequestBudget(h.engine, h.agent, undefined, true);
   } finally {
     await h.cleanup();
   }
 });
 
-await test('case-10-undefined-surface-delta-never-rebases', async () => {
+await test('case-10-shadowed-anchor-with-undefined-surface-delta-still-rebases', async () => {
   const h = await createStaleAnchorHarness();
   try {
     h.session.append(
@@ -914,9 +920,9 @@ await test('case-10-undefined-surface-delta-never-rebases', async () => {
       raw: raw.raw ? { ...raw.raw, surfaceDeltaTokens: undefined } : undefined,
     };
     const cap = resolveEffectiveCapacityMeasurement(h.engine, h.session, withoutDelta, h.agent);
-    assert.equal(cap.staleAnchorRebasedTokens, 0);
-    assert.equal(cap.effectiveCapacityMode, 'gross');
-    assert.equal(cap.effectiveTotalTokens, withoutDelta.totalTokens);
+    assert.equal(cap.effectiveCapacityMode, 'stale-usage-anchor-rebased');
+    assert.ok(cap.staleAnchorRebasedTokens > 200000);
+    assert.ok(cap.effectiveTotalTokens < 20000);
   } finally {
     await h.cleanup();
   }

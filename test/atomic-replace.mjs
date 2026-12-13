@@ -1,4 +1,4 @@
-import fs from 'node:fs';import {syncBuiltinESMExports} from 'node:module';import {tmpdir} from 'node:os';import {join} from 'node:path';import {SessionStateStore} from '../lib/state.js';import {CompactionJournal} from '../lib/journal.js';import {CompactionArchive} from '../lib/history.js';import assert from 'node:assert/strict';import {atomicReplace,atomicReplaceSync,DEFAULT_ASYNC_DELAYS} from '../lib/atomic-replace.js';
+import fs from 'node:fs';import {syncBuiltinESMExports} from 'node:module';import {tmpdir} from 'node:os';import {join} from 'node:path';import {SessionStateStore} from '../lib/state.js';import {CompactionJournal} from '../lib/journal.js';import {CompactionArchive} from '../lib/history.js';import assert from 'node:assert/strict';import {atomicReplace,atomicReplaceSync,DEFAULT_ASYNC_DELAYS,DEFAULT_SYNC_DELAYS,MAX_SYNC_TOTAL_WAIT_MS} from '../lib/atomic-replace.js';
 const rows=[];async function test(name,fn){try{await fn();rows.push({name,pass:true});}catch(e){rows.push({name,pass:false,error:e.message});}}
 for(const asyncMode of [false,true])for(const code of ['EPERM','EACCES','EBUSY'])await test((asyncMode?'async':'sync')+'-retries-'+code+'-without-deleting-target',async()=>{
  let calls=0;const waits=[],error=Object.assign(new Error(code),{code}),options={platform:'win32',jitterRatio:0,wait:n=>waits.push(n),replace:(from,to)=>{assert.equal(from,'staged');assert.equal(to,'live');if(++calls<3)throw error;return 'renamed';}};
@@ -11,7 +11,7 @@ await test('persistent-permission-error-is-bounded-and-preserves-original-error'
  const error=Object.assign(new Error('permanent'),{code:'EPERM'}),waits=[];let calls=0;await assert.rejects(atomicReplace('a','b',{platform:'win32',jitterRatio:0,storageTarget:'state/test-session.json',replace:async()=>{calls++;throw error;},wait:n=>waits.push(n)}),e=>e===error);assert.equal(calls,10);assert.equal(waits.reduce((a,b)=>a+b),2530);assert.equal(error.storageTarget,'state/test-session.json');
 });
 await test('sync-backoff-capped-and-relative-storageTarget-sanitized',()=>{
- const errorSync=Object.assign(new Error('busy'),{code:'EBUSY'}),waits=[];let calls=0;assert.throws(()=>atomicReplaceSync('a','b',{platform:'win32',jitterRatio:0.5,random:()=>1,storageTarget:'C:\\Users\\alice\\state\\bad.json',replace:()=>{calls++;throw errorSync;},wait:n=>waits.push(n)}),e=>e===errorSync);assert.equal(calls,6);const totalWait=waits.reduce((a,b)=>a+b,0);assert.ok(totalWait>0&&totalWait<=500,`sync wait must stay <= 500ms, got ${totalWait}`);assert.equal(errorSync.storageTarget,undefined);
+ const errorSync=Object.assign(new Error('busy'),{code:'EBUSY'}),waits=[];let calls=0;assert.throws(()=>atomicReplaceSync('a','b',{platform:'win32',jitterRatio:0.5,random:()=>1,storageTarget:'C:\\Users\\alice\\state\\bad.json',replace:()=>{calls++;throw errorSync;},wait:n=>waits.push(n)}),e=>e===errorSync);assert.equal(calls,DEFAULT_SYNC_DELAYS.length+1);const totalWait=waits.reduce((a,b)=>a+b,0);assert.ok(totalWait>=1200&&totalWait<=MAX_SYNC_TOTAL_WAIT_MS,`sync wait must fall within [1200, ${MAX_SYNC_TOTAL_WAIT_MS}]ms, got ${totalWait}`);assert.equal(errorSync.storageTarget,undefined);
 });
 await test('non-windows-permission-error-is-not-masked',()=>{
  const error=Object.assign(new Error('denied'),{code:'EACCES'});assert.throws(()=>atomicReplaceSync('a','b',{platform:'linux',replace:()=>{throw error;},wait:()=>assert.fail()}),e=>e===error);
@@ -33,11 +33,33 @@ await test('real-state-permanent-failure-keeps-prior-record-and-releases-own-loc
 });
 await test('bug03-async-backoff-sum-and-async-journal-archive-writes', async () => {
  assert.equal(DEFAULT_ASYNC_DELAYS.reduce((a, b) => a + b, 0), 2530);
+ const syncSum = DEFAULT_SYNC_DELAYS.reduce((a, b) => a + b, 0);
+ assert.ok(syncSum >= 1200 && syncSum <= MAX_SYNC_TOTAL_WAIT_MS, `sync delay sum ${syncSum} out of bounds`);
+ // Simulated 800ms Windows Defender/indexer EPERM transient lock survives sync atomicReplaceSync without overwrite
+ const syncWaits = [];
+ let syncElapsed = 0;
+ let syncAttempts = 0;
+ const syncResult = atomicReplaceSync('staged', 'live', {
+  platform: 'win32',
+  jitterRatio: 0,
+  wait: (ms) => { syncWaits.push(ms); syncElapsed += ms; },
+  replace: () => {
+   syncAttempts += 1;
+   if (syncElapsed < 800) throw Object.assign(new Error('defender lock'), { code: 'EPERM' });
+   return 'ok-after-800ms';
+  },
+ });
+ assert.equal(syncResult, 'ok-after-800ms');
+ assert.ok(syncElapsed >= 800 && syncElapsed <= MAX_SYNC_TOTAL_WAIT_MS);
+ assert.ok(syncAttempts >= 7);
+
  const root = fs.mkdtempSync(join(tmpdir(), 'weave-bug03-'));
  try {
   const journal = new CompactionJournal({ root: join(root, 'journal') });
   const jFile = await journal.record({ sessionId: 's-b03', compactionId: 'c-b03', phase: 'started' });
   assert.equal(fs.existsSync(jFile), true);
+  const jSyncFile = journal.recordSync({ sessionId: 's-b03', compactionId: 'c-b03-sync', phase: 'committed' });
+  assert.equal(fs.existsSync(jSyncFile), true);
   const archive = new CompactionArchive({ root: join(root, 'archive') });
   const aFile = await archive.writeSpan({ sessionId: 's-b03', compactionId: 'c-b03', entries: [{ seq: 1, type: 'user/message', role: 'user', text: 'hello' }] });
   assert.equal(typeof aFile === 'string' && fs.existsSync(aFile), true);

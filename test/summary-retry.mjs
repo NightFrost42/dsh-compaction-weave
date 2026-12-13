@@ -311,4 +311,45 @@ await test('bug07-finish-length-non-empty-and-structure-invalid-truncation-escal
   assert.equal(fStruct.calls[1].maxTokens, 16384);
 });
 
+await test('bug07-small-16k-window-bounds-truncation-escalation-and-handles-max-output-tokens-variants', async () => {
+  for (const finishKind of ['max_tokens', 'max-tokens', 'max_output_tokens', 'length']) {
+    const calls = [];
+    const capacity = {
+      targets: [{ provider: 'fixture', model: 'small-16k', key: JSON.stringify(['fixture', 'small-16k']), window: 16384, output: 4096, margin: 1024, inputRatio: 0.85, maxInputBytes: 65536, scale: 1 }],
+      shrinkLimit: Infinity,
+      shrinkTokenLimit: Infinity,
+    };
+    const res = await summarizeWithChain({
+      ctx: {
+        llm: {
+          async *stream(opts) {
+            calls.push(opts);
+            if (calls.length === 1) {
+              yield { type: 'text-delta', text: 'partial summary draft' };
+              yield { type: 'finish', kind: finishKind, usage: { outputTokens: opts.maxTokens } };
+              return;
+            }
+            yield { type: 'text-delta', text: 'accepted-small-window' };
+            yield { type: 'finish', kind: 'stop', usage: { outputTokens: 512 } };
+          },
+        },
+      },
+      agent: { session: { id: `sess-16k-${finishKind}` } },
+      input: {
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: 'Keep rule 16K. '.repeat(350) }] },
+        ],
+        tools: [],
+      },
+      chain: { targets: [{ provider: 'fixture', model: 'small-16k' }] },
+      options: { maxTokens: 4096, timeoutMs: 5000, retryCount: 2, retryDelayMs: 0, capacity, language: 'en' },
+      signal: new AbortController().signal,
+    });
+    assert.equal(res.rawText, 'accepted-small-window');
+    assert.equal(calls.length, 2, `finish=${finishKind} must retry cleanly within 16K window`);
+    assert.equal(calls[0].maxTokens, 4096);
+    assert.ok(calls[1].maxTokens > 4096 && calls[1].maxTokens < 16384, `expected bounded escalation inside 16K, got ${calls[1].maxTokens}`);
+  }
+});
+
 console.log(JSON.stringify({passed:results.filter(x=>x.pass).length,failed:results.filter(x=>!x.pass).length,results},null,2));if(results.some(x=>!x.pass))process.exitCode=1;

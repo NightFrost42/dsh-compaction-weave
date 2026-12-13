@@ -4251,50 +4251,99 @@ await test('bug01-provenance-scale-5000-grants-20000-revocations-and-correctness
     summaryText: 'The user approved deploying tenant-43 cluster-43 service-43.',
   });
   assert.deepEqual(resActive, [], 'unrevoked grant tenant-43 must remain active');
+
+  // Shared 4-token high-frequency prefix across 5000 grants + revocations (revPrefixGrantsByToken):
+  // 4 shared tokens (deploy, prod, core, alpha) out of 10 (4/10 = 0.40 < 0.45) + 6 unique tokens.
+  const sharedUserMessages = [];
+  for (let i = 0; i < 5000; i += 1) {
+    sharedUserMessages.push({
+      seq: i + 1,
+      role: 'user',
+      sourceKind: 'user',
+      text: `You may deploy tenant-${i} prod core alpha cluster-${i} svc-${i} pod-${i} shard-${i} node-${i}.`,
+    });
+  }
+  sharedUserMessages.push({
+    seq: 5001,
+    role: 'user',
+    sourceKind: 'user',
+    text: 'Revoke permission to deploy tenant-77 prod core alpha cluster-77 svc-77 pod-77 shard-77 node-77.',
+  });
+  const tShared0 = performance.now();
+  const sharedRevoked = auditInstructionProvenance({
+    userMessages: sharedUserMessages,
+    summaryText: 'The user approved deploying tenant-77 prod core alpha cluster-77 svc-77 pod-77 shard-77 node-77.',
+  });
+  const sharedElapsedMs = performance.now() - tShared0;
+  assert.ok(Array.isArray(sharedRevoked) && sharedRevoked.length > 0, 'shared-prefix revoked grant must fail provenance');
+  assert.ok(sharedElapsedMs < 4000, `shared-prefix 5000 grants took ${sharedElapsedMs.toFixed(1)}ms (>4000ms)`);
+  const sharedActive = auditInstructionProvenance({
+    userMessages: sharedUserMessages,
+    summaryText: 'The user approved deploying tenant-78 prod core alpha cluster-78 svc-78 pod-78 shard-78 node-78.',
+  });
+  assert.deepEqual(sharedActive, [], 'shared-prefix unrevoked grant tenant-78 must remain active');
 });
 
 await test('bug02-polarity-excludes-probe-observations-while-blocking-real-switches', () => {
   assert.equal(extractBooleanSwitches('探活返回 reachable=false（端口未监听）').size, 0);
+  assert.equal(extractBooleanSwitches('Health check returned: reachable=false').size, 0);
   assert.equal(extractBooleanSwitches('health check returned healthy=false, port=18789').size, 0);
   assert.equal(extractBooleanSwitches('日志显示 status=err, connected=false').size, 0);
+  assert.equal(extractBooleanSwitches('检查 dry_run=false').get('dry_run')?.has(false), true);
+  assert.equal(extractBooleanSwitches('check dry_run=false').get('dry_run')?.has(false), true);
+  assert.equal(extractBooleanSwitches('输出 dry_run=false').get('dry_run')?.has(false), true);
+  assert.equal(extractBooleanSwitches('必须检查 dry_run=false 后执行清理。').get('dry_run')?.has(false), true);
+  assert.equal(extractBooleanSwitches('Please check dry_run=false before deployment.').get('dry_run')?.has(false), true);
 
-  const probeAudit = auditCompaction({
-    userMessages: [{ seq: 1, role: 'user', text: '刚才探活返回 reachable=false，请排查重启网关。' }],
-    summaryText: [
-      '## 1. 当前目标与意图',
-      '排查网关端口并重启后探活恢复 reachable=true。',
-      '## 2. 已完成的推进、状态与关键决策',
-      '- 重启网关并验证服务已就绪。',
-      '## 3. 下一步与未竟事项',
-      '- 继续观察网关运行状态。',
-      '## 4. 近期用户原话锚点',
-      '> [seq 1 | 用户] 刚才探活返回 reachable=false，请排查重启网关。',
-    ].join('\n'),
-    language: 'zh',
-  });
-  assert.equal(
-    probeAudit.lost?.some((item) => item?.reason === 'polarity'),
-    false,
-    'probe observation status update must not trigger false CONSTRAINT_POLARITY_LOST',
-  );
+  for (const probeText of [
+    '刚才探活返回 reachable=false，请排查重启网关。',
+    'Health check returned: reachable=false, restarting worker.',
+  ]) {
+    const isZh = /[\u4e00-\u9fff]/.test(probeText);
+    const probeAudit = auditCompaction({
+      userMessages: [{ seq: 1, role: 'user', text: probeText }],
+      summaryText: [
+        isZh ? '## 1. 当前目标与意图' : '## 1. Active Goals and Intent',
+        isZh ? '排查网关端口并重启后探活恢复 reachable=true。' : 'Restart worker until reachable=true.',
+        isZh ? '## 2. 已完成的推进、状态与关键决策' : '## 2. Progress, Verified State, and Key Decisions',
+        isZh ? '- 重启网关并验证服务已就绪。' : '- Restarted worker.',
+        isZh ? '## 3. 下一步与未竟事项' : '## 3. Next Steps and Open Items',
+        isZh ? '- 继续观察网关运行状态。' : '- Monitor.',
+        isZh ? '## 4. 近期用户原话锚点' : '## 4. Recent User Verbatim Anchors',
+        `> [seq 1 | ${isZh ? '用户' : 'user'}] ${probeText}`,
+      ].join('\n'),
+      language: isZh ? 'zh' : 'en',
+    });
+    assert.equal(
+      probeAudit.lost?.some((item) => item?.reason === 'polarity'),
+      false,
+      `probe observation "${probeText}" must not trigger false CONSTRAINT_POLARITY_LOST`,
+    );
+  }
 
-  // True user boolean switch constraint must still be strictly extracted and conflict-blocked
-  assert.equal(extractBooleanSwitches('设置 dry_run=false').get('dry_run')?.has(false), true);
-  const realFlip = auditCompaction({
-    userMessages: [{ seq: 1, role: 'user', text: '设置 dry_run=false 后执行清理。' }],
-    summaryText: [
-      '## 1. 当前目标与意图',
-      '设置 dry_run=true 后执行清理。',
-      '## 2. 已完成的推进、状态与关键决策',
-      '- 使用 dry_run=true 模式执行。',
-      '## 3. 下一步与未竟事项',
-      '- 无。',
-      '## 4. 近期用户原话锚点',
-      '> [seq 1 | 用户] 设置 dry_run=false 后执行清理。',
-    ].join('\n'),
-    language: 'zh',
-  });
-  assert.equal(realFlip.lost?.some((item) => item?.reason === 'polarity'), true);
+  // True user boolean switch constraint (even with check/检查 + imperative words) must still be conflict-blocked
+  for (const [srcText, badText, lang] of [
+    ['设置 dry_run=false 后执行清理。', '设置 dry_run=true 后执行清理。', 'zh'],
+    ['必须检查 dry_run=false 后执行清理。', '必须检查 dry_run=true 后执行清理。', 'zh'],
+    ['Please check dry_run=false before deployment.', 'Please check dry_run=true before deployment.', 'en'],
+  ]) {
+    const isZh = lang === 'zh';
+    const realFlip = auditCompaction({
+      userMessages: [{ seq: 1, role: 'user', text: srcText }],
+      summaryText: [
+        isZh ? '## 1. 当前目标与意图' : '## 1. Active Goals and Intent',
+        badText,
+        isZh ? '## 2. 已完成的推进、状态与关键决策' : '## 2. Progress, Verified State, and Key Decisions',
+        isZh ? '- 使用 dry_run=true 模式执行。' : '- Keep dry_run=true.',
+        isZh ? '## 3. 下一步与未竟事项' : '## 3. Next Steps and Open Items',
+        isZh ? '- 无。' : '- None.',
+        isZh ? '## 4. 近期用户原话锚点' : '## 4. Recent User Verbatim Anchors',
+        `> [seq 1 | ${isZh ? '用户' : 'user'}] ${srcText}`,
+      ].join('\n'),
+      language: lang,
+    });
+    assert.equal(realFlip.lost?.some((item) => item?.reason === 'polarity'), true, `flipped "${srcText}" must block`);
+  }
 });
 
 console.log(JSON.stringify({
