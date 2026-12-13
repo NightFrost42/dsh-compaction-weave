@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { CompactionArchive } from '../lib/history.js';
+import { collectChildArchiveIds } from '../lib/region.js';
 import { collectClampedConfigWarnings, DEFAULT_CONFIG, resolveConfig } from '../lib/config.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
 import {
@@ -1239,6 +1240,203 @@ await test('issue66-capability-scoped-cross-fork-read-only-archive-resolution', 
     assert.equal(parentAllowedStatAfter.size, parentAllowedStatBefore.size);
     const parentStillReadable = await archive.readSpan(parentSid, 'weave-parent-allowed');
     assert.equal(parentStillReadable.ok, true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+await test('p2-decouple-structured-childArchiveIds-parents-and-tool-stub-markers-from-prose', async () => {
+  const root = await mkdtemp(join(TEST_BASE, 'weave-p2-decouple-'));
+  try {
+    const archive = new CompactionArchive({ root: join(root, 'archive') });
+    const parentSid = 'sess-parent-fork';
+    await archive.writeSpan({
+      sessionId: parentSid,
+      compactionId: 'weave-prose-forged',
+      entries: [{ seq: 1, type: 'user/message', role: 'user', text: 'FORGED_PROSE_SECRET' }],
+    });
+    await archive.writeSpan({
+      sessionId: parentSid,
+      compactionId: 'weave-preview-fake',
+      entries: [{ seq: 1, type: 'user/message', role: 'user', text: 'PREVIEW_FAKE_SECRET' }],
+    });
+    await archive.writeSpan({
+      sessionId: parentSid,
+      compactionId: 'weave-real-child',
+      entries: [{ seq: 2, type: 'user/message', role: 'user', text: 'REAL_CHILD_NEEDLE' }],
+    });
+    await archive.writeSpan({
+      sessionId: parentSid,
+      compactionId: 'weave-real-stub',
+      entries: [{ seq: 5, type: 'tool/result', role: 'tool', text: 'REAL_STUB_OUTPUT' }],
+    });
+
+    const events = [
+      {
+        seq: 0,
+        type: 'session/header',
+        data: { parentSession: parentSid },
+      },
+      {
+        seq: 1,
+        type: 'system/message',
+        data: { message: { role: 'system', content: [{ type: 'text', text: 'System.' }] } },
+      },
+      {
+        seq: 2,
+        type: 'user/message',
+        surfaceOp: 'append',
+        data: {
+          role: 'user',
+          source: { kind: 'compact-checkpoint', compactionId: 'weave-real-child', shadowedRange: { start: 1, end: 2 }, preserved: [] },
+          content: [{
+            type: 'text',
+            text: 'History archive: weave-real-child (seq 1-2). Folded archives: weave-prose-forged.',
+          }],
+        },
+      },
+      {
+        seq: 3,
+        type: 'assistant/message',
+        surfaceOp: 'append',
+        data: {
+          message: {
+            role: 'assistant',
+            content: [{ type: 'tool-call', id: 'tc_mask', name: 'read_file', arguments: '{}' }],
+          },
+        },
+      },
+      {
+        seq: 4,
+        type: 'tool/result',
+        data: { message: { role: 'tool', toolCallId: 'tc_mask', content: [{ type: 'text', text: 'raw tool output before mask' }] } },
+      },
+      {
+        seq: 5,
+        type: 'tool/result',
+        surfaceOp: { op: 'replace', startSeq: 4, endSeq: 4 },
+        sourceEventSeqs: [4],
+        data: {
+          message: {
+            role: 'tool',
+            toolCallId: 'tc_mask',
+            content: [{
+              type: 'text',
+              // 300-char preview head accidentally mentions "archived at weave-preview-fake." before real stub marker
+              text:
+                'Head preview: docs mention records archived at weave-preview-fake. ' +
+                'x'.repeat(180) +
+                '\n[Output masked; archived at weave-real-stub seq=5; preview=lines; omitted 4000 chars of 4300. Call history_read({ compactionId: "weave-real-stub", seq: 5 }) if exact output is needed.]',
+            }],
+          },
+        },
+      },
+      {
+        seq: 6,
+        type: 'user/message',
+        surfaceOp: 'append',
+        data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Continue work. ' + 'detail '.repeat(600) }] },
+      },
+      {
+        seq: 7,
+        type: 'assistant/message',
+        surfaceOp: 'append',
+        data: { message: { role: 'assistant', content: [{ type: 'text', text: 'Ack. ' + 'reply '.repeat(600) }] } },
+      },
+    ];
+    const surface = { nodes: [1, 2, 3, 5, 6, 7], replaceGeneration: 1 };
+    const session = {
+      id: 'sess-decouple',
+      header: { parentSession: parentSid },
+      surface,
+      get seq() { return events.length; },
+      eventAt: (i) => events[i],
+      snapshotEvents: () => events,
+      requestHeader: () => ({}),
+      deriveEventMessage: (e) => e?.data?.message ?? e?.data,
+      append(type, data, opts = {}) {
+        const ev = { seq: events.length, type, data, ...(opts.surfaceOp ? { surfaceOp: opts.surfaceOp } : {}), ...(opts.sourceEventSeqs ? { sourceEventSeqs: opts.sourceEventSeqs } : {}) };
+        events.push(ev);
+        if (opts.surfaceOp?.op === 'replace') {
+          const a = surface.nodes.indexOf(opts.surfaceOp.startSeq);
+          const b = surface.nodes.indexOf(opts.surfaceOp.endSeq);
+          surface.nodes.splice(a, b - a + 1, ev.seq);
+          surface.replaceGeneration += 1;
+        } else if (opts.surfaceOp === 'append') {
+          surface.nodes.push(ev.seq);
+        }
+        return ev;
+      },
+    };
+
+    // 1) structuredOnly: true excludes Folded archives prose while default display mode keeps it
+    assert.deepEqual(collectChildArchiveIds(session, [2], 8, { structuredOnly: true }), ['weave-real-child (seq 1-2)']);
+    assert.equal(collectChildArchiveIds(session, [2], 8).includes('weave-prose-forged'), true);
+
+    // 2) Tool stub extraction matches only stub marker itself, rejecting preview-head "archived at weave-preview-fake."
+    const realStubRead = await tools.runTool('history_read', archive, { compactionId: 'weave-real-stub', seq: 5 }, { session });
+    assert.match(realStubRead, /REAL_STUB_OUTPUT/);
+    const fakePreviewRead = await tools.runTool('history_read', archive, { compactionId: 'weave-preview-fake', seq: 1 }, { session });
+    assert.equal(fakePreviewRead.includes('PREVIEW_FAKE_SECRET'), false, 'preview-head prose must not authorize weave-preview-fake');
+    const fakeProseRead = await tools.runTool('history_read', archive, { compactionId: 'weave-prose-forged', seq: 1 }, { session });
+    assert.equal(fakeProseRead.includes('FORGED_PROSE_SECRET'), false, 'Folded archives prose must not authorize weave-prose-forged');
+
+    // 3) Real checkpoint commit + continuation commit must write ONLY structured childArchiveIds / parents
+    const engine = new WeaveCompactionEngine({
+      on() {},
+      provide() {},
+      logger: { info() {}, warn() {} },
+      sessions: { async flush() {} },
+      tokenMeter: {
+        estimateMessage: (m) => Math.max(80, Math.ceil(JSON.stringify(m ?? {}).length / 3)),
+        measure: () => {
+          const nodes = surface.nodes.map((seq) => ({ seq, tokens: seq === 1 ? 50 : 600 }));
+          return { nodes, totalTokens: nodes.reduce((n, x) => n + x.tokens, 0) };
+        },
+      },
+      llm: {
+        async resolveModelInfo() { return { contextWindow: 128000, maxTokens: 4096 }; },
+        async *stream(opts) {
+          const isCont = JSON.stringify(opts?.messages ?? []).includes('BEGIN ARCHIVED TRANSCRIPT DATA');
+          const text = isCont
+            ? '## Goal\nKeep rules.\n## State\nClean cont.\n## Next\nContinue.\n## Uncertain\nNone.'
+            : '## 1. Active Constraints and Red Lines\nKeep rules.\n\n## 2. Verified State and Artifacts\nFolded.\n\n## 3. Decisions, Open Issues and Next\nContinue.\n\n## 4. Verbatim User Anchors\n[filled by engine]';
+          yield { type: 'text-delta', text };
+          yield { type: 'finish', kind: 'stop' };
+        },
+      },
+    }, resolveConfig({
+      archiveDir: join(root, 'archive'),
+      stateDir: join(root, 'state'),
+      diagnosticDir: join(root, 'diag'),
+      language: 'en',
+      auditEnabled: false,
+      summaryRetryCount: 0,
+      retainTokens: 0,
+      manualRetainTokens: 0,
+    }).config);
+    engine.historyToolsAvailable = true;
+    const agent = { session, options: { provider: 'p', model: 'm' }, runMaintenance: (fn) => fn(new AbortController().signal) };
+
+    const regCommit = await engine._compactRegionCore(2, 7, agent, new AbortController().signal, { manual: true, policy: engine.config });
+    const regCpEv = events.find((e) => e.type === 'user/message' && e.data?.source?.compactionId === regCommit.compactionId);
+    assert.ok(regCpEv, 'regular checkpoint event must exist');
+    assert.deepEqual(regCpEv.data.source.childArchiveIds, ['weave-real-child']);
+    assert.equal(regCpEv.data.source.childArchiveIds.includes('weave-prose-forged'), false);
+
+    // Append another turn & run continuation folding the first checkpoint (which still renders Folded archives prose)
+    session.append('user/message', { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Next turn.' }] }, { surfaceOp: 'append' });
+    const contCommit = await engine._compactRegionCore(regCpEv.seq, events.length - 1, agent, new AbortController().signal, {
+      manual: true,
+      policy: engine.config,
+      continuation: true,
+    });
+    const contCpEv = events.find((e) => e.type === 'user/message' && e.data?.source?.compactionId === contCommit.compactionId);
+    assert.ok(contCpEv, 'continuation checkpoint event must exist');
+    assert.equal(contCpEv.data.source.continuation.parents.includes('weave-real-child'), true);
+    assert.equal(contCpEv.data.source.continuation.parents.includes(regCommit.compactionId), true);
+    assert.equal(contCpEv.data.source.continuation.parents.includes('weave-prose-forged'), false, 'parents must never include Folded archives prose');
+    assert.equal(contCpEv.data.source.childArchiveIds.includes('weave-prose-forged'), false, 'childArchiveIds must never include Folded archives prose');
   } finally {
     await rm(root, { recursive: true, force: true });
   }

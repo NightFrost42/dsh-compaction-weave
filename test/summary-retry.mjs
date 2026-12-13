@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {isNonSnippableCompactionError} from '../lib/bili-conflict.js';
 import {failureExplanation} from '../lib/failure-diagnostics.js';
 import {isOutputTokenTruncationError,isUnavailableIndependentTarget,summarizeWithChain} from '../lib/summary.js';
+import {resolveSummaryCapacity} from '../lib/summary-budget.js';
 import {SummaryAssembler} from '../lib/meter.js';
 import {isExplicitHttp4xxError,retryableSummaryError,waitForSummaryRetry} from '../lib/summary-retry.js';
 import {WeaveCompactionEngine} from '../lib/engine.js';
@@ -350,6 +351,90 @@ await test('bug07-small-16k-window-bounds-truncation-escalation-and-handles-max-
     assert.equal(calls[0].maxTokens, 4096);
     assert.ok(calls[1].maxTokens > 4096 && calls[1].maxTokens < 16384, `expected bounded escalation inside 16K, got ${calls[1].maxTokens}`);
   }
+});
+
+await test('p2-non-thinking-model-clamps-truncation-escalation-to-declared-maxOutputTokens', async () => {
+  // 1) With capacity built from resolveSummaryCapacity: 64K window, maxOutputTokens=8192, non-thinking model
+  for (const mode of ['length', 'max-tokens', 'structure-invalid']) {
+    const calls = [];
+    const llm = {
+      async resolveModelInfo() {
+        return { id: 'fast-nonthink', provider: 'fixture', contextWindow: 65536, maxOutputTokens: 8192, reasoning: false };
+      },
+      async *stream(opts) {
+        calls.push(opts);
+        if (calls.length === 1) {
+          yield { type: 'text-delta', text: 'partial draft at 4096' };
+          if (mode === 'structure-invalid') {
+            yield { type: 'finish', kind: 'stop', usage: { outputTokens: 4096 } };
+          } else {
+            yield { type: 'finish', kind: mode, usage: { outputTokens: 4096 } };
+          }
+          return;
+        }
+        yield { type: 'text-delta', text: 'accepted-8192' };
+        yield { type: 'finish', kind: 'stop', usage: { outputTokens: 600 } };
+      },
+    };
+    const capacity = await resolveSummaryCapacity(
+      { llm },
+      { targets: [{ provider: 'fixture', model: 'fast-nonthink' }] },
+      { maxTokens: 4096, headroomTokens: 4096, summaryInputRatio: 0.85, summaryInputMaxBytes: 262144 },
+    );
+    const res = await summarizeWithChain({
+      ctx: { llm },
+      agent: { session: { id: `sess-nonthink-${mode}` } },
+      input: { messages: [{ role: 'user', content: [{ type: 'text', text: 'Keep constraint X.' }] }], tools: [] },
+      chain: { targets: [{ provider: 'fixture', model: 'fast-nonthink' }] },
+      options: {
+        maxTokens: 4096,
+        timeoutMs: 5000,
+        retryCount: 2,
+        retryDelayMs: 0,
+        capacity,
+        language: 'en',
+        ...(mode === 'structure-invalid'
+          ? { validate: (r) => (r.rawText.includes('partial draft') ? { ok: false, code: 'SUMMARY_STRUCTURE_INVALID', message: 'missing sections' } : { ok: true }) }
+          : {}),
+      },
+      signal: new AbortController().signal,
+    });
+    assert.equal(res.rawText, 'accepted-8192');
+    assert.equal(calls.length, 2, `mode=${mode} must retry cleanly`);
+    assert.equal(calls[0].maxTokens, 4096);
+    assert.equal(calls[1].maxTokens, 8192, `mode=${mode} must clamp non-thinking escalation to maxOutputTokens=8192 (never 16384)`);
+  }
+
+  // 2) Without capacity object: resolveModelInfo lookup in retry attempt clamps maxTokensOverride to 8192
+  const noCapCalls = [];
+  const resNoCap = await summarizeWithChain({
+    ctx: {
+      llm: {
+        async resolveModelInfo() {
+          return { id: 'fast-nonthink', provider: 'fixture', contextWindow: 65536, maxOutputTokens: 8192, reasoning: false };
+        },
+        async *stream(opts) {
+          noCapCalls.push(opts);
+          if (noCapCalls.length === 1) {
+            yield { type: 'text-delta', text: 'partial draft' };
+            yield { type: 'finish', kind: 'length', usage: { outputTokens: 4096 } };
+            return;
+          }
+          yield { type: 'text-delta', text: 'accepted-nocap-8192' };
+          yield { type: 'finish', kind: 'stop', usage: { outputTokens: 500 } };
+        },
+      },
+    },
+    agent: { session: { id: 'sess-nonthink-nocap' } },
+    input: { messages: [{ role: 'user', content: [{ type: 'text', text: 'Keep constraint Y.' }] }], tools: [] },
+    chain: { targets: [{ provider: 'fixture', model: 'fast-nonthink' }] },
+    options: { maxTokens: 4096, timeoutMs: 5000, retryCount: 2, retryDelayMs: 0, language: 'en' },
+    signal: new AbortController().signal,
+  });
+  assert.equal(resNoCap.rawText, 'accepted-nocap-8192');
+  assert.equal(noCapCalls.length, 2);
+  assert.equal(noCapCalls[0].maxTokens, 4096);
+  assert.equal(noCapCalls[1].maxTokens, 8192, 'retry without capacity must still clamp to resolveModelInfo.maxOutputTokens=8192');
 });
 
 console.log(JSON.stringify({passed:results.filter(x=>x.pass).length,failed:results.filter(x=>!x.pass).length,results},null,2));if(results.some(x=>!x.pass))process.exitCode=1;

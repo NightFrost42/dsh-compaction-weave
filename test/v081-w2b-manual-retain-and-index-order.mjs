@@ -866,6 +866,85 @@ await test('issue38-multi-wave-continuation-stops-at-endSeq-and-resume-bounds', 
   }
 });
 
+await test('p2-multiwave-continuation-retained-originals-exclude-new-checkpoints', async () => {
+  const root = await mkdtemp(join(testBaseRoot, 'weave-v081-p2-ret-'));
+  try {
+    let contCallCount = 0;
+    const f = makeManualFixture(root, {
+      windowTokens: 200000,
+      extraConfig: {
+        continuationEnabled: true,
+        summaryInputMaxBytes: 36000,
+        maxSummaryChunks: 2,
+        continuationMaxBytes: 49152,
+        continuationMemoryBytes: 8192,
+        continuationMaxExtraCalls: 16,
+        manualRetainTokens: 0,
+        retainTokens: 0,
+        auditEnabled: false,
+        observationMaskingEnabled: false,
+        microcompactEnabled: false,
+        persistedOutputEnabled: false,
+        snipEnabled: false,
+        sessionMemoryMode: 'off',
+      },
+      streamHandler: (req) => {
+        const serialized = JSON.stringify(req?.messages ?? []);
+        const isCont = serialized.includes('BEGIN ARCHIVED TRANSCRIPT DATA');
+        if (!isCont) {
+          // Regular batch rejects with SUMMARY_NOT_SMALLER -> triggers multi-wave _runContinuationWaves
+          return validV2Summary('Oversized chunk '.repeat(6000));
+        }
+        contCallCount += 1;
+        if (contCallCount <= 2) {
+          // Wave 1 (2 pages) commits cleanly, producing a new checkpoint on surface
+          return '## Goal\nRule.\n## State\nWave 1 archived.\n## Next\nContinue.\n## Uncertain\nNone.';
+        }
+        // Wave 2 includes Wave 1 checkpoint + tiny unshrinkable original tail (< 8192B budget, > tail size) -> CONTINUATION_NOT_SMALLER
+        return '## Goal\nRule.\n## State\n' + 'Verbose wave 2 output '.repeat(220) + '\n## Next\nContinue.\n## Uncertain\nNone.';
+      },
+    });
+    try {
+      f.addSystem('System.');
+      const firstOriginalSeqs = [];
+      for (let i = 0; i < 3; i += 1) {
+        firstOriginalSeqs.push(f.addUser(`Turn ${i}: ` + `orig_${i} `.repeat(2500)).seq);
+      }
+      const tailU = f.addUser('Tiny original tail user.');
+      const tailA = f.addAssistant([{ type: 'text', text: 'Tiny original tail reply.' }]);
+      const initialOriginals = [...firstOriginalSeqs, tailU.seq, tailA.seq];
+
+      const res = await f.engine.compactNow(f.agent, new AbortController().signal, 'cmd-p2-ret', false, { fullFold: true });
+      const liveSet = new Set(f.surface.nodes);
+      const expectedRetainedOriginals = initialOriginals.filter((seq) => liveSet.has(seq));
+      assert.ok(expectedRetainedOriginals.length >= 2, 'original tail must remain on surface');
+      assert.deepEqual(
+        res.retainedOriginalSeqs,
+        expectedRetainedOriginals,
+        'retainedOriginalSeqs must equal original requested seqs still live on surface (never newly committed checkpoints)',
+      );
+      const newCheckpoints = f.surface.nodes.filter((seq) => seq > tailA.seq && f.events[seq]?.type === 'user/message');
+      assert.ok(newCheckpoints.length >= 1, 'wave 1 must have committed a new checkpoint on surface');
+      for (const cpSeq of newCheckpoints) {
+        assert.equal(res.retainedOriginalSeqs.includes(cpSeq), false, 'newly committed checkpoint must not be counted in retainedOriginalSeqs');
+      }
+
+      const cmd = decorateCompactCommand(
+        { name: 'compact', input: {}, async handler() { return { kind: 'success', text: 'host' }; } },
+        { async compactNow() { return res; } },
+      );
+      const receipt = await cmd.handler({ rawInput: '/compact --all', agent: f.agent, commandId: 'cmd-p2-ret-ui' });
+      assert.equal(receipt.kind, 'success');
+      assert.match(receipt.text, new RegExp(`尾部 ${expectedRetainedOriginals.length} 条消息无法继续缩减已原样保留`));
+      assert.equal(receipt.text.includes('已完成全量手动压缩'), false);
+    } finally {
+      await f.cleanup();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const r of results) {

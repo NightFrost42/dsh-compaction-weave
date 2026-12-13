@@ -2181,6 +2181,100 @@ await test('bug04-bug05-migration-async-command-and-not-smaller-tail-handling', 
   }
 });
 
+await test('p2-auto-pressure-tail-continuation-not-smaller-keeps-zero-failures-and-records-only-on-outer-failure', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'weave-p2-auto-press-'));
+  try {
+    for (const scenario of ['under-budget-succeeds', 'over-budget-fails']) {
+      const s = makeSessionFixture({ id: `sess-auto-press-${scenario}`, sessionDir: join(root, `sess-${scenario}`), rawFilename: 'session.v4.jsonl' });
+      s.addSystem('System rule.');
+      s.addUser('Turn 0: ' + 'alpha_data '.repeat(1200));
+      s.addAssistant('Reply 0: ' + 'beta_data '.repeat(1200));
+      s.addUser('Keep tiny closed constraint.');
+      s.addAssistant('Tiny closed ack.');
+      s.session.append('turn/start', { turn: 99 });
+
+      let streamCall = 0;
+      let contAttempted = false;
+      const ctx = {
+        on() {},
+        provide() {},
+        logger: { info() {}, warn() {} },
+        sessions: { async flush() {} },
+        tokenMeter: {
+          estimateMessage: (msg) => Math.max(100, approxTokens(blocksToText(msg?.content))),
+          measure: () => {
+            const nodes = s.session.surface.nodes.map((seq) => {
+              const ev = s.session.eventAt(seq);
+              const txt = blocksToText(s.session.deriveEventMessage(ev)?.content);
+              const tokens = seq === 0
+                ? (scenario === 'over-budget-fails' && contAttempted ? 180000 : 100)
+                : seq === 3
+                  ? 6500
+                  : Math.max(100, approxTokens(txt));
+              return { seq, tokens };
+            });
+            return { nodes, totalTokens: nodes.reduce((n, x) => n + x.tokens, 0) };
+          },
+        },
+        llm: {
+          async resolveModelInfo() { return { contextWindow: 40000, defaultMaxTokens: 8192 }; },
+          async *stream(opts) {
+            streamCall += 1;
+            const isCont = JSON.stringify(opts?.messages ?? []).includes('BEGIN ARCHIVED TRANSCRIPT DATA');
+            if (isCont) contAttempted = true;
+            const text = isCont
+              ? '## Goal\nKeep rule.\n## State\n' + 'Verbose note '.repeat(360) + '\n## Next\nContinue.\n## Uncertain\nNone.'
+              : streamCall === 1
+                ? makeStructuredSummary('Chunk 1 summary.')
+                : makeStructuredSummary('Oversized non-shrinking regular summary '.repeat(450));
+            yield { type: 'text-delta', text };
+            yield { type: 'finish', kind: 'stop' };
+          },
+        },
+      };
+      const engine = new WeaveCompactionEngine(ctx, resolveConfig({
+        archiveDir: join(root, `arch-${scenario}`),
+        stateDir: join(root, `state-${scenario}`),
+        continuationProgressDir: join(root, `cp-${scenario}`),
+        diagnosticDir: join(root, `diag-${scenario}`),
+        language: 'en',
+        thresholdRatio: 0.15,
+        retainTokens: 0,
+        summaryInputMaxBytes: 38000,
+        continuationMemoryBytes: 32768,
+        summaryRetryCount: 0,
+        failureThreshold: 1,
+        auditEnabled: false,
+        observationMaskingEnabled: false,
+        microcompactEnabled: false,
+        persistedOutputEnabled: false,
+        snipEnabled: false,
+        sessionMemoryMode: 'off',
+      }).config);
+      engine.historyToolsAvailable = true;
+      const agent = { session: s.session, options: { provider: 'p', model: 'm' }, runMaintenance: (fn) => fn(new AbortController().signal) };
+
+      if (scenario === 'under-budget-succeeds') {
+        const res = await engine.compactIfNeeded(agent, 'pressure', new AbortController().signal);
+        assert.equal(contAttempted, true, 'must have entered _runContinuationWaves on unshrinkable tail');
+        assert.ok(res && (res.compactionId || (res.compactionIds?.length ?? 0) >= 1), 'chunk 1 must stay committed');
+        assert.equal(engine.sessionState.read(s.session.id).failures, 0, 'under-budget pressure tail retention must not increment breaker failures');
+        assert.equal(engine._stopped.has(engine._keyOf(s.session)), false, 'breaker must not trip stopped=true');
+      } else {
+        await assert.rejects(
+          () => engine.compactIfNeeded(agent, 'pressure', new AbortController().signal),
+          (err) => err?.code === 'CONTINUATION_NOT_SMALLER',
+          'over-messageBudget pressure failure must propagate CONTINUATION_NOT_SMALLER',
+        );
+        assert.equal(contAttempted, true, 'must have entered _runContinuationWaves before outer failure');
+        assert.equal(engine.sessionState.read(s.session.id).failures, 1, 'outer fatal failure must still record breaker failure');
+      }
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 console.log(JSON.stringify({
   passed: results.filter((r) => r.pass).length,
   failed: results.filter((r) => !r.pass).length,
