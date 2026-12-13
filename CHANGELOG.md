@@ -1,5 +1,13 @@
 # 更新记录
 
+## [0.8.19] - 2026-12-13
+
+- **恢复与错误诊断（[#65](https://github.com/NightFrost42/dsh-compaction-weave/issues/65)）**　内存恢复补写 `compaction/end` 与 `resetBreakerFor` 统一遵守 `session/end-seed` 边界，杜绝在重载种子之后追加孤立 `compaction/end` 导致 v4 日志损坏；热恢复还原表面后补齐落盘刷新，并将残留的纯对象错误包装统一切换为脱敏可读的 `safeErrorText()`（不再输出 `[object Object]`）。
+- **跨会话分叉归档回查（[#66](https://github.com/NightFrost42/dsh-compaction-weave/issues/66)）**　支持 DSH UI 分叉子会话（无 `parentSession`）基于 Weave 结构化元数据与事件图关系（`compaction/*`、`compact-checkpoint`、多代 `parents`/`childArchiveIds` 及校验后的遮罩/持久化替换记录）只读回查父会话归档，兼容默认带头预览遮罩；拒绝未经归属验证的损坏外部归档，并统一单条与批量 `history_read` 的本地归档优先规则与有界目录缓存。
+- **超大会话迁移、审计性能与 Windows 稳定性（[#67](https://github.com/NightFrost42/dsh-compaction-weave/issues/67)）**　授权溯源改为倒排索引与稀缺前缀分桶（5,000×5,000 共享词压测亚秒级，差分零语义偏差）；收紧布尔开关观测日志豁免（过滤中英文探活返回日志，严格保留真实用户指令极性红线）；在不采用非原子原地覆写前提下，将 Windows 异步/同步原子替换重试窗口分别扩展至 `2530ms` / `1500ms`；修复 `proxy-raw-rolling` 外源工具残留迁移尾页收敛及多波留尾后的未提交 `continuationPending` 清理与自动模式熔断误扣；`/compact migrate` 改为异步滚动续跑；`summary-config.json` 误写键（如 `provider`/`model`）输出去重提示并保留严格校验细则；输出截断（含 `length` / `max-tokens`）按模型申报 `maxOutputTokens` 与实际小窗可用预算有界升档重试；优化常驻约束下的工作笔记保底与 `continuationMaxBytes` 提示。
+- **混合计量续压预算与 UTF-16 孤立代理防御（[#68](https://github.com/NightFrost42/dsh-compaction-weave/issues/68)）**　修复上游 `usage` 与逐节点启发式差额全部归咎到保留区导致的 `budget-arith-exhausted` 算术死锁，移除孤立 `usage` 锚点重算对 `rawSurfaceDelta < 0` 的误限制以防提交后触发 `COMPACTION_REQUEST_BUDGET_EXCEEDED`，并修正 `/compact --all` 留尾时的原始保留条数回执；发往 `ctx.llm.stream` 的请求投影统一按码点截断并对正文、工具参数（含 JSON 转义）、工具定义及工具历史执行 `toWellFormed()` 净化，避免第三方插件截断 emoji 引发网关 `400` 连坐。
+- **兼容验证**　通过离线 136 套（`2,066` 项）与 DSH `0.2.2-rc.5`、`0.2.3-alpha.4`、`0.3.0-alpha.1` 及最新 **`0.3.0-rc.1`** 四套真实宿主集成验证（分别通过 `2,204`、`2,204`、`2,205`、`2,205` 项，0 失败）。
+
 ## [0.8.18] - 2026-12-12
 
 - **续传与迁移**　区分首次完成、续传完成、部分提交和失败。修复跳过续压时误报 100%、残留旧格式时误清断点、熔断后仍提示自动继续的问题。无实际进展的重复续传受现有失败上限约束。
