@@ -9,6 +9,9 @@
 - id: preset-standard
   inject: [compactionWeaveGate]
 
+- id: preset-chat
+  inject: [compactionWeaveGate]
+
 - id: preset-ptc
   inject: [compactionWeaveGate]
 

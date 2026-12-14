@@ -865,7 +865,17 @@ await test('dsh-0.2.3-alpha4-webserver-auth-policy-and-index-inject-subject', as
 });
 
 await test('dsh-0.2.3-alpha4-reference-policy-first-party-kinds-and-im-boundary', () => {
-  for (const kind of ['action-cards', 'plugin-reference', 'todo-reminder']) {
+  for (const kind of [
+    'action-cards',
+    'plugin-reference',
+    'todo-reminder',
+    'latest-reminder',
+    'cua-activity',
+    'cua-held-inputs',
+    'cua-inputs-released',
+    'session-auto-resume',
+    'timeline-priority',
+  ]) {
     assert.equal(isReferenceContextKind(kind), true, `${kind} must be non-user reference context`);
     const ch = classifyEventChannel(null, {
       seq: 1,
@@ -879,12 +889,11 @@ await test('dsh-0.2.3-alpha4-reference-policy-first-party-kinds-and-im-boundary'
   for (const strictKind of [
     'user',
     'retry',
+    'retry-rpc',
     'user-question-reply',
+    'sdk-user',
+    'user-rpc',
     'im',
-    'cua-held-inputs',
-    'cua-inputs-released',
-    'session-auto-resume',
-    'timeline-priority',
   ]) {
     assert.equal(isReferenceContextKind(strictKind), false, `${strictKind} must remain strict by default`);
     const ch = classifyEventChannel(null, {

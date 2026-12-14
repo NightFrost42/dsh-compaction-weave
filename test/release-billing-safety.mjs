@@ -714,11 +714,19 @@ await test('exports-version-locale-cordis-and-settings-rpc-guards-hold', async (
     }
   }
 
-  // Verify cordis.patch.yml wires gate and all 4 official presets.
+  // Verify cordis.patch.yml wires gate and all 5 official presets (each entry block must carry its own inject).
   const patchText = readFileSync(join(repoRoot, 'cordis.patch.yml'), 'utf8');
   assert.match(patchText, /name:\s*dsh-compaction-weave/);
-  for (const preset of ['preset-standard', 'preset-ptc', 'preset-minimal', 'preset-cordis']) {
-    assert.match(patchText, new RegExp(`id:\\s*${preset}[\\s\\S]*?compactionWeaveGate`));
+  const patchBlocks = patchText.split(/^(?=- )/m);
+  for (const preset of ['preset-standard', 'preset-chat', 'preset-ptc', 'preset-minimal', 'preset-cordis']) {
+    const idRe = new RegExp(`^-\\s+id:\\s*${preset}(?:\\s|$)`, 'm');
+    const block = patchBlocks.find((chunk) => idRe.test(chunk));
+    assert.ok(block, `cordis.patch.yml must declare - id: ${preset}`);
+    assert.match(
+      block,
+      /^\s+inject:\s*(?:\[[^\]]*\bcompactionWeaveGate\b[^\]]*\]|(?:\r?\n\s+-\s+compactionWeaveGate\b))/m,
+      `${preset} block must inject compactionWeaveGate`,
+    );
   }
 
   // Verify settings RPC validation & disk integrity on rejection.

@@ -1,5 +1,13 @@
 # 更新记录
 
+## [0.8.20] - 2026-12-15
+
+- **DSH `0.3.0-rc.1` / `0.3.0-rc.2` 宿主兼容适配**：
+  - **补齐 `preset-chat` 注入**（[`cordis.patch.yml`](cordis.patch.yml)、[`test/release-billing-safety.mjs`](test/release-billing-safety.mjs)）：新增 `- id: preset-chat` 与 `inject: [compactionWeaveGate]`，使 `chat` 预设同样接入 Weave 压缩入口；并收紧单测按每段 `- id:` 独立校验 `inject`，同时兼容旧 4 预设宿主的单条无害告警降级。
+  - **补齐 6 个一方非用户事件通道**（[`lib/reference-policy.js`](lib/reference-policy.js)、[`lib/reference-input.js`](lib/reference-input.js)、[`test/v070-compat-31-28-alpha2.mjs`](test/v070-compat-31-28-alpha2.mjs)）：将 DSH `0.3.0-rc.1/rc.2` 新增的一方通知通道 `latest-reminder`、`cua-activity`、`cua-held-inputs`、`cua-inputs-released`、`session-auto-resume`、`timeline-priority` 纳入 `REFERENCE_CONTEXT_KINDS`，并将 `latest-reminder` 纳入可压缩参考投影（`COMPACTABLE_REFERENCE_KINDS`），避免系统提醒或 CUA 状态通知被误判为不可丢失的用户指令；真实用户输入通道（`user`、`retry`、`retry-rpc`、`user-question-reply`、`sdk-user`、`user-rpc`）仍保持严格拦截。
+  - **对齐 `dsh-token-meter@0.3.0` 系统消息计量与宿主复用**（[`lib/meter.js`](lib/meter.js)、[`lib/engine/span-commit.js`](lib/engine/span-commit.js)、[`lib/engine/migration.js`](lib/engine/migration.js)）：`estimateHostHeuristicSystemMessage` 按 `0.3.0` 宿主口径对齐为对文本块先 `trim()`、跳过空块、非空块间按 `+2` 换行拼接计算字符长度并在全空时返回 `0`；`estimateHostHeuristicSpan` 新增可选 `tokenMeter` 参数并在 [`span-commit.js`](lib/engine/span-commit.js) 与 [`migration.js`](lib/engine/migration.js) 传入 `engine.ctx?.tokenMeter`（接受合法 `0` 返回值），消除 `compaction/summary` 的 `shadowedTokenCount` 与宿主 `contextPressure` 表面计量漂移，同时继续兼容 `0.2.2-rc.5` 旧宿主计量函数。
+- **新增多宿主集成测试与 5 版本回归验证**（[`test/integration/native-rc2-compat.mjs`](test/integration/native-rc2-compat.mjs)）：覆盖 5 预设与旧 4 预设补丁校验、新增 6 通道与用户通道分类及 `latest-reminder` 投影、全宿主通用的 `estimateHostHeuristicSpan` 零漂移校验，以及 `0.3.0+` 真实 `AgentLoop` + `SystemPrompt` `needsRebuild` + `TokenMeter` + `agents.resume` 端到端测试。离线全量 136 套（`2,066` 项）与 DSH `0.2.2-rc.5`、`0.2.3-alpha.4`、`0.3.0-alpha.1`、`0.3.0-rc.1`、`0.3.0-rc.2` 五套真实宿主回归（147 套，分别通过 `2,208`、`2,208`、`2,209`、`2,209`、`2,209` 项）全部 0 失败通过。
+
 ## [0.8.19] - 2026-12-13
 
 - **恢复与错误诊断（[#65](https://github.com/NightFrost42/dsh-compaction-weave/issues/65)）**　内存恢复补写 `compaction/end` 与 `resetBreakerFor` 统一遵守 `session/end-seed` 边界，杜绝在重载种子之后追加孤立 `compaction/end` 导致 v4 日志损坏；热恢复还原表面后补齐落盘刷新，并将残留的纯对象错误包装统一切换为脱敏可读的 `safeErrorText()`（不再输出 `[object Object]`）。
