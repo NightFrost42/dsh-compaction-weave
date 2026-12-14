@@ -1006,6 +1006,14 @@ async function withRpcHarness(fn, base = {}) {
   }
 }
 
+await test('fallback roster returns only picker fields', () => withRpcHarness(async h => {
+  h.services.set('agentPresets', { list: async () => [{ id: 'demo', name: 'Demo', description: 'omit', broken: 'omit' }] });
+  const response = await h.invokeRpc({ method: 'fallback-presets' });
+  assert.deepEqual(response.value, { presets: [{ id: 'demo', name: 'Demo', broken: true, fallbackState: 'pending' }] });
+  h.runtime.registerEngine({ presetId: 'demo' });
+  assert.equal((await h.invokeRpc({ method: 'fallback-presets' })).value.presets[0].fallbackState, 'detected');
+}));
+
 await test('status-uses-one-state-snapshot-and-honors-persisted-and-in-memory-breakers', () => withRpcHarness(async h => {
   const id = 'reopen-session';
   const job = {

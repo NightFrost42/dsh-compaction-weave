@@ -87,4 +87,4 @@ The `lib/` runtime comprises `95` `lib/**/*.js` source files (**`94` non-client 
 | `transaction*.js`, `journal.js`, `state.js`, `session-backup.js`, `bili-conflict.js` | Transactions, worker-safe locks, full backups, and `billion-context` migration |
 | `failure-diagnostics.js`, `audit-reject.js`, `audit-fallback.js`, `reconstruct.js` | Redacted diagnostics, `missing-window` / `sourceKind` surfacing, instant pinned fallback, and deterministic line repair |
 | `settings-schema.js`, `summary-config.js`, `client.js` | Settings SSOT, hot storage, and localized UI |
-| `test/` | Offline regression suites (`136`; legacy prose regex specs archived in `test/archived-regex/`) and DSH host integration suites (`10`) |
+| `test/` | Offline regression suites (`139`; legacy prose regex specs archived in `test/archived-regex/`) and DSH host integration suites (`11`) |
