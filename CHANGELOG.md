@@ -1,5 +1,21 @@
 # 更新记录
 
+## [0.8.21] - 2026-12-16
+
+### 修复与行为调整
+
+- **修复 `windowProviderMap` 覆盖与旧记录恢复边界（#73）**：
+  - `lib/window.js` 中，当 `windowProviderMap` 精确映射解除或清除了此前被锁定的 `safetyWindow` 时，同步抬升或恢复 `window` 与 `firstResolved`，并持久化 `mappedWindow` 与单调 `adapterCeiling`，避免恢复态继续沿用过期窄窗。
+  - 为遗留的 `safetyWindow < window` 记录增加安全边界保护（`hasLegacyCeilingRisk`）：在 `adapter` 查询失败时保留保守下界，继承旧 `source: 'adapter'` 记录的 `adapterCeiling`，并在 Q13 场景下保留遗留 `source: 'config'` 记录的清空恢复行为，确保通过 `validateWindowRecord` 一致性校验。
+- **修复自动续跑预算耗尽报告与断点物化（#72）**：
+  - `lib/client.js` 中 `shareableSessionReport` 的安全诊断码白名单将不存在的 `CONTINUATION_BUDGET_EXHAUSTED` 修正为引擎实际抛出的 `CONTINUATION_CALL_BUDGET`，并补齐其余 6 个安全诊断码。
+  - `lib/engine/fallback-guards.js` 中 `handleAutoBatchFailure` 在自动连续压缩于 `0` 个已提交 chunk 时遇到 `CONTINUATION_CALL_BUDGET` 失败后，会校验有效的 `continuationPending`（`readPendingContinuation` + `assertPendingSource`），且在不覆盖已有 `resumableCompaction`、不持久化 hook `focusInstruction` / `softenCoverageForFocus` 的前提下，基于 `engine._shadowedTokens(session, pending.seqs)` 物化 `paused_budget` 状态的 `resumableCompaction` 供用户后续手动续跑。
+
+### 验证
+
+- `npm test`：136 个离线测试集全部通过（`2,071` 项检查，`0` 失败）。
+- 5 套本地 DSH 宿主回归全部通过：`0.2.2-rc.5`（`2,213` 项）、`0.2.3-alpha.4`（`2,213` 项）、`0.3.0-alpha.1`（`2,214` 项）、`0.3.0-rc.1`（`2,214` 项）、`0.3.0-rc.2`（`2,214` 项），均为 `0` 失败。
+
 ## [0.8.20] - 2026-12-15
 
 - **DSH `0.3.0-rc.1` / `0.3.0-rc.2` 宿主兼容适配**：
