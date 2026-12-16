@@ -174,10 +174,36 @@ await test('under-threshold-and-disabled-do-not-call-summary',async()=>{
 });
 await test('summary-failure-keeps-surface-and-requeues-input-before-main',async()=>{
   const f=await fixture({fail:true});try{
+    // High watermark (>= 50% of 45K contextWindow) must keep blocking and requeue input
+    f.engine.ctx.llm.resolveModelInfo=async()=>({contextWindow:45000});
     await assert.rejects(f.run(),e=>e.code==='COMPACTION_AUTOMATIC_BLOCKED');assert.ok(f.calls()>0);assert.equal(f.mainCalls(),0);assert.deepEqual(f.session.surface.nodes,f.original);
     assert.deepEqual(f.agent.inbox.nextStep,[f.incoming]);
     assert.ok(f.session.snapshotEvents().some(e=>e.type==='agent/inbox/spliced'&&e.data.target==='next-step'&&e.data.inserted[0]?.id===f.incoming.id));
   }finally{await f.close();}
+});
+await test('low-watermark-idle-summary-failure-allows-main-with-warn-and-diagnostic',async()=>{
+  const f=await fixture({fail:true});try{
+    const warns=[];
+    f.engine.ctx.logger={info(){},warn:(m)=>warns.push(String(m))};
+    const res=await f.run();
+    assert.equal(res.kind,'enter');
+    assert.ok(f.calls()>0);
+    assert.equal(f.mainCalls(),1,'low-watermark idle failure must allow normal turn to proceed');
+    assert.deepEqual(f.session.surface.nodes,f.original);
+    assert.equal(f.agent.inbox.nextStep.length,0);
+    assert.ok(warns.some(w=>w.includes('low watermark')&&/(SUMMARY_ALL_FAILED|AUTHENTICATION_FAILED)/.test(w)));
+    // Unresolvable spec (defaultMaxTokens >= contextWindow) conservatively keeps blocking even at low tokens
+    f.engine.ctx.llm.resolveModelInfo=async()=>({contextWindow:1000000,defaultMaxTokens:1000000});
+    await assert.rejects(f.run(),e=>e.code==='COMPACTION_AUTOMATIC_BLOCKED');
+    assert.equal(f.mainCalls(),1);
+  }finally{await f.close();}
+  // Fatal COMPACTION_INVALID_BUDGET at low watermark must still block immediately and restore input
+  const fBudget=await fixture({fail:false});try{
+    fBudget.engine._compactManual=async()=>{throw Object.assign(new Error('invalid budget'),{code:'COMPACTION_INVALID_BUDGET'});};
+    await assert.rejects(fBudget.run(),e=>e.code==='COMPACTION_AUTOMATIC_BLOCKED'&&(e.failureCode==='COMPACTION_INVALID_BUDGET'||e.cause?.code==='COMPACTION_INVALID_BUDGET'));
+    assert.equal(fBudget.mainCalls(),0);
+    assert.deepEqual(fBudget.agent.inbox.nextStep,[fBudget.incoming]);
+  }finally{await fBudget.close();}
 });
 await test('closed-tool-pair-is-kept-balanced-at-resume',async()=>{
   const f=await fixture({closedTools:true});try{

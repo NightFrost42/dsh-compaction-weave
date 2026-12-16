@@ -419,7 +419,7 @@ await test('1-repeated-migration-failures-across-migrateBili-and-pre-step-trip-b
   try {
     seedProxyRawBiliHistory(f);
 
-    // Attempt 1: initial migrateBiliSession fails -> failures = 1, lastFailureCode recorded, resumable = interrupted (canAutoResume = true)
+    // Attempt 1: initial migrateBiliSession fails -> failures = 1, lastFailureCode recorded, resumable = interrupted (canAutoResume = false for migration!)
     await assert.rejects(
       f.engine.migrateBiliSession(f.session, { agent: f.agent, backend: f.backend, sessionPersistence: f.backend }),
     );
@@ -430,23 +430,27 @@ await test('1-repeated-migration-failures-across-migrateBili-and-pre-step-trip-b
     const res1 = readResumableCompaction(f.engine.sessionState, f.session.id);
     assert.equal(res1?.status, 'interrupted');
     assert.equal(res1?.consecutiveFailures, 1);
-    assert.equal(publicResumableSummary(res1)?.canAutoResume, true);
+    assert.equal(publicResumableSummary(res1)?.canAutoResume, false);
 
-    // Open a turn so agent/pre-step triggers auto-resume on user turns (below threshold -> allowed to enter main after pause)
+    // Open a turn and verify ordinary chat agent/pre-step NEVER auto-resumes interrupted migration
     f.session.append('turn/start', { turn: 2 });
+    const callsBeforeChat = f.llmCalls.length;
+    const chatStep = await f.runPreStep([]);
+    assert.equal(chatStep.enteredMain, true, 'ordinary chat turn must not auto-resume interrupted migration');
+    assert.equal(f.llmCalls.length, callsBeforeChat, 'ordinary chat turn must make 0 hidden migration LLM calls');
 
-    // Attempt 2: agent/pre-step auto-resumes -> fails -> failures = 2, consecutiveFailures = 2 (still interrupted, not yet paused_failure)
-    await assert.rejects(f.runPreStep([]), (e) => e?.code === 'COMPACTION_AUTOMATIC_BLOCKED');
+    // Attempt 2: explicit resume fails -> failures = 2, consecutiveFailures = 2 (still interrupted, not yet paused_failure)
+    await assert.rejects(f.engine.resumeCompactionFor(f.session, { agent: f.agent }));
     const st2 = f.engine.sessionState.read(f.session.id);
-    assert.equal(st2.failures, 2, 'auto-resume failure #2 must increment state.failures to 2');
+    assert.equal(st2.failures, 2, 'resume failure #2 must increment state.failures to 2');
     assert.equal(st2.stopped, false);
     const res2 = readResumableCompaction(f.engine.sessionState, f.session.id);
     assert.equal(res2?.status, 'interrupted');
     assert.equal(res2?.consecutiveFailures, 2);
-    assert.equal(publicResumableSummary(res2)?.canAutoResume, true);
+    assert.equal(publicResumableSummary(res2)?.canAutoResume, false);
 
-    // Attempt 3: agent/pre-step auto-resumes -> fails -> reaches failureThreshold (3) -> stopped: true, paused_failure, canAutoResume: false!
-    await assert.rejects(f.runPreStep([]), (e) => e?.code === 'COMPACTION_AUTOMATIC_BLOCKED');
+    // Attempt 3: explicit resume fails -> reaches failureThreshold (3) -> stopped: true, paused_failure, canAutoResume: false!
+    await assert.rejects(f.engine.resumeCompactionFor(f.session, { agent: f.agent }));
     const st3 = f.engine.sessionState.read(f.session.id);
     assert.equal(st3.failures, 3, 'failure #3 must increment state.failures to 3');
     assert.equal(st3.stopped, true, 'failure #3 must trip circuit breaker stopped === true');
@@ -518,8 +522,19 @@ for (const trigger of ['migration', 'manual']) {
       let attempts = 0;
       f.engine._compactManual = async () => ({ compactionId: `claimed-${++attempts}` });
       f.session.append('turn/start', { turn: 2 });
+      if (trigger === 'migration') {
+        assert.equal((await f.runPreStep([])).enteredMain, true, 'migration must not auto-resume on pre-step');
+        assert.equal(attempts, 0);
+      }
       for (let i = 1; i <= 2; i++) {
-        await assert.rejects(f.runPreStep([]), error => error.code === 'COMPACTION_AUTOMATIC_BLOCKED');
+        if (trigger === 'migration') {
+          await assert.rejects(
+            f.engine.resumeCompactionFor(f.session, { agent: f.agent }),
+            error => error.code === 'COMPACTION_STOPPED' || /did not advance|made no progress|did not reduce/i.test(error.message),
+          );
+        } else {
+          await assert.rejects(f.runPreStep([]), error => error.code === 'COMPACTION_AUTOMATIC_BLOCKED');
+        }
         const job = readResumableCompaction(f.engine.sessionState, f.session.id);
         assert.deepEqual(job.remainingSeqs, seqs);
         assert.equal(job.completedChunks, 1);
@@ -668,7 +683,8 @@ await test('2-repeated-recoverPending-on-stale-running-counts-crashes-and-trips-
       if (crash < 3) {
         assert.equal(job?.status, 'interrupted');
         assert.equal(state.stopped, false);
-        assert.equal(publicResumableSummary(job)?.canAutoResume, true);
+        assert.equal(publicResumableSummary(job)?.canAutoResume, false, 'migration checkpoints never auto-resume');
+        assert.equal(publicResumableSummary({ ...job, trigger: 'manual' })?.canAutoResume, true);
       } else {
         assert.equal(job?.status, 'paused_failure', '3rd stale running crash must transition to paused_failure');
         assert.equal(state.stopped, true, '3rd stale running crash must trip breaker stopped === true');

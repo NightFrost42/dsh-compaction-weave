@@ -784,6 +784,205 @@ await test('tools-batch-chronological-sorts-before-36k-truncation-and-reports-pe
   }
 });
 
+await test('v0822-window-budget-guard-blocks-negative-allows-1m-map-and-warns-narrow-ui-rpc', async () => {
+  const root = await mkdtemp(join(testBaseRoot, 'weave-v0822-wguard-'));
+  const prevDshHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = join(root, 'dsh');
+  let engine = null;
+  let routeHandler = null;
+  let engineDispose = null;
+  try {
+    const engineRaw = { archiveDir: join(root, 'archive') };
+    const sessionId = `wguard-${randomUUID()}`;
+    const events = [{ seq: 0, time: Date.now(), type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: 'Hello' }] } }];
+    const session = {
+      id: sessionId,
+      surface: { nodes: [0], replaceGeneration: 0, contentGeneration: 0 },
+      get seq() { return events.length; },
+      eventAt: i => events[i],
+      snapshotEvents: () => [...events],
+      requestHeader: () => ({ config: { provider: 'p', model: 'm-1m', maxTokens: 256000 }, tools: [] }),
+    };
+    let runtime = null;
+    const sessions = new Map([[sessionId, session]]);
+    let resolveModelCalls = 0;
+    const ctx = {
+      on: () => () => {},
+      provide: (_n, svc) => {
+        if (svc && typeof svc.registerEngine === 'function') runtime = svc;
+        if (svc && typeof svc.compactNow === 'function') engine = svc;
+      },
+      inject: (deps, cb) => {
+        if (Array.isArray(deps) && deps.includes('webServer')) {
+          cb({
+            webServer: { register: spec => { routeHandler = spec.handler; return () => {}; } },
+            effect: fn => fn(),
+            on: () => () => {},
+          });
+        } else if (Array.isArray(deps) && deps.includes('sessions')) {
+          cb({ sessions });
+        } else if (Array.isArray(deps) && deps.includes('compactionWeaveRuntime')) {
+          return cb({ compactionWeaveRuntime: runtime });
+        }
+      },
+      logger: { info: () => {}, warn: () => {} },
+      sessions: Object.assign(sessions, { flush: async () => {} }),
+      tokenMeter: { measure: () => ({ nodes: [{ seq: 0, tokens: 100 }], totalTokens: 100 }) },
+      llm: {
+        async resolveModelInfo() {
+          resolveModelCalls += 1;
+          return { contextWindow: 1048576, defaultMaxTokens: 256000 };
+        },
+      },
+    };
+    apply(ctx, { engine: engineRaw });
+    engineDispose = applyEngine(ctx, engineRaw);
+
+    // Populate _lastSpec once, then reset resolveModelCalls to confirm collectWindowStatus never calls network resolveModelInfo
+    await engine._resolveSpec(
+      { session, options: { provider: 'p', model: 'm-1m' } },
+      { nodes: [{ seq: 0, tokens: 100 }], totalTokens: 100 },
+      new AbortController().signal,
+    );
+    resolveModelCalls = 0;
+
+    const callRpc = async payload => {
+      let rawOut = '';
+      await routeHandler(
+        Object.assign(Readable.from([Buffer.from(JSON.stringify(payload), 'utf8')]), {
+          method: 'POST',
+          headers: { host: '127.0.0.1', origin: 'http://127.0.0.1', 'content-type': 'application/json' },
+        }),
+        { statusCode: 0, setHeader() {}, end(c) { rawOut = String(c ?? ''); } },
+        { principal: { kind: 'owner' } },
+      );
+      return JSON.parse(rawOut);
+    };
+
+    const getRes = await callRpc({ method: 'get', params: { sessionId } });
+    assert.equal(getRes.ok, true);
+    assert.equal(resolveModelCalls, 0, 'collectWindowStatus must stay local without calling resolveModelInfo');
+    assert.equal(getRes.value.windowStatus.adapterWindow, 1048576);
+    assert.equal(getRes.value.windowStatus.reservedCompletionTokens, 256000);
+
+    // 1) Backend RPC allows windowProviderMap p/m-1m=200000 (scaled reserved=50000, effectiveBudget=150000 > 0)
+    const allowMapRes = await callRpc({
+      method: 'set',
+      params: { sessionId, windowProviderMap: { 'p/m-1m': 200000 } },
+    });
+    assert.equal(allowMapRes.ok, true, '1M model with p/m-1m=200000 must be allowed via reserve scaling');
+
+    // 2) Backend RPC hard-rejects windowFallback=196608 when rawReserved=256000 (effectiveBudget=-59392 <= 0)
+    await callRpc({ method: 'set', params: { sessionId, clear: ['windowProviderMap', 'windowFallback'] } });
+    const blockFallbackRes = await callRpc({
+      method: 'set',
+      params: { sessionId, windowFallback: 196608 },
+    });
+    assert.equal(blockFallbackRes.ok, false, 'windowFallback=196608 with rawReserved=256000 must be hard-rejected');
+    assert.equal(blockFallbackRes.error?.code, 'INVALID_WINDOW_MESSAGE_BUDGET');
+
+    // 3) UI test across zh & en: 1M map allowed, windowFallback=196608 blocked with red alert, narrow budget (<32768) shows yellow warning + saves, clearing works
+    for (const language of ['zh', 'en']) {
+      const uiRoot = await mkdtemp(join(testBaseRoot, `weave-v0822-ui-guard-${language}-`));
+      try {
+        const file = join(uiRoot, 'summary-config.json');
+        let currentStatus = {
+          source: 'adapter',
+          window: 1048576,
+          safetyWindow: 1048576,
+          adapterWindow: 1048576,
+          reservedCompletionTokens: 256000,
+          trusted: true,
+          provider: 'p',
+          model: 'm-1m',
+          windowClampMin: 65536,
+          effectiveWindowFallback: 200000,
+          clamped: false,
+        };
+        const h = await mountSettings({
+          language,
+          file,
+          rpcHandler: async payload => {
+            const res = await handleSummaryConfigRpc(payload, file);
+            if (['get', 'set', 'clear'].includes(payload.method)) {
+              return {
+                ...res,
+                inheritedWindowConfig: { windowFallback: null, defaultWindowFallback: 200000, windowClampMin: 65536, windowProviderMap: {} },
+                windowStatus: currentStatus,
+              };
+            }
+            return res;
+          },
+        });
+
+        // (a) Invalid windowFallback=196608 -> shows error alert AND blocks Save without calling RPC set
+        const reqsBefore = h.requests.length;
+        h.change('weave-window-fallback', '196608');
+        let tree = h.render();
+        const errAlert = find(tree, n => n.props?.['data-window-budget-alert'] === 'error');
+        assert.ok(errAlert, `${language} error alert must render when effectiveBudget <= 0`);
+        assert.match(textOf(errAlert), /-59392/);
+        await h.click('save');
+        assert.equal(h.requests.length, reqsBefore, 'UI must block RPC set when effectiveBudget <= 0');
+
+        // (b) Recommended p/m-1m=200000 -> clears error and allows Save cleanly!
+        h.change('weave-window-fallback', '');
+        h.change('weave-window-provider-map', 'p/m-1m=200000');
+        tree = h.render();
+        assert.equal(find(tree, n => n.props?.['data-window-budget-alert'] !== undefined), null);
+        await h.click('save');
+        assert.equal(h.requests.at(-1).method, 'set');
+        assert.deepEqual(h.requests.at(-1).params.windowProviderMap, { 'p/m-1m': 200000 });
+
+        // (c) Narrow positive budget (40000 - 16000 = 24000 < 32768) -> shows yellow warning and STILL allows Save
+        const hNarrow = await mountSettings({
+          language,
+          file,
+          rpcHandler: async payload => {
+            const res = await handleSummaryConfigRpc(payload, file);
+            if (['get', 'set', 'clear'].includes(payload.method)) {
+              return {
+                ...res,
+                inheritedWindowConfig: { windowFallback: null, defaultWindowFallback: 200000, windowClampMin: 65536, windowProviderMap: {} },
+                windowStatus: {
+                  source: 'fallback',
+                  window: 200000,
+                  safetyWindow: 200000,
+                  adapterWindow: null,
+                  reservedCompletionTokens: 16000,
+                  trusted: false,
+                  provider: 'other',
+                  model: 'small',
+                  windowClampMin: 65536,
+                  effectiveWindowFallback: 200000,
+                  clamped: false,
+                },
+              };
+            }
+            return res;
+          },
+        });
+        hNarrow.change('weave-window-provider-map', '');
+        hNarrow.change('weave-window-fallback', '40000');
+        tree = hNarrow.render();
+        const warnAlert = find(tree, n => n.props?.['data-window-budget-alert'] === 'warning');
+        assert.ok(warnAlert, `${language} warning alert must render for 0 < budget < 32768`);
+        assert.match(textOf(warnAlert), /24000/);
+        await hNarrow.click('save');
+        assert.equal(hNarrow.requests.at(-1).params.windowFallback, 40000);
+      } finally {
+        await rm(uiRoot, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    if (typeof engineDispose === 'function') engineDispose();
+    else engine?.dispose();
+    if (prevDshHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prevDshHome;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const r of results) {

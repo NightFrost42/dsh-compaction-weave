@@ -2275,6 +2275,176 @@ await test('p2-auto-pressure-tail-continuation-not-smaller-keeps-zero-failures-a
   }
 });
 
+await test('v0822-migration-preflight-and-non-auto-resume-on-ordinary-chat', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'weave-mig-v0822-'));
+  try {
+    // 1. Ordinary session: zero bili detection, strategy=null, estimatedSurfaceTokens=0 (skips token estimation!)
+    const ordinary = makeSessionFixture({ id: `ord-${randomUUID()}` });
+    ordinary.addSystem('System.');
+    ordinary.addUser('Ordinary long prompt ' + 'word '.repeat(200));
+    ordinary.addAssistant('Ordinary reply ' + 'detail '.repeat(200));
+    const ordDet = detectBiliSession(ordinary.session);
+    assert.equal(ordDet.detected, false);
+    assert.equal(ordDet.strategy, null);
+    assert.equal(ordDet.surfaceNodeCount, 2);
+    assert.equal(ordDet.estimatedSurfaceTokens, 0);
+
+    // 2. fold-adopt bili session -> strategy === 'fold-adopt', positive surfaceNodeCount & estimatedSurfaceTokens
+    const foldFix = makeSessionFixture({ id: `fold-${randomUUID()}` });
+    foldFix.addSystem('System.');
+    foldFix.session.append('user/message', {
+      id: randomUUID(),
+      role: 'user',
+      source: { kind: 'compact-checkpoint' },
+      content: [{ type: 'text', text: '<bili-snapshot v1 />\n[Compressed conversation section]\nLegacy summary block.' }],
+    }, { surfaceOp: 'append' });
+    foldFix.addUser('Follow-up question.');
+    const foldDet = detectBiliSession(foldFix.session);
+    assert.equal(foldDet.detected, true);
+    assert.equal(foldDet.strategy, 'fold-adopt');
+    assert.equal(foldDet.surfaceNodeCount, 2);
+    assert.ok(foldDet.estimatedSurfaceTokens > 0);
+
+    // 3. proxy-raw-rolling bili session -> strategy === 'proxy-raw-rolling' + RPC status passthrough + interrupted migration never auto-resumes on chat
+    const rawFix = makeSessionFixture({ id: `raw-${randomUUID()}`, sessionDir: join(root, 'raw-sess') });
+    rawFix.addSystem('System.');
+    rawFix.addUser('Keep requirement A.');
+    rawFix.addToolPair('acp_status', {}, '[ACP] acp_status result: active=true ' + 'history '.repeat(300));
+    rawFix.addAssistant('Working on it.');
+
+    const rawDet = detectBiliSession(rawFix.session);
+    assert.equal(rawDet.detected, true);
+    assert.equal(rawDet.strategy, 'proxy-raw-rolling');
+    assert.equal(rawDet.surfaceNodeCount, 4);
+    assert.ok(rawDet.estimatedSurfaceTokens > 100);
+
+    const hooks = new Map();
+    const sessions = new Map([[rawFix.session.id, rawFix.session]]);
+    let routeHandler = null;
+    let runtime = null;
+    let llmCalls = 0;
+    const ctx = {
+      on: (ev, fn) => {
+        if (!hooks.has(ev)) hooks.set(ev, []);
+        hooks.get(ev).push(fn);
+      },
+      provide: (_k, svc) => {
+        if (svc && typeof svc.registerEngine === 'function') runtime = svc;
+      },
+      inject: (deps, cb) => {
+        if (Array.isArray(deps) && deps.includes('webServer')) {
+          cb({
+            webServer: { register: (spec) => { routeHandler = spec.handler; return () => {}; } },
+            effect: (fn) => fn(),
+            on: () => () => {},
+          });
+        } else if (Array.isArray(deps) && deps.includes('sessions')) {
+          cb({ sessions });
+        } else if (Array.isArray(deps) && deps.includes('compactionWeaveRuntime')) {
+          return cb({ compactionWeaveRuntime: runtime });
+        }
+      },
+      logger: { info: () => {}, warn: () => {} },
+      sessions: Object.assign(sessions, { flush: async () => true }),
+      tokenMeter: {
+        measure: (s) => ({
+          nodes: s.surface.nodes.map((seq) => ({ seq, tokens: 13000 })),
+          totalTokens: s.surface.nodes.length * 13000,
+        }),
+      },
+      llm: {
+        async resolveModelInfo() { return { contextWindow: 65536, defaultMaxTokens: 2048 }; },
+        async *stream() {
+          llmCalls += 1;
+          yield { type: 'text-delta', text: makeStructuredSummary('Migrated after explicit resume.') };
+          yield { type: 'finish', kind: 'stop' };
+        },
+      },
+    };
+    const cfg = resolveConfig({
+      archiveDir: join(root, 'arch'),
+      stateDir: join(root, 'state'),
+      backupDir: join(root, 'bkp'),
+      diagnosticDir: join(root, 'diag'),
+      thresholdRatio: 0.5,
+      auto: true,
+      auditEnabled: false,
+      sessionMemoryMode: 'off',
+      language: 'en',
+    }).config;
+    mountGate(ctx, { engine: cfg });
+    const engine = new WeaveCompactionEngine(ctx, cfg);
+    engine.historyToolsAvailable = true;
+
+    const { publicResumableSummary, writeResumableCompaction } = await import('../lib/state.js');
+    const targetSeqs = rawFix.session.surface.nodes.slice(1);
+    writeResumableCompaction(engine.sessionState, rawFix.session.id, {
+      jobId: 'mig-interrupted-v0822',
+      trigger: 'migration',
+      status: 'interrupted',
+      interruptReason: 'cancelled',
+      remainingSeqs: targetSeqs,
+      remainingSourceSha256: engine._sourceHashForSeqs(rawFix.session, targetSeqs),
+      initialTotalNodes: targetSeqs.length,
+      completedNodes: 0,
+      initialTotalTokens: 2400,
+      completedTokens: 0,
+      completedChunks: 0,
+      waveCount: 0,
+      batchCheckpointSeqs: [],
+      allowForeignFallback: true,
+      consecutiveFailures: 0,
+    });
+    const stSummary = publicResumableSummary(engine.sessionState.read(rawFix.session.id).resumableCompaction);
+    assert.equal(stSummary.canAutoResume, false, 'interrupted migration summary must keep canAutoResume === false');
+
+    // RPC status exposes bili preflight fields + canAutoResume: false
+    const { Readable } = await import('node:stream');
+    let statusBody = '';
+    await routeHandler(
+      Object.assign(Readable.from([Buffer.from(JSON.stringify({ method: 'status', params: { sessionId: rawFix.session.id } }))]), {
+        method: 'POST',
+        headers: { host: '127.0.0.1', origin: 'http://127.0.0.1', 'content-type': 'application/json' },
+      }),
+      { statusCode: 0, setHeader() {}, end(c) { statusBody = String(c); } },
+      { principal: { kind: 'owner' } },
+    );
+    const rpcStatus = JSON.parse(statusBody).value;
+    assert.equal(rpcStatus.bili.strategy, 'proxy-raw-rolling');
+    assert.equal(rpcStatus.bili.surfaceNodeCount, 4);
+    assert.ok(rpcStatus.bili.estimatedSurfaceTokens > 100);
+    assert.equal(rpcStatus.resumable.canAutoResume, false);
+
+    // Ordinary chat turn (over thresholdTokens, below messageBudgetTokens)
+    ctx.tokenMeter.measure = (s) => ({
+      nodes: s.surface.nodes.map((seq) => ({ seq, tokens: 12000 })),
+      totalTokens: s.surface.nodes.length * 12000,
+    });
+    rawFix.session.append('turn/start', { turn: 2 });
+    const agent = {
+      session: rawFix.session,
+      options: { provider: 'p', model: 'm' },
+      inbox: { nextStep: [], nextTurn: [], prepend() {} },
+      runMaintenance: (fn) => fn(new AbortController().signal),
+    };
+    let enteredMain = false;
+    for (const fn of hooks.get('agent/pre-step') ?? []) {
+      await fn({ agent, signal: new AbortController().signal, messages: [] }, async () => { enteredMain = true; });
+    }
+    assert.equal(enteredMain, true, 'ordinary chat turn must proceed without auto-resuming interrupted migration');
+    assert.equal(llmCalls, 0, 'ordinary chat turn must perform 0 hidden migration LLM calls');
+
+    // Explicit manual resume completes migration cleanly
+    rawFix.session.append('turn/end', { turn: 2 });
+    const resumed = await engine.resumeCompactionFor(rawFix.session, { agent });
+    assert.ok(resumed, 'manual resumeCompactionFor must resume interrupted migration');
+    assert.ok(llmCalls >= 1);
+    assert.equal(detectBiliSession(rawFix.session).detected, false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 console.log(JSON.stringify({
   passed: results.filter((r) => r.pass).length,
   failed: results.filter((r) => !r.pass).length,

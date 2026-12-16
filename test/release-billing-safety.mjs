@@ -625,10 +625,12 @@ await test('idle-compaction-skips-tiny-history-for-zero-calls-and-preserves-inpu
 
   // (b) Idle compaction failure restores user inbox message intact & does not lose it!
   const failing = createEngineFixture({
+    windowTokens: 65536,
     extraConfig: {
       idleCompactionMinutes: 5,
       idleCompactionMinTokens: 100,
       auto: false,
+      summaryConcurrency: 1,
       summaryRetryCount: 0,
       failureThreshold: 1,
     },
@@ -637,7 +639,7 @@ await test('idle-compaction-skips-tiny-history-for-zero-calls-and-preserves-inpu
   try {
     failing.addSystem('Stable system.');
     failing.addUser('Keep integer cents.', 'user', now - 40 * MINUTE);
-    failing.addAssistant('Long idle session body. '.repeat(400), now - 30 * MINUTE);
+    failing.addAssistant('Long idle session body. '.repeat(5800), now - 30 * MINUTE);
     failing.session.append('turn/end', {}, { time: now - 29 * MINUTE });
     const userMsg = { id: 'u-preserve', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Please check deployment status.' }] };
     failing.session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [userMsg] }, { time: now });

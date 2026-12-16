@@ -136,10 +136,53 @@ await test('disabled-idle-preserves-old-hook-behavior',async()=>{
 });
 await test('idle-failure-blocks-and-restores-input-once-in-order',async()=>{
   const f=await fixture(),second={...input,id:'second'};f.engine._compactManual=async()=>{throw Object.assign(new Error('bad summary'),{code:'CONSTRAINT_LOST'});};
+  // High-watermark fixture (>= 50% of messageBudgetTokens) must keep blocking and restoring input in order
+  f.engine._measure=async()=>({nodes:[],totalTokens:110000});
+  f.engine._resolveSpec=async()=>({contextWindow:200000,messageBudgetTokens:192000,thresholdTokens:153600});
   const old=f.agent.session;
   f.agent.session=session([...Array.from({length:old.seq-1},(_,i)=>old.eventAt(i)),arrival(Date.now(),[second]),old.eventAt(old.seq-1)]);
   await assert.rejects(f.call([input,second]),e=>e.code==='COMPACTION_AUTOMATIC_BLOCKED');
   await assert.rejects(f.call([input,second]));assert.deepEqual(f.agent.inbox.nextStep,[input,second]);assert.deepEqual(f.calls,[]);
+});
+await test('low-watermark-idle-failure-allows-main-with-warn-while-fatal-codes-still-block',async()=>{
+  const warns=[];
+  const f=await fixture();
+  f.engine.ctx={...f.engine.ctx,logger:{info(){},warn:(m)=>warns.push(String(m))}};
+  f.engine._measure=async()=>({nodes:[],totalTokens:24000});
+  f.engine._resolveSpec=async()=>({contextWindow:200000,messageBudgetTokens:192000,thresholdTokens:153600});
+  let idleDiagCalls=0,captureCalls=0;
+  const origRun=f.engine.diagnostics.run.bind(f.engine.diagnostics);
+  const origCapture=f.engine.diagnostics.capture.bind(f.engine.diagnostics);
+  f.engine.diagnostics.run=async(sess,opts,fn)=>{if(opts?.trigger==='idle')idleDiagCalls+=1;return origRun(sess,opts,fn);};
+  f.engine.diagnostics.capture=async(...args)=>{captureCalls+=1;return origCapture(...args);};
+
+  // Non-fatal summary error at low watermark (< threshold && < 50% budget) skips idle summary, logs warn, runs _guardRequestBudget, and enters main
+  f.engine._compactManual=async()=>{throw Object.assign(new Error('upstream 502'),{code:'STREAM_ERROR'});};
+  await f.call([input]);
+  assert.deepEqual(f.calls,['guard','main']);
+  assert.equal(f.agent.inbox.nextStep.length,0);
+  assert.equal(idleDiagCalls,1,'diagnostic must be recorded once by diagnostics.run');
+  assert.equal(captureCalls,1,'diagnostics must be captured once by diagnostics.run without double-capture');
+  assert.ok(warns.some(w=>w.includes('low watermark')&&w.includes('STREAM_ERROR')));
+
+  // Fatal budget error at low watermark MUST still rethrow and restore claimed input
+  const fFatal=await fixture();
+  fFatal.engine._measure=async()=>({nodes:[],totalTokens:24000});
+  fFatal.engine._resolveSpec=async()=>({contextWindow:200000,messageBudgetTokens:192000,thresholdTokens:153600});
+  fFatal.engine._compactManual=async()=>{throw Object.assign(new Error('bad window'),{code:'COMPACTION_INVALID_BUDGET'});};
+  await assert.rejects(fFatal.call([input]),e=>e?.code==='COMPACTION_AUTOMATIC_BLOCKED'&&(e?.failureCode==='COMPACTION_INVALID_BUDGET'||e?.cause?.code==='COMPACTION_INVALID_BUDGET'));
+  assert.deepEqual(fFatal.calls,[]);
+  assert.deepEqual(fFatal.agent.inbox.nextStep,[input]);
+
+  // AbortError at low watermark MUST still rethrow immediately
+  const fAbort=await fixture();
+  fAbort.engine._measure=async()=>({nodes:[],totalTokens:24000});
+  fAbort.engine._resolveSpec=async()=>({contextWindow:200000,messageBudgetTokens:192000,thresholdTokens:153600});
+  const abortErr=Object.assign(new Error('aborted'),{name:'AbortError',code:'ABORTED'});
+  fAbort.engine._compactManual=async()=>{throw abortErr;};
+  await assert.rejects(fAbort.call([input]),e=>e===abortErr);
+  assert.deepEqual(fAbort.calls,[]);
+  assert.deepEqual(fAbort.agent.inbox.nextStep,[input]);
 });
 await test('idle-cancellation-keeps-claimed-input-and-does-not-count-as-failure',async()=>{
   const f=await fixture(),error=Object.assign(new Error('cancelled'),{name:'AbortError'});

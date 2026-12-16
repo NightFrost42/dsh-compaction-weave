@@ -462,6 +462,7 @@ await test('failure-diagnostics-captures-explicit-codes-and-chinese-explanations
     });
     assert.match(failureExplanation(wrappedBudget), /COMPACTION_INVALID_BUDGET.*contextWindow=4096.*reservedCompletionTokens=8192/);
     assert.match(failureExplanation(wrappedBudget), /windowProviderMap/);
+    assert.match(failureExplanation(wrappedBudget), /停用 Weave.*重启 DSH/);
 
     const wrappedRetain = Object.assign(new Error('automatic blocked'), {
       code: 'COMPACTION_AUTOMATIC_BLOCKED',

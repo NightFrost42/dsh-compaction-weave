@@ -856,6 +856,136 @@ await test('localCheckpointBudgetTokens-single-span-trailing-fixedText-and-diagn
   }
 });
 
+await test('v0822-non-prefix-initial-isolation-default-rebuild-and-partial-tool-call-guard', async () => {
+  const toolInput = {
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Inspect config.' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'tc-1', name: 'read_file', arguments: { path: 'a.js' } }] },
+      { role: 'tool', toolCallId: 'tc-1', toolName: 'read_file', content: [{ type: 'text', text: 'ok' }] },
+    ],
+    tools: [{ name: 'read_file', description: 'Read a file' }],
+  };
+
+  // 1) Explicit preservePrefixCache: false isolates immediately on attempt #1 even without rebuildIsolatedInput;
+  //    explicit preservePrefixCache: true leaves original messages/tools/toolHistory intact (zero KV loss!).
+  for (const preservePrefixCache of [false, true]) {
+    const f = makeChainArgs({
+      extraInput: toolInput,
+      extraOptions: { preservePrefixCache, retryCount: 0 },
+      async *stream() {
+        yield { type: 'text-delta', text: validV2Summary() };
+        yield { type: 'finish', kind: 'stop' };
+      },
+    });
+    const out = await summarizeWithChain(f.args);
+    assert.equal(f.calls.length, 1);
+    const req = f.calls[0];
+    if (preservePrefixCache === false) {
+      assert.equal(out.isolatedTranscript, true);
+      assert.equal(req.tools, undefined, 'tools must be stripped on preservePrefixCache=false');
+      assert.equal(req.toolHistory, undefined, 'toolHistory must be stripped on preservePrefixCache=false');
+      assert.equal(req.messages.some((m) => m.role === 'tool'), false, 'tool messages must be flattened on preservePrefixCache=false');
+    } else {
+      assert.equal(out.isolatedTranscript, false);
+      assert.ok(Array.isArray(req.tools) && req.tools.length === 1, 'preservePrefixCache=true must keep tools on 1st attempt');
+      assert.ok(Array.isArray(req.toolHistory) && req.toolHistory.length === 1, 'preservePrefixCache=true must keep toolHistory on 1st attempt');
+    }
+  }
+
+  // 2) Omitted rebuildIsolatedInput defaults to flattenToolInputForIsolation on SUMMARY_TOOL_CALL; null disables it.
+  {
+    const fDefault = makeChainArgs({
+      extraInput: toolInput,
+      extraOptions: { retryCount: 1 },
+      async *stream(_req, n) {
+        if (n === 1) {
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' };
+          yield { type: 'finish', kind: 'tool-calls' };
+          return;
+        }
+        yield { type: 'text-delta', text: validV2Summary('Recovered via default isolation.') };
+        yield { type: 'finish', kind: 'stop' };
+      },
+    });
+    const res = await summarizeWithChain(fDefault.args);
+    assert.equal(fDefault.calls.length, 2);
+    assert.equal(res.isolatedTranscript, true);
+    assert.equal(fDefault.calls[1].tools, undefined);
+    assert.equal(fDefault.calls[1].toolHistory, undefined);
+    assert.equal(hasToolIsolationRoute(fDefault.llm, 'p/m'), true);
+
+    const fDisabled = makeChainArgs({
+      extraInput: toolInput,
+      extraOptions: { retryCount: 1, rebuildIsolatedInput: null },
+      async *stream() {
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' };
+        yield { type: 'finish', kind: 'tool-calls' };
+      },
+    });
+    await assert.rejects(() => summarizeWithChain(fDisabled.args), (e) => e?.code === 'SUMMARY_TOOL_CALL');
+    assert.equal(fDisabled.calls.length, 1, 'explicit rebuildIsolatedInput: null disables isolation retry');
+  }
+
+  // 3) Partial text + tool call failing validation skips onExhaustionFallback, caches route, and retries isolated;
+  //    valid summary with sawToolCall (verdict.ok === true) passes without false rejection.
+  {
+    let fallbackCalls = 0;
+    const onExhaustionFallback = async () => {
+      fallbackCalls += 1;
+      return { rawText: 'SHOULD_NOT_BE_USED', summary: [{ type: 'text', text: 'SHOULD_NOT_BE_USED' }] };
+    };
+    const fPartial = makeChainArgs({
+      extraInput: toolInput,
+      extraOptions: {
+        retryCount: 1,
+        onExhaustionFallback,
+        validate: (res) => {
+          if (res.rawText.includes('HALF_SENTENCE')) {
+            assert.equal(res.sawToolCall, true, 'attempt 1 must report sawToolCall === true');
+            return { ok: false, code: 'SUMMARY_STRUCTURE_INVALID', message: 'truncated before tool call' };
+          }
+          assert.equal(res.sawToolCall, false, 'attempt 2 isolated retry must report sawToolCall === false');
+          return { ok: true };
+        },
+      },
+      async *stream(req, n) {
+        if (n === 1) {
+          yield { type: 'text-delta', index: 0, text: 'HALF_SENTENCE ' };
+          yield { type: 'block-start', index: 1, blockType: 'tool-call' };
+          yield { type: 'finish', kind: 'tool-calls' };
+          return;
+        }
+        assert.equal(req.tools, undefined);
+        assert.equal(req.toolHistory, undefined);
+        yield { type: 'text-delta', index: 0, text: validV2Summary('Clean summary after tool isolation.') };
+        yield { type: 'finish', kind: 'stop' };
+      },
+    });
+    const out = await summarizeWithChain(fPartial.args);
+    assert.equal(fallbackCalls, 0, 'truncated text with tool call must NEVER enter onExhaustionFallback');
+    assert.equal(fPartial.calls.length, 2);
+    assert.equal(out.isolatedTranscript, true);
+    assert.equal(hasToolIsolationRoute(fPartial.llm, 'p/m'), true);
+
+    // Valid output passes even when sawToolCall is true (verdict.ok === true)
+    const fValid = makeChainArgs({
+      extraInput: toolInput,
+      extraOptions: {
+        retryCount: 1,
+        validate: () => ({ ok: true }),
+      },
+      async *stream() {
+        yield { type: 'text-delta', index: 0, text: validV2Summary('Complete summary.') };
+        yield { type: 'block-start', index: 1, blockType: 'tool-call' };
+        yield { type: 'finish', kind: 'stop' };
+      },
+    });
+    const validOut = await summarizeWithChain(fValid.args);
+    assert.equal(fValid.calls.length, 1);
+    assert.equal(validOut.sawToolCall, true);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const r of results) {

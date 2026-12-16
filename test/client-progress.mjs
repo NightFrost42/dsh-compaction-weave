@@ -2793,6 +2793,96 @@ await test('issue63-bili-dismiss-persists-per-session-survives-count-growth-and-
   }
 });
 
+await test('v0822-migration-preflight-and-paused-interrupted-manual-resume-ui-zh-en', async () => {
+  for (const language of ['zh', 'en']) {
+    // 1. Pre-conversion fold-adopt preflight shows zero model cost
+    const hAdopt = mountProgressCard({
+      language,
+      handler: () => ({
+        active: false,
+        phase: 'idle',
+        bili: {
+          detected: true,
+          variant: 'authored',
+          strategy: 'fold-adopt',
+          surfaceNodeCount: 12,
+          estimatedSurfaceTokens: 4500,
+          foldBlockCount: 3,
+          biliToolCount: 0,
+          canConvert: true,
+          hasOpenTurn: false,
+        },
+        backup: { count: 0, items: [] },
+      }),
+    });
+    hAdopt.render({ sessionId: `sess-preflight-adopt-${language}` });
+    let tree = await hAdopt.settle();
+    const preAdopt = find(tree, n => n.props?.['data-bili-preflight'] === 'fold-adopt');
+    assert.ok(preAdopt, `${language} fold-adopt preflight row must render before conversion`);
+    assert.match(textOf(preAdopt), language === 'zh' ? /零模型费用/ : /zero model cost/i);
+    hAdopt.unmount();
+
+    // 2. Large proxy-raw-rolling session preflight shows rolling cost + volume + large-session recommendation
+    const hRoll = mountProgressCard({
+      language,
+      handler: () => ({
+        active: false,
+        phase: 'idle',
+        bili: {
+          detected: true,
+          variant: 'ranxianglei-proxy-raw',
+          strategy: 'proxy-raw-rolling',
+          surfaceNodeCount: 1250,
+          estimatedSurfaceTokens: 185000,
+          foldBlockCount: 0,
+          biliToolCount: 40,
+          canConvert: true,
+          hasOpenTurn: false,
+        },
+        backup: { count: 0, items: [] },
+      }),
+    });
+    hRoll.render({ sessionId: `sess-preflight-roll-${language}` });
+    tree = await hRoll.settle();
+    const preRoll = find(tree, n => n.props?.['data-bili-preflight'] === 'proxy-raw-rolling');
+    assert.ok(preRoll, `${language} proxy-raw-rolling preflight row must render`);
+    const rollText = textOf(preRoll);
+    assert.match(rollText, /1250/);
+    assert.match(rollText, /185k tok/);
+    assert.match(rollText, language === 'zh' ? /体量较大.*设置页配置便宜摘要模型/ : /Large session.*cheaper summary model/i);
+    hRoll.unmount();
+
+    // 3. Interrupted migration keeps Continue button visible and shows explicit non-auto-resume hint
+    const hPause = mountProgressCard({
+      language,
+      handler: () => ({
+        active: false,
+        phase: 'idle',
+        bili: { detected: true, variant: 'ranxianglei-proxy-raw', canConvert: true },
+        backup: { count: 0, items: [] },
+        resumable: {
+          jobId: 'mig-paused-1',
+          trigger: 'migration',
+          status: 'interrupted',
+          overallPercent: 35,
+          completedChunks: 2,
+          remainingNodes: 300,
+          canAutoResume: false,
+        },
+      }),
+    });
+    hPause.render({ sessionId: `sess-mig-manual-hint-${language}` });
+    tree = await hPause.settle();
+    const banner = find(tree, n => n.props?.['data-compaction-resumable'] === 'mig-paused-1');
+    assert.ok(banner);
+    assert.ok(hPause.byAction(banner, 'resume-compaction'), 'Continue migration button must remain visible');
+    const bannerText = textOf(banner);
+    assert.ok(bannerText.includes(hPause.dictionaries[language].resumeMigrationManualHint));
+    assert.equal(bannerText.includes(hPause.dictionaries[language].resumeAutoHint), false);
+    hPause.unmount();
+  }
+});
+
 console.log(JSON.stringify({
   passed: results.filter(r => r.pass).length,
   failed: results.filter(r => !r.pass).length,
