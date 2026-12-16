@@ -1528,6 +1528,43 @@ await test('breaker-settings-and-composer-dock-ui-zh-and-en', async () => {
     assert.equal(latest.resume.remainingNodes,9);
     assert.doesNotMatch(dock.copiedTexts.at(-1),/private|diag-42|home|sessionId/i);
     dock.clearTimers();
+
+    // Issue #72: shareableSessionReport must preserve CONTINUATION_CALL_BUDGET and safe diagnostic codes.
+    for (const code of [
+      'CONTINUATION_CALL_BUDGET',
+      'SUMMARY_STRUCTURE_INVALID',
+      'CONSTRAINT_POLARITY_LOST',
+      'CONTINUATION_TOO_LARGE',
+      'CONTINUATION_NOT_SMALLER',
+      'COMPACTION_INVALID_BUDGET',
+      'COMPACTION_RETAIN_EXCEEDS_THRESHOLD',
+    ]) {
+      mockState = {
+        ...mockState,
+        stopped: true,
+        lastFailureCode: code,
+        error: { code, message: 'PRIVATE_DETAIL' },
+        resumable: {
+          jobId: 'PRIVATE_JOB',
+          status: 'paused_budget',
+          trigger: 'pressure',
+          remainingNodes: 4,
+          completedChunks: 0,
+          canAutoResume: false,
+          sourceChanged: false,
+          orphanedPending: false,
+        },
+      };
+      const codeTree = await dock.settle({ sessionId: `s-i72-${code}` });
+      assert.ok(find(codeTree, (n) => n.props?.['data-action'] === 'resume-compaction'), `Resume button renders for ${code}`);
+      await find(codeTree, (n) => n.props?.['data-action'] === 'copy-redacted-diagnostic').props.onClick();
+      const copied = JSON.parse(dock.copiedTexts.at(-1));
+      assert.equal(copied.lastFailureCode, code);
+      assert.equal(copied.currentErrorCode, code);
+      assert.equal(copied.resume.orphanedPending, false);
+      assert.doesNotMatch(dock.copiedTexts.at(-1), /PRIVATE_DETAIL|PRIVATE_JOB/);
+      dock.clearTimers();
+    }
   }
 });
 

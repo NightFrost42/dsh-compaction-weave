@@ -19,6 +19,7 @@ import { buildCompactionInstruction } from '../lib/prompt.js';
 import { EN_V2_SECTION_TITLES } from '../lib/validate.js';
 import { withStageTraceContext } from '../lib/stage-trace.js';
 import { capacityLimit, resolveSummaryCapacity } from '../lib/summary-budget.js';
+import { SessionStateStore } from '../lib/state.js';
 import { lockWindow, lookupProviderWindow, resetWindowCache } from '../lib/window.js';
 
 const testBaseRoot = process.env.WEAVE_TEST_ROOT ?? tmpdir();
@@ -591,6 +592,193 @@ await test('multi-target-backup-fallback-never-pollutes-primary-diagnostics-or-s
   } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
+});
+
+await test('issue73-exact-window-map-lifts-legacy-and-small-locked-safetyWindow-and-persists-across-restarts', async () => {
+  resetWindowCache();
+  const root = await mkdtemp(join(testBaseRoot, 'weave-i73-'));
+  try {
+    const store = new SessionStateStore(join(root, 'state'));
+
+    // (a) Legacy 0.8.16 / 0.8.20 record without mappedWindow: window=1M, safetyWindow=524288
+    const legacySid = 'i73-legacy-' + randomUUID();
+    const legacyPersisted = {
+      window: 1_000_000,
+      firstResolved: 1_000_000,
+      safetyWindow: 524_288,
+      source: 'locked',
+      trusted: true,
+      provider: 'acme',
+      model: 'big-1m',
+    };
+    const liftedLegacy = lockWindow({
+      session: { id: legacySid },
+      persisted: legacyPersisted,
+      provider: 'acme',
+      model: 'big-1m',
+      adapterWindow: 1_000_000,
+      providerMap: { 'acme/big-1m': 1_000_000 },
+      fallback: 200_000,
+      clampMin: 65536,
+    });
+    assert.equal(liftedLegacy.safetyWindow, 1_000_000);
+    assert.equal(liftedLegacy.window, 1_000_000);
+    assert.equal(liftedLegacy.firstResolved, 1_000_000);
+    assert.equal(liftedLegacy.source, 'locked');
+
+    // (b) Session initially locked with window=524288, safetyWindow=524288 (adapter unavailable)
+    const smallSid = 'i73-small-' + randomUUID();
+    const initialSmall = lockWindow({
+      session: { id: smallSid },
+      provider: 'acme',
+      model: 'big-1m',
+      adapterWindow: undefined,
+      providerMap: { 'acme/big-1m': 524_288 },
+      fallback: 200_000,
+      clampMin: 65536,
+    });
+    assert.equal(initialSmall.window, 524_288);
+    assert.equal(initialSmall.safetyWindow, 524_288);
+    store.update(smallSid, (s) => ({ ...s, window: initialSmall }));
+
+    // Restart with bumped exact windowProviderMap -> safetyWindow & window/firstResolved lift cleanly to 1M
+    resetWindowCache();
+    const persistedBeforeBump = store.read(smallSid).window;
+    const liftedSmall = lockWindow({
+      session: { id: smallSid },
+      persisted: persistedBeforeBump,
+      provider: 'acme',
+      model: 'big-1m',
+      adapterWindow: undefined,
+      providerMap: { 'acme/big-1m': 1_000_000 },
+      fallback: 200_000,
+      clampMin: 65536,
+    });
+    assert.equal(liftedSmall.safetyWindow, 1_000_000);
+    assert.equal(liftedSmall.window, 1_000_000);
+    assert.equal(liftedSmall.firstResolved, 1_000_000);
+    assert.ok(liftedSmall.safetyWindow <= liftedSmall.window);
+    assert.equal(liftedSmall.source, 'locked');
+    store.update(smallSid, (s) => ({ ...s, window: liftedSmall }));
+
+    // Reopen again after restart: persisted record passes validateWindowRecord and remains 1M
+    resetWindowCache();
+    const reopened = lockWindow({
+      session: { id: smallSid },
+      persisted: store.read(smallSid).window,
+      provider: 'acme',
+      model: 'big-1m',
+      adapterWindow: 1_000_000,
+      providerMap: { 'acme/big-1m': 1_000_000 },
+      fallback: 200_000,
+      clampMin: 65536,
+    });
+    assert.equal(reopened.safetyWindow, 1_000_000);
+    assert.equal(reopened.window, 1_000_000);
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+await test('issue73-physical-adapter-ceiling-and-q13-monotonicity-and-clear-exact-map', async () => {
+  resetWindowCache();
+
+  // (a) Over-configured exact map 1M against real 128k adapter must stay capped at 128k
+  const s1 = { id: 'i73-cap-' + randomUUID() };
+  const l1 = lockWindow({
+    session: s1,
+    provider: 'acme',
+    model: 'mini',
+    adapterWindow: 128_000,
+    providerMap: { 'acme/mini': 524_288 },
+    fallback: 200_000,
+    clampMin: 65536,
+  });
+  assert.equal(l1.safetyWindow, 128_000);
+  const l2 = lockWindow({
+    session: s1,
+    persisted: l1,
+    provider: 'acme',
+    model: 'mini',
+    adapterWindow: 128_000,
+    providerMap: { 'acme/mini': 1_000_000 },
+    fallback: 200_000,
+    clampMin: 65536,
+  });
+  assert.equal(l2.safetyWindow, 128_000, 'real adapter ceiling must constrain safetyWindow even when exact map is raised');
+  assert.ok(l2.safetyWindow <= l2.window && l2.firstResolved === l2.window);
+
+  // (b) Unchanged exact map must still obey Q13 monotonic tightening on adapter jitter
+  const s2 = { id: 'i73-q13-' + randomUUID() };
+  const q1 = lockWindow({
+    session: s2,
+    provider: 'acme',
+    model: 'jit',
+    adapterWindow: 524_288,
+    providerMap: { 'acme/jit': 524_288 },
+    fallback: 200_000,
+    clampMin: 65536,
+  });
+  const q2 = lockWindow({
+    session: s2,
+    persisted: q1,
+    provider: 'acme',
+    model: 'jit',
+    adapterWindow: 200_000,
+    providerMap: { 'acme/jit': 524_288 },
+    fallback: 200_000,
+    clampMin: 65536,
+  });
+  assert.equal(q2.safetyWindow, 200_000);
+  const q3 = lockWindow({
+    session: s2,
+    persisted: q2,
+    provider: 'acme',
+    model: 'jit',
+    adapterWindow: 524_288,
+    providerMap: { 'acme/jit': 524_288 },
+    fallback: 200_000,
+    clampMin: 65536,
+  });
+  assert.equal(q3.safetyWindow, 200_000, 'unchanged exact map must not bounce safetyWindow back up after tightening');
+
+  // (c) Clearing an older small exact map does not clobber on untrusted timeout, and recovers on trusted adapter
+  const s3 = { id: 'i73-clear-' + randomUUID() };
+  const c1 = lockWindow({
+    session: s3,
+    provider: 'acme',
+    model: 'clearable',
+    adapterWindow: 1_000_000,
+    providerMap: { 'acme/clearable': 524_288 },
+    fallback: 200_000,
+    clampMin: 65536,
+  });
+  assert.equal(c1.safetyWindow, 524_288);
+  const cTimeout = lockWindow({
+    session: s3,
+    persisted: c1,
+    provider: 'acme',
+    model: 'clearable',
+    adapterWindow: undefined,
+    providerMap: {},
+    fallback: 200_000,
+    clampMin: 65536,
+  });
+  assert.equal(cTimeout.safetyWindow, 524_288, 'transient missing adapter must not downgrade or override with untrusted fallback');
+  const cRecovered = lockWindow({
+    session: s3,
+    persisted: cTimeout,
+    provider: 'acme',
+    model: 'clearable',
+    adapterWindow: 1_000_000,
+    providerMap: {},
+    fallback: 200_000,
+    clampMin: 65536,
+  });
+  assert.equal(cRecovered.safetyWindow, 1_000_000, 'clearing old small exact map restores trusted adapter capacity');
+  assert.equal(cRecovered.window, 1_000_000);
+  assert.equal(cRecovered.firstResolved, 1_000_000);
+  assert.equal('mappedWindow' in cRecovered, false);
 });
 
 console.log(

@@ -18,6 +18,7 @@ import {
   publicResumableSummary,
 } from '../lib/state.js';
 import { freezeContinuation, readPendingContinuation } from '../lib/continuation-pending.js';
+import { hasContinuation } from '../lib/continuation.js';
 import { createSessionBackup, summarizeBackups } from '../lib/session-backup.js';
 import { apply as applyRootPlugin, SUMMARY_RPC_PATH } from '../lib/index.js';
 import { apply as applyCompactCommand, decorateCompactCommand } from '../lib/command-compact.js';
@@ -1495,6 +1496,159 @@ await test('continuation-pending-source-changed-explanation-and-orphaned-pending
     assert.equal(st2.body?.resumable, null);
   } finally {
     await f.dispose();
+  }
+});
+
+await test('issue72-auto-continuation-budget-pause-exposes-resume-and-reuses-accepted-pages-e2e', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'weave-w4-i72-'));
+  const session = makeFakeSession(`w4-i72-${randomUUID().slice(0, 8)}`);
+  addSystem(session, 'Keep port=8443 active.');
+  addUser(session, 'Keep port=8443 active.\n' + 'init '.repeat(25_000));
+  addAssistant(session, 'seed '.repeat(25_000));
+
+  const calls = [];
+  let failOnNextAuto = false;
+  let failStartCall = 0;
+  const ctx = {
+    on() {},
+    provide() {},
+    logger: { info() {}, warn() {}, error() {} },
+    sessions: { get: (id) => (id === session.id ? session : undefined), async flush() {} },
+    tokenMeter: {
+      measure() {
+        const nodes = session.surface.nodes.map((seq) => ({
+          seq,
+          tokens: approxTokens(blocksToText(session.deriveEventMessage(session.eventAt(seq))?.content)),
+        }));
+        return { nodes, totalTokens: nodes.reduce((n, x) => n + x.tokens, 0) };
+      },
+    },
+    llm: {
+      async resolveModelInfo() {
+        return { contextWindow: 400_000, defaultMaxTokens: 4096 };
+      },
+      async *stream(options) {
+        calls.push(options);
+        if (failOnNextAuto && calls.length >= failStartCall + 2) {
+          throw Object.assign(new Error('transient upstream failure on page 1'), { code: 'ECONNRESET' });
+        }
+        yield { type: 'text-delta', text: makeValidContinuation('Keep port=8443 active.') };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      },
+    },
+  };
+  const config = resolveConfig({
+    storageDir: root,
+    archiveDir: join(root, 'archive'),
+    windowFallback: 400_000,
+    thresholdRatio: 0.4,
+    retainRatio: 0.05,
+    preserveRecentMessages: 1,
+    summaryInputMaxBytes: 80_000,
+    maxSummaryChunks: 16,
+    summaryConcurrency: 1,
+    summaryRetryCount: 1,
+    summaryRetryDelayMs: 0,
+    continuationMaxExtraCalls: 0,
+    failureThreshold: 3,
+    sessionMemoryMode: 'off',
+  }).config;
+  const engine = new WeaveCompactionEngine(ctx, config);
+  engine.historyToolsAvailable = true;
+  engine.log = () => {};
+  const agent = {
+    session,
+    options: { provider: 'p', model: 'm' },
+    async runMaintenance(fn) {
+      return fn(new AbortController().signal);
+    },
+  };
+
+  try {
+    // Establish a real prior continuation checkpoint so compactIfNeeded('pressure') enters tryAutoContinuationRegion.
+    await engine._compactNowInner(agent, new AbortController().signal, undefined, true);
+    assert.equal(hasContinuation(session), true, 'initial compaction must establish a continuation checkpoint');
+
+    for (let i = 0; i < 8; i += 1) {
+      if (i % 2 === 0) addUser(session, 'Keep port=8443 active.\n' + `blk${i} `.repeat(20_000));
+      else addAssistant(session, `blk${i} `.repeat(20_000));
+    }
+    const liveTail = addUser(session, 'Keep port=8443 active for final check.');
+    failStartCall = calls.length;
+    failOnNextAuto = true;
+
+    const runAutoPressure = async (turn) => {
+      session.append('turn/start', { turn });
+      try {
+        return await engine.compactIfNeeded(agent, 'pressure', new AbortController().signal);
+      } finally {
+        session.append('turn/end', { turn, reason: { kind: 'completed' } });
+      }
+    };
+
+    await assert.rejects(runAutoPressure(10), (err) => err?.code === 'CONTINUATION_CALL_BUDGET');
+
+    const pendingAfterPause = readPendingContinuation(engine.sessionState, session);
+    assert.ok(pendingAfterPause && pendingAfterPause.seqs.length > 0, 'continuationPending must remain saved');
+    const resumable = readResumableCompaction(engine.sessionState, session.id);
+    assert.ok(resumable, 'resumableCompaction must be materialized instead of leaving orphanedPending');
+    assert.equal(resumable.status, 'paused_budget');
+    assert.equal(resumable.interruptReason, 'budget_exhausted');
+    assert.equal(resumable.lastErrorCode, 'CONTINUATION_CALL_BUDGET');
+    assert.equal(resumable.completedChunks, 0);
+    assert.deepEqual(resumable.remainingSeqs, pendingAfterPause.seqs);
+
+    const summary = publicResumableSummary(resumable, {
+      stopped: engine.sessionState.read(session.id).stopped === true,
+      failureThreshold: config.failureThreshold,
+    });
+    assert.equal(summary.canAutoResume, false);
+    assert.equal(summary.status, 'paused_budget');
+
+    const harness = createRpcHarness(root, engine, session);
+    const stPaused = await harness.rpc('status', { sessionId: session.id });
+    assert.equal(stPaused.ok, true);
+    assert.equal(stPaused.body.resumable.status, 'paused_budget');
+    assert.equal(stPaused.body.resumable.canAutoResume, false);
+    assert.equal(Boolean(stPaused.body.resumable.orphanedPending), false);
+    assert.equal(Boolean(stPaused.body.resumable.sourceChanged), false);
+
+    // Normal message turn must NOT auto-resume paused_budget or spend LLM calls.
+    const callsBeforeChat = calls.length;
+    addUser(session, 'Normal follow-up message while paused.');
+    await assert.rejects(
+      runAutoPressure(11),
+      (err) => err?.code === 'CONTINUATION_CALL_BUDGET' || err?.code === 'COMPACTION_STOPPED',
+    );
+    assert.equal(calls.length, callsBeforeChat);
+
+    // Mutate check: verify a fresh mutation inside pending.seqs triggers sourceChanged: true, then restore before resuming.
+    const checkTargetEv = session.eventAt(pendingAfterPause.seqs.find((s) => session.eventAt(s)?.type === 'user/message') ?? pendingAfterPause.seqs[0]);
+    const origText = checkTargetEv.data.content[0].text;
+    checkTargetEv.data.content[0].text = origText + ' (mutated)';
+    const stDrifted = await harness.rpc('status', { sessionId: session.id });
+    assert.equal(stDrifted.body.resumable.status, 'paused_budget');
+    assert.equal(stDrifted.body.resumable.sourceChanged, true);
+    assert.equal(stDrifted.body.resumable.canAutoResume, false);
+    checkTargetEv.data.content[0].text = origText;
+
+    // Clicking Resume (manualRetry: true) grants fresh call budget, reuses accepted page 0, commits & cleans up.
+    failOnNextAuto = false;
+    const callsBeforeResume = calls.length;
+    const resumed = await engine.resumeCompactionFor(session, { manualRetry: true, agent });
+    assert.ok(resumed && resumed.completed !== false, 'manual resume must complete compaction');
+    assert.ok(resumed.continuation.resumedPages >= 1);
+    assert.equal(calls.length - callsBeforeResume, resumed.continuation.pages.length - resumed.continuation.resumedPages);
+    assert.equal(readResumableCompaction(engine.sessionState, session.id), null);
+    assert.equal(readPendingContinuation(engine.sessionState, session), null);
+    const finalState = engine.sessionState.read(session.id);
+    assert.equal(finalState.failures, 0);
+    assert.equal(finalState.stopped, false);
+    assert.equal(finalState.lastFailureCode, null);
+    assert.ok(session.surface.nodes.includes(liveTail.seq));
+  } finally {
+    engine.dispose();
+    await rm(root, { recursive: true, force: true });
   }
 });
 
