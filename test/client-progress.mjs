@@ -2880,6 +2880,36 @@ await test('v0822-migration-preflight-and-paused-interrupted-manual-resume-ui-zh
     assert.ok(bannerText.includes(hPause.dictionaries[language].resumeMigrationManualHint));
     assert.equal(bannerText.includes(hPause.dictionaries[language].resumeAutoHint), false);
     hPause.unmount();
+
+    // 4. Broken tool pairing with 0 fold blocks -> local-repair preflight renders zero-model local repair notice
+    const hRepair = mountProgressCard({
+      language,
+      handler: () => ({
+        active: false,
+        phase: 'idle',
+        bili: {
+          detected: true,
+          variant: 'ranxianglei-proxy-raw',
+          strategy: 'local-repair',
+          surfaceNodeCount: 45,
+          estimatedSurfaceTokens: 12000,
+          foldBlockCount: 0,
+          biliToolCount: 3,
+          hasBrokenToolPairing: true,
+          canConvert: true,
+          hasOpenTurn: false,
+        },
+        backup: { count: 0, items: [] },
+      }),
+    });
+    hRepair.render({ sessionId: `sess-preflight-repair-${language}` });
+    tree = await hRepair.settle();
+    const preRepair = find(tree, n => n.props?.['data-bili-preflight'] === 'local-repair');
+    assert.ok(preRepair, `${language} local-repair preflight row must render`);
+    const repairText = textOf(preRepair);
+    assert.match(repairText, language === 'zh' ? /本地修复工具配对.*零模型费用/ : /repair broken tool pairing locally.*zero model cost/i);
+    assert.doesNotMatch(repairText, language === 'zh' ? /分波重压/ : /rolling summarization/i);
+    hRepair.unmount();
   }
 });
 

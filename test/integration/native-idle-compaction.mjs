@@ -204,6 +204,22 @@ await test('low-watermark-idle-summary-failure-allows-main-with-warn-and-diagnos
     assert.equal(fBudget.mainCalls(),0);
     assert.deepEqual(fBudget.agent.inbox.nextStep,[fBudget.incoming]);
   }finally{await fBudget.close();}
+  // Wrapped partialCommit + RECOVERY_REQUIRED cause + _recoveryBlocked at low watermark must still block and restore input
+  const fPartial=await fixture({fail:false});try{
+    fPartial.engine._compactManual=async()=>{
+      fPartial.engine._recoveryBlocked.add(fPartial.engine._keyOf(fPartial.session));
+      throw Object.assign(new Error('partial commit recovery failure'),{
+        code:'commit',
+        compactionStage:'commit',
+        partialCommit:true,
+        causeCode:'RECOVERY_REQUIRED',
+        cause:Object.assign(new Error('recovery required'),{code:'RECOVERY_REQUIRED'}),
+      });
+    };
+    await assert.rejects(fPartial.run(),e=>e.code==='RECOVERY_REQUIRED'||e.code==='COMPACTION_AUTOMATIC_BLOCKED');
+    assert.equal(fPartial.mainCalls(),0);
+    assert.deepEqual(fPartial.agent.inbox.nextStep,[fPartial.incoming]);
+  }finally{await fPartial.close();}
 });
 await test('closed-tool-pair-is-kept-balanced-at-resume',async()=>{
   const f=await fixture({closedTools:true});try{

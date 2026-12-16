@@ -2376,7 +2376,7 @@ await test('v0822-migration-preflight-and-non-auto-resume-on-ordinary-chat', asy
     const engine = new WeaveCompactionEngine(ctx, cfg);
     engine.historyToolsAvailable = true;
 
-    const { publicResumableSummary, writeResumableCompaction } = await import('../lib/state.js');
+    const { publicResumableSummary, readResumableCompaction, writeResumableCompaction } = await import('../lib/state.js');
     const targetSeqs = rawFix.session.surface.nodes.slice(1);
     writeResumableCompaction(engine.sessionState, rawFix.session.id, {
       jobId: 'mig-interrupted-v0822',
@@ -2415,7 +2415,11 @@ await test('v0822-migration-preflight-and-non-auto-resume-on-ordinary-chat', asy
     assert.ok(rpcStatus.bili.estimatedSurfaceTokens > 100);
     assert.equal(rpcStatus.resumable.canAutoResume, false);
 
-    // Ordinary chat turn (over thresholdTokens, below messageBudgetTokens)
+    const warnings = [];
+    ctx.logger = { info: () => {}, warn: (m) => warnings.push(String(m)) };
+
+    // Ordinary chat turn (over thresholdTokens 31744, below messageBudgetTokens 63488):
+    // must NOT auto-resume, must skip pressure, and log actual compared limit (budget 63488, NOT threshold 31744)
     ctx.tokenMeter.measure = (s) => ({
       nodes: s.surface.nodes.map((seq) => ({ seq, tokens: 12000 })),
       totalTokens: s.surface.nodes.length * 12000,
@@ -2424,7 +2428,13 @@ await test('v0822-migration-preflight-and-non-auto-resume-on-ordinary-chat', asy
     const agent = {
       session: rawFix.session,
       options: { provider: 'p', model: 'm' },
-      inbox: { nextStep: [], nextTurn: [], prepend() {} },
+      inbox: {
+        nextStep: [],
+        nextTurn: [],
+        prepend(target, m) {
+          if (target === 'next-step') this.nextStep.unshift(m);
+        },
+      },
       runMaintenance: (fn) => fn(new AbortController().signal),
     };
     let enteredMain = false;
@@ -2433,6 +2443,44 @@ await test('v0822-migration-preflight-and-non-auto-resume-on-ordinary-chat', asy
     }
     assert.equal(enteredMain, true, 'ordinary chat turn must proceed without auto-resuming interrupted migration');
     assert.equal(llmCalls, 0, 'ordinary chat turn must perform 0 hidden migration LLM calls');
+    assert.ok(
+      warnings.some((w) => w.includes('budget 63488') && !w.includes('< 31744')),
+      'mid-band skip log must report actual budget ceiling instead of lower threshold',
+    );
+
+    // At/above messageBudgetTokens: must STILL skip pressure compaction (preserving migration checkpoint intact!),
+    // enter _guardRequestBudget (for both auto: true and auto: false), restore claimed user input, and hint /compact resume|/compact discard.
+    const incomingMsg = { id: 'msg-over-budget', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Next step.' }] };
+    ctx.tokenMeter.measure = (s) => ({
+      nodes: s.surface.nodes.map((seq) => ({ seq, tokens: 20000 })),
+      totalTokens: s.surface.nodes.length * 20000,
+    });
+    for (const autoFlag of [true, false]) {
+      engine.config = { ...engine.config, auto: autoFlag };
+      agent.inbox.nextStep = [];
+      let blockedErr = null;
+      try {
+        for (const fn of hooks.get('agent/pre-step') ?? []) {
+          await fn({ agent, signal: new AbortController().signal, messages: [incomingMsg] }, async () => {});
+        }
+      } catch (err) {
+        blockedErr = err;
+      }
+      assert.ok(blockedErr, `auto=${autoFlag} over budget with interrupted migration must throw`);
+      assert.equal(blockedErr.code, 'COMPACTION_AUTOMATIC_BLOCKED');
+      assert.equal(blockedErr.failureCode ?? blockedErr.cause?.code, 'COMPACTION_REQUEST_BUDGET_EXCEEDED');
+      assert.match(blockedErr.message, /\/compact resume.*\/compact discard/);
+      assert.deepEqual(agent.inbox.nextStep, [incomingMsg], 'claimed user input must be restored on budget block');
+      const kept = readResumableCompaction(engine.sessionState, rawFix.session.id);
+      assert.ok(kept && kept.jobId === 'mig-interrupted-v0822' && kept.trigger === 'migration',
+        'over-budget chat step must NEVER overwrite or delete the interrupted migration checkpoint');
+    }
+    engine.config = { ...engine.config, auto: true };
+    agent.inbox.nextStep = [];
+    ctx.tokenMeter.measure = (s) => ({
+      nodes: s.surface.nodes.map((seq) => ({ seq, tokens: 12000 })),
+      totalTokens: s.surface.nodes.length * 12000,
+    });
 
     // Explicit manual resume completes migration cleanly
     rawFix.session.append('turn/end', { turn: 2 });
@@ -2440,6 +2488,27 @@ await test('v0822-migration-preflight-and-non-auto-resume-on-ordinary-chat', asy
     assert.ok(resumed, 'manual resumeCompactionFor must resume interrupted migration');
     assert.ok(llmCalls >= 1);
     assert.equal(detectBiliSession(rawFix.session).detected, false);
+
+    // 4. Broken tool pairing with 0 fold blocks -> detectBiliSession reports strategy === 'local-repair'
+    const brokenFix = makeSessionFixture({ id: `broken-${randomUUID()}`, sessionDir: join(root, 'broken-sess') });
+    brokenFix.addSystem('System.');
+    brokenFix.addUser('Start.');
+    brokenFix.session.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      message: {
+        id: randomUUID(),
+        role: 'assistant',
+        source: { kind: 'model', provider: 'p', model: 'm' },
+        content: [{ type: 'tool-call', id: 'orphan-bili-call', name: 'acp_status', arguments: '{}' }],
+      },
+    }, { surfaceOp: 'append' });
+    brokenFix.addAssistant('Continuing without tool result.');
+    const brokenDet = detectBiliSession(brokenFix.session);
+    assert.equal(brokenDet.detected, true);
+    assert.equal(brokenDet.foldBlockCount, 0);
+    assert.equal(brokenDet.hasBrokenToolPairing, true);
+    assert.equal(brokenDet.strategy, 'local-repair');
   } finally {
     await rm(root, { recursive: true, force: true });
   }

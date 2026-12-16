@@ -984,6 +984,80 @@ await test('v0822-non-prefix-initial-isolation-default-rebuild-and-partial-tool-
     assert.equal(fValid.calls.length, 1);
     assert.equal(validOut.sawToolCall, true);
   }
+
+  // 4) Long multiline tool args (>600 chars) preserved verbatim, isError=true marked status=error,
+  //    language='auto' locks 'zh' from pre-flattened Chinese messages, and SUMMARY_TOOL_CALL honors extraGenerationBudget!
+  {
+    const longArgPayload = '{\n  "sql": "SELECT id, balance\\nFROM ledger_entries",\n  "note": "' + 'A'.repeat(900) + '"\n}';
+    const zhToolInput = {
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: '请排查这个错误并保持账本只读。' }] },
+        {
+          role: 'assistant',
+          content: [{ type: 'tool-call', id: 'tc-long', name: 'query_db', arguments: longArgPayload }],
+        },
+        {
+          role: 'tool',
+          toolCallId: 'tc-long',
+          toolName: 'query_db',
+          isError: true,
+          content: [{ type: 'text', text: 'permission denied' }],
+        },
+      ],
+      tools: [{ name: 'query_db', description: 'Run read-only query' }],
+    };
+
+    const flatZh = flattenToolInputForIsolation(zhToolInput);
+    const flatCallText = flatZh.messages[1].content[0].text;
+    assert.ok(flatCallText.includes('A'.repeat(900)), 'tool call arguments >600 chars must not be truncated');
+    assert.ok(flatCallText.includes('{\n  "sql": '), 'tool call argument multiline formatting must be preserved');
+    const flatResultText = blocksToText(flatZh.messages[2].content);
+    assert.match(flatResultText, /\[Historical tool result tool=query_db id=tc-long status=error\]/);
+
+    // language='auto' + preservePrefixCache=false must lock 'zh' from original user text (despite English tool headers)
+    const zhFix = makeChainArgs({
+      extraInput: zhToolInput,
+      extraOptions: { language: 'auto', preservePrefixCache: false, retryCount: 0 },
+      async *stream(req) {
+        const systemText = blocksToText(req.messages[0]?.content ?? []);
+        assert.match(systemText, /[\u4e00-\u9fff]/, 'isolated prompt must stay Chinese when original conversation is Chinese');
+        yield { type: 'text-delta', text: '## 1. 当前约束与参数\n保持账本只读。' };
+        yield { type: 'finish', kind: 'stop' };
+      },
+    });
+    const zhOut = await summarizeWithChain(zhFix.args);
+    assert.equal(zhOut.language, 'zh');
+
+    // SUMMARY_TOOL_CALL retry counts against extraGenerationBudget and stops when exhausted
+    const budgetOk = { used: 0, max: 1 };
+    const fBudgetOk = makeChainArgs({
+      extraInput: toolInput,
+      extraOptions: { retryCount: 2, extraGenerationBudget: budgetOk },
+      async *stream(_req, n) {
+        if (n === 1) {
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' };
+          yield { type: 'finish', kind: 'tool-calls' };
+          return;
+        }
+        yield { type: 'text-delta', text: validV2Summary('Allowed within extraGenerationBudget.') };
+        yield { type: 'finish', kind: 'stop' };
+      },
+    });
+    await summarizeWithChain(fBudgetOk.args);
+    assert.equal(budgetOk.used, 1, 'SUMMARY_TOOL_CALL isolated retry must consume extraGenerationBudget');
+
+    const budgetExhausted = { used: 1, max: 1 };
+    const fBudgetCap = makeChainArgs({
+      extraInput: toolInput,
+      extraOptions: { retryCount: 2, extraGenerationBudget: budgetExhausted },
+      async *stream() {
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' };
+        yield { type: 'finish', kind: 'tool-calls' };
+      },
+    });
+    await assert.rejects(() => summarizeWithChain(fBudgetCap.args), (e) => e?.code === 'SUMMARY_TOOL_CALL');
+    assert.equal(fBudgetCap.calls.length, 1, 'must NOT exceed extraGenerationBudget.max on SUMMARY_TOOL_CALL');
+  }
 });
 
 let passed = 0;

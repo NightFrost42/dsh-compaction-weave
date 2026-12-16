@@ -5,6 +5,7 @@ import {join} from 'node:path';
 import {idleResumeDue} from '../lib/idle-compaction.js';
 import {WeaveCompactionEngine} from '../lib/engine.js';
 import {resolveConfig} from '../lib/config.js';
+import {freezeContinuation} from '../lib/continuation-pending.js';
 
 const rows=[];
 async function test(name,fn){try{await fn();rows.push({name,pass:true});}catch(error){rows.push({name,pass:false,error:error.message,stack:error.stack});}}
@@ -183,6 +184,43 @@ await test('low-watermark-idle-failure-allows-main-with-warn-while-fatal-codes-s
   await assert.rejects(fAbort.call([input]),e=>e===abortErr);
   assert.deepEqual(fAbort.calls,[]);
   assert.deepEqual(fAbort.agent.inbox.nextStep,[input]);
+
+  // Wrapped partialCommit + RECOVERY_REQUIRED causeCode + _recoveryBlocked at low watermark MUST NEVER bypass
+  for (const makeErr of [
+    () => Object.assign(new Error('partial commit failure'), {
+      code: 'commit',
+      compactionStage: 'commit',
+      partialCommit: true,
+      causeCode: 'RECOVERY_REQUIRED',
+      cause: Object.assign(new Error('recovery journal open'), { code: 'RECOVERY_REQUIRED' }),
+    }),
+    () => Object.assign(new Error('persistence flush failed'), { code: 'persistence' }),
+    () => Object.assign(new Error('cancelled mid-idle'), { userCancelled: true, code: 'cancelled' }),
+  ]) {
+    const fWrap = await fixture();
+    fWrap.engine._measure = async () => ({ nodes: [], totalTokens: 24000 });
+    fWrap.engine._resolveSpec = async () => ({ contextWindow: 200000, messageBudgetTokens: 192000, thresholdTokens: 153600 });
+    const err = makeErr();
+    if (err.partialCommit) fWrap.engine._recoveryBlocked.add(fWrap.engine._keyOf(fWrap.agent.session));
+    fWrap.engine._compactManual = async () => { throw err; };
+    await assert.rejects(fWrap.call([input]));
+    assert.deepEqual(fWrap.calls, []);
+    assert.deepEqual(fWrap.agent.inbox.nextStep, [input]);
+  }
+
+  // Frozen continuation + low-watermark idle skippedError + auto: true must skip duplicate pressure summary in same turn
+  const fCont = await fixture();
+  fCont.engine.config = { ...fCont.engine.config, auto: true };
+  fCont.agent.session.deriveEventMessage = (ev) => ev?.type === 'user/message' ? ev.data : ev?.data?.message;
+  fCont.engine._measure = async () => ({ nodes: [{ seq: 0, tokens: 12000 }, { seq: 1, tokens: 12000 }], totalTokens: 24000 });
+  fCont.engine._resolveSpec = async () => ({ contextWindow: 200000, messageBudgetTokens: 192000, thresholdTokens: 153600 });
+  freezeContinuation(fCont.engine.sessionState, fCont.agent.session, [0, 1], 24000);
+  let pressureCalls = 0;
+  fCont.engine._compactManual = async () => { throw Object.assign(new Error('upstream 503'), { code: 'STREAM_ERROR' }); };
+  fCont.engine.compactIfNeeded = async () => { pressureCalls += 1; throw new Error('must not run duplicate pressure summary'); };
+  await fCont.call([input]);
+  assert.equal(pressureCalls, 0, 'low-watermark idle skippedError must prevent duplicate pressure summary on frozen continuation');
+  assert.deepEqual(fCont.calls, ['guard', 'main']);
 });
 await test('idle-cancellation-keeps-claimed-input-and-does-not-count-as-failure',async()=>{
   const f=await fixture(),error=Object.assign(new Error('cancelled'),{name:'AbortError'});

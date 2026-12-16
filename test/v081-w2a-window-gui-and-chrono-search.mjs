@@ -81,7 +81,7 @@ function find(node, predicate) {
   return node.children ? find(node.children, predicate) : null;
 }
 
-async function mountSettings({ language = 'zh', file, rpcHandler = null }) {
+async function mountSettings({ language = 'zh', file, rpcHandler = null, sessionId = '' }) {
   const clientSource = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8');
   let mod = null;
   let Section = null;
@@ -187,7 +187,7 @@ async function mountSettings({ language = 'zh', file, rpcHandler = null }) {
   const render = () => {
     stateIndex = 0;
     effectIndex = 0;
-    const tree = Section();
+    const tree = Section(sessionId ? { sessionId } : undefined);
     for (const slot of effects) {
       if (slot?.pending) {
         slot.pending = false;
@@ -795,13 +795,14 @@ await test('v0822-window-budget-guard-blocks-negative-allows-1m-map-and-warns-na
     const engineRaw = { archiveDir: join(root, 'archive') };
     const sessionId = `wguard-${randomUUID()}`;
     const events = [{ seq: 0, time: Date.now(), type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: 'Hello' }] } }];
+    let headerConfig = { provider: 'p', model: 'm-1m', maxTokens: 256000 };
     const session = {
       id: sessionId,
       surface: { nodes: [0], replaceGeneration: 0, contentGeneration: 0 },
       get seq() { return events.length; },
       eventAt: i => events[i],
       snapshotEvents: () => [...events],
-      requestHeader: () => ({ config: { provider: 'p', model: 'm-1m', maxTokens: 256000 }, tools: [] }),
+      requestHeader: () => ({ config: headerConfig, tools: [] }),
     };
     let runtime = null;
     const sessions = new Map([[sessionId, session]]);
@@ -862,6 +863,7 @@ await test('v0822-window-budget-guard-blocks-negative-allows-1m-map-and-warns-na
     const getRes = await callRpc({ method: 'get', params: { sessionId } });
     assert.equal(getRes.ok, true);
     assert.equal(resolveModelCalls, 0, 'collectWindowStatus must stay local without calling resolveModelInfo');
+    assert.equal(getRes.value.windowStatus.liveAdapterWindow, 1048576);
     assert.equal(getRes.value.windowStatus.adapterWindow, 1048576);
     assert.equal(getRes.value.windowStatus.reservedCompletionTokens, 256000);
 
@@ -872,25 +874,112 @@ await test('v0822-window-budget-guard-blocks-negative-allows-1m-map-and-warns-na
     });
     assert.equal(allowMapRes.ok, true, '1M model with p/m-1m=200000 must be allowed via reserve scaling');
 
-    // 2) Backend RPC hard-rejects windowFallback=196608 when rawReserved=256000 (effectiveBudget=-59392 <= 0)
+    // 2) Active 1M adapter route is NOT blocked by windowFallback=196608 (runtime stays at 1048576 -> 792576 > 0),
+    //    while switching to an unknown fallback route drops stale 1M/256K spec AND blocks windowFallback=196608 when rawReserved=256000!
     await callRpc({ method: 'set', params: { sessionId, clear: ['windowProviderMap', 'windowFallback'] } });
+    const allowFallbackOnAdapterRes = await callRpc({
+      method: 'set',
+      params: { sessionId, windowFallback: 196608 },
+    });
+    assert.equal(allowFallbackOnAdapterRes.ok, true, 'adapter-backed 1M route must not diverge from runtime on fallback edit');
+
+    // Switch header to q/m-small (no maxTokens) -> stale p/m-1m spec MUST NOT leak 1048576 or 256000
+    headerConfig = { provider: 'q', model: 'm-small' };
+    const switchedGet = await callRpc({ method: 'get', params: { sessionId } });
+    assert.equal(switchedGet.value.windowStatus.provider, 'q');
+    assert.equal(switchedGet.value.windowStatus.model, 'm-small');
+    assert.equal(switchedGet.value.windowStatus.liveAdapterWindow, null, 'stale adapterWindow must not leak across route switch');
+    assert.equal(switchedGet.value.windowStatus.adapterWindow, null);
+    assert.equal(switchedGet.value.windowStatus.reservedCompletionTokens, null, 'stale reservedCompletionTokens must not leak across route switch');
+
+    // Switch to unknown/fallback route with explicit maxTokens=256000 -> windowFallback=196608 MUST be hard-rejected (-59392 <= 0)
+    await callRpc({ method: 'set', params: { sessionId, clear: ['windowProviderMap', 'windowFallback'] } });
+    headerConfig = { provider: 'unknown', model: 'm-unknown', maxTokens: 256000 };
     const blockFallbackRes = await callRpc({
       method: 'set',
       params: { sessionId, windowFallback: 196608 },
     });
-    assert.equal(blockFallbackRes.ok, false, 'windowFallback=196608 with rawReserved=256000 must be hard-rejected');
+    assert.equal(blockFallbackRes.ok, false, 'fallback route with windowFallback=196608 and rawReserved=256000 must be hard-rejected');
     assert.equal(blockFallbackRes.error?.code, 'INVALID_WINDOW_MESSAGE_BUDGET');
 
-    // 3) UI test across zh & en: 1M map allowed, windowFallback=196608 blocked with red alert, narrow budget (<32768) shows yellow warning + saves, clearing works
+    // 2b) Locked wildcard cap p/*=200000 raised to p/*=300000 stays locked at safetyWindow=200000 without reserve scaling (-56000 <= 0) -> hard-rejected!
+    //     Unchanged window fields (e.g., saving summaryRetryCount) and unrelated route q/m=100000 MUST STILL save cleanly!
+    headerConfig = { provider: 'p', model: 'm-1m', maxTokens: 256000 };
+    await callRpc({ method: 'set', params: { sessionId, clear: ['windowProviderMap', 'windowFallback'] } });
+    engine.sessionState.update(sessionId, (state) => ({
+      ...state,
+      window: {
+        window: 200000,
+        firstResolved: 200000,
+        safetyWindow: 200000,
+        source: 'locked',
+        trusted: true,
+        provider: 'p',
+        model: 'm-1m',
+        adapterCeiling: 1048576,
+        byRoute: {
+          'p/m-1m': {
+            window: 200000,
+            firstResolved: 200000,
+            safetyWindow: 200000,
+            source: 'locked',
+            trusted: true,
+            provider: 'p',
+            model: 'm-1m',
+            adapterCeiling: 1048576,
+          },
+        },
+      },
+    }));
+    // Save valid p/*=200000 seed directly so prevSaved has p/*=200000 (then try raising to 300000 vs unrelated save)
+    const lockOkRes = await callRpc({
+      method: 'set',
+      params: { sessionId, windowProviderMap: { 'p/*': 200000 } },
+    });
+    assert.equal(lockOkRes.ok, true);
+    const raiseWildcardFail = await callRpc({
+      method: 'set',
+      params: { sessionId, windowProviderMap: { 'p/*': 300000 } },
+    });
+    assert.equal(raiseWildcardFail.ok, false, 'raising locked p/*=200000 wildcard to 300000 must fail (-56000 <= 0)');
+    assert.equal(raiseWildcardFail.error?.code, 'INVALID_WINDOW_MESSAGE_BUDGET');
+
+    const unrelatedRouteRes = await callRpc({
+      method: 'set',
+      params: { sessionId, summaryRetryCount: 2, windowProviderMap: { 'p/*': 200000, 'q/m-other': 100000 } },
+    });
+    assert.equal(unrelatedRouteRes.ok, true, 'adding unrelated q/m-other=100000 or saving retryCount must not be blocked');
+
+    // 3) UI test across zh & en: 1M map allowed, adapter fallback gives non-blocking warn, fallback route blocks -59392,
+    //    locked wildcard 200k->300k blocks -56000, clampMin=65536 (fallback=40000, reserved=48000 -> 17536) gives yellow warn + saves,
+    //    and non-window edits / cross-route saves + sessionId pass-through work cleanly!
     for (const language of ['zh', 'en']) {
       const uiRoot = await mkdtemp(join(testBaseRoot, `weave-v0822-ui-guard-${language}-`));
       try {
         const file = join(uiRoot, 'summary-config.json');
-        let currentStatus = {
+        const customSessionId = `ui-sess-${language}`;
+        const makeFallbackStatus = (reserved = 256000) => ({
+          source: 'fallback',
+          window: 200000,
+          safetyWindow: 200000,
+          adapterWindow: null,
+          liveAdapterWindow: null,
+          lockedEntry: { window: 200000, safetyWindow: 200000, source: 'fallback', trusted: false },
+          reservedCompletionTokens: reserved,
+          trusted: false,
+          provider: 'other',
+          model: 'small',
+          windowClampMin: 65536,
+          effectiveWindowFallback: 200000,
+          clamped: false,
+        });
+        const adapterStatus = {
           source: 'adapter',
           window: 1048576,
           safetyWindow: 1048576,
           adapterWindow: 1048576,
+          liveAdapterWindow: 1048576,
+          lockedEntry: { window: 1048576, safetyWindow: 1048576, source: 'adapter', trusted: true, adapterCeiling: 1048576 },
           reservedCompletionTokens: 256000,
           trusted: true,
           provider: 'p',
@@ -899,42 +988,121 @@ await test('v0822-window-budget-guard-blocks-negative-allows-1m-map-and-warns-na
           effectiveWindowFallback: 200000,
           clamped: false,
         };
-        const h = await mountSettings({
+
+        // (a) On active fallback route (no adapter): windowFallback=196608 -> red error alert (-59392) AND blocks Save without calling RPC set
+        const hFallbackErr = await mountSettings({
           language,
           file,
+          sessionId: customSessionId,
           rpcHandler: async payload => {
             const res = await handleSummaryConfigRpc(payload, file);
             if (['get', 'set', 'clear'].includes(payload.method)) {
               return {
                 ...res,
                 inheritedWindowConfig: { windowFallback: null, defaultWindowFallback: 200000, windowClampMin: 65536, windowProviderMap: {} },
-                windowStatus: currentStatus,
+                windowStatus: makeFallbackStatus(256000),
               };
             }
             return res;
           },
         });
-
-        // (a) Invalid windowFallback=196608 -> shows error alert AND blocks Save without calling RPC set
-        const reqsBefore = h.requests.length;
-        h.change('weave-window-fallback', '196608');
-        let tree = h.render();
+        assert.equal(hFallbackErr.requests.find(r => r.method === 'get')?.params?.sessionId, customSessionId);
+        const reqsBefore = hFallbackErr.requests.length;
+        hFallbackErr.change('weave-window-fallback', '196608');
+        let tree = hFallbackErr.render();
         const errAlert = find(tree, n => n.props?.['data-window-budget-alert'] === 'error');
-        assert.ok(errAlert, `${language} error alert must render when effectiveBudget <= 0`);
+        assert.ok(errAlert, `${language} error alert must render when fallback route effectiveBudget <= 0`);
         assert.match(textOf(errAlert), /-59392/);
-        await h.click('save');
-        assert.equal(h.requests.length, reqsBefore, 'UI must block RPC set when effectiveBudget <= 0');
+        await hFallbackErr.click('save');
+        assert.equal(hFallbackErr.requests.length, reqsBefore, 'UI must block RPC set when effectiveBudget <= 0 on fallback route');
 
-        // (b) Recommended p/m-1m=200000 -> clears error and allows Save cleanly!
-        h.change('weave-window-fallback', '');
-        h.change('weave-window-provider-map', 'p/m-1m=200000');
-        tree = h.render();
+        // (b) On adapter-backed 1M route: p/m-1m=200000 clears error and saves cleanly; windowFallback=196608 shows gentle warning and still allows Save
+        const hAdapter = await mountSettings({
+          language,
+          file,
+          sessionId: customSessionId,
+          rpcHandler: async payload => {
+            const res = await handleSummaryConfigRpc(payload, file);
+            if (['get', 'set', 'clear'].includes(payload.method)) {
+              return {
+                ...res,
+                inheritedWindowConfig: { windowFallback: null, defaultWindowFallback: 200000, windowClampMin: 65536, windowProviderMap: {} },
+                windowStatus: adapterStatus,
+              };
+            }
+            return res;
+          },
+        });
+        hAdapter.change('weave-window-fallback', '196608');
+        tree = hAdapter.render();
+        assert.equal(find(tree, n => n.props?.['data-window-budget-alert'] === 'error'), null, '1M adapter route must not show blocking error on fallback edit');
+        assert.ok(find(tree, n => n.props?.['data-window-budget-alert'] === 'warning'), '1M adapter route shows non-blocking warning on exhausted fallback');
+        hAdapter.change('weave-window-fallback', '');
+        hAdapter.change('weave-window-provider-map', 'p/m-1m=200000');
+        tree = hAdapter.render();
         assert.equal(find(tree, n => n.props?.['data-window-budget-alert'] !== undefined), null);
-        await h.click('save');
-        assert.equal(h.requests.at(-1).method, 'set');
-        assert.deepEqual(h.requests.at(-1).params.windowProviderMap, { 'p/m-1m': 200000 });
+        await hAdapter.click('save');
+        assert.equal(hAdapter.requests.at(-1).method, 'set');
+        assert.equal(hAdapter.requests.at(-1).params.sessionId, customSessionId);
+        assert.deepEqual(hAdapter.requests.at(-1).params.windowProviderMap, { 'p/m-1m': 200000 });
 
-        // (c) Narrow positive budget (40000 - 16000 = 24000 < 32768) -> shows yellow warning and STILL allows Save
+        // (c) Locked wildcard p/*=200000 -> raising to p/*=300000 blocks with -56000 error; saving retryCount or q/m-other=100000 succeeds!
+        await writeFile(file, JSON.stringify({ windowProviderMap: { 'p/*': 200000 } }), 'utf8');
+        const lockedWildStatus = {
+          source: 'locked',
+          window: 200000,
+          safetyWindow: 200000,
+          adapterWindow: 1048576,
+          liveAdapterWindow: 1048576,
+          lockedEntry: { window: 200000, safetyWindow: 200000, source: 'locked', trusted: true, adapterCeiling: 1048576 },
+          reservedCompletionTokens: 256000,
+          trusted: true,
+          provider: 'p',
+          model: 'm-1m',
+          windowClampMin: 65536,
+          effectiveWindowFallback: 200000,
+          clamped: false,
+        };
+        const hLocked = await mountSettings({
+          language,
+          file,
+          sessionId: customSessionId,
+          rpcHandler: async payload => {
+            const res = await handleSummaryConfigRpc(payload, file);
+            if (['get', 'set', 'clear'].includes(payload.method)) {
+              return {
+                ...res,
+                inheritedWindowConfig: { windowFallback: null, defaultWindowFallback: 200000, windowClampMin: 65536, windowProviderMap: {} },
+                windowStatus: lockedWildStatus,
+              };
+            }
+            return res;
+          },
+        });
+        // Unrelated field edit (summaryRetryCount) when existing saved p/*=200000 has -56000 must NOT be blocked!
+        hLocked.change('weave-summary-retry-count', '3');
+        await hLocked.click('save');
+        assert.equal(hLocked.requests.at(-1).method, 'set');
+        assert.equal(hLocked.requests.at(-1).params.summaryRetryCount, 3);
+
+        // Adding unrelated route q/m-other=100000 while keeping p/*=200000 must NOT be blocked!
+        hLocked.change('weave-window-provider-map', 'p/*=200000\nq/m-other=100000');
+        await hLocked.click('save');
+        assert.equal(hLocked.requests.at(-1).method, 'set');
+        assert.deepEqual(hLocked.requests.at(-1).params.windowProviderMap, { 'p/*': 200000, 'q/m-other': 100000 });
+
+        // Raising p/*=200000 to p/*=300000 MUST render error alert (-56000) and block Save!
+        const reqsBeforeWild = hLocked.requests.length;
+        hLocked.change('weave-window-provider-map', 'p/*=300000');
+        tree = hLocked.render();
+        const wildErr = find(tree, n => n.props?.['data-window-budget-alert'] === 'error');
+        assert.ok(wildErr, `${language} raising locked p/*=200000 to 300000 must show error alert`);
+        assert.match(textOf(wildErr), /-56000/);
+        await hLocked.click('save');
+        assert.equal(hLocked.requests.length, reqsBeforeWild);
+
+        // (d) clampMin=65536 with fallback=40000 and reserved=48000 -> 65536 - 48000 = 17536 > 0 (< 32768) shows yellow warning and allows Save!
+        await writeFile(file, JSON.stringify({}), 'utf8');
         const hNarrow = await mountSettings({
           language,
           file,
@@ -944,19 +1112,7 @@ await test('v0822-window-budget-guard-blocks-negative-allows-1m-map-and-warns-na
               return {
                 ...res,
                 inheritedWindowConfig: { windowFallback: null, defaultWindowFallback: 200000, windowClampMin: 65536, windowProviderMap: {} },
-                windowStatus: {
-                  source: 'fallback',
-                  window: 200000,
-                  safetyWindow: 200000,
-                  adapterWindow: null,
-                  reservedCompletionTokens: 16000,
-                  trusted: false,
-                  provider: 'other',
-                  model: 'small',
-                  windowClampMin: 65536,
-                  effectiveWindowFallback: 200000,
-                  clamped: false,
-                },
+                windowStatus: makeFallbackStatus(48000),
               };
             }
             return res;
@@ -966,8 +1122,8 @@ await test('v0822-window-budget-guard-blocks-negative-allows-1m-map-and-warns-na
         hNarrow.change('weave-window-fallback', '40000');
         tree = hNarrow.render();
         const warnAlert = find(tree, n => n.props?.['data-window-budget-alert'] === 'warning');
-        assert.ok(warnAlert, `${language} warning alert must render for 0 < budget < 32768`);
-        assert.match(textOf(warnAlert), /24000/);
+        assert.ok(warnAlert, `${language} warning alert must render for clamped fallback 65536 - 48000 = 17536`);
+        assert.match(textOf(warnAlert), /17536/);
         await hNarrow.click('save');
         assert.equal(hNarrow.requests.at(-1).params.windowFallback, 40000);
       } finally {
