@@ -1597,6 +1597,8 @@ await test('issue72-auto-continuation-budget-pause-exposes-resume-and-reuses-acc
     assert.equal(resumable.lastErrorCode, 'CONTINUATION_CALL_BUDGET');
     assert.equal(resumable.completedChunks, 0);
     assert.deepEqual(resumable.remainingSeqs, pendingAfterPause.seqs);
+    const expectedShadowed = engine._shadowedTokens(session, pendingAfterPause.seqs);
+    assert.equal(resumable.initialTotalTokens, expectedShadowed, 'initialTotalTokens must reflect real shadowed source tokens');
 
     const summary = publicResumableSummary(resumable, {
       stopped: engine.sessionState.read(session.id).stopped === true,
@@ -1612,6 +1614,7 @@ await test('issue72-auto-continuation-budget-pause-exposes-resume-and-reuses-acc
     assert.equal(stPaused.body.resumable.canAutoResume, false);
     assert.equal(Boolean(stPaused.body.resumable.orphanedPending), false);
     assert.equal(Boolean(stPaused.body.resumable.sourceChanged), false);
+    assert.equal(stPaused.body.resumable.remainingTokens, expectedShadowed, 'status.resumable.remainingTokens must match shadowed source tokens');
 
     // Normal message turn must NOT auto-resume paused_budget or spend LLM calls.
     const callsBeforeChat = calls.length;
@@ -1649,6 +1652,236 @@ await test('issue72-auto-continuation-budget-pause-exposes-resume-and-reuses-acc
   } finally {
     engine.dispose();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+await test('issue72-existing-resumable-preserved-and-precompact-hook-focus-reuses-progress-key', async () => {
+  // Part A: pre-existing larger resumableCompaction on disk must NOT be clobbered by auto CONTINUATION_CALL_BUDGET
+  {
+    const root = await mkdtemp(join(tmpdir(), 'weave-w4-i72-keep-'));
+    const session = makeFakeSession(`w4-i72-keep-${randomUUID().slice(0, 8)}`);
+    addSystem(session, 'Keep port=8443 active.');
+    addUser(session, 'Keep port=8443 active.\n' + 'init '.repeat(25_000));
+    addAssistant(session, 'seed '.repeat(25_000));
+
+    const calls = [];
+    let failOnNextAuto = false;
+    let failStartCall = 0;
+    const ctx = {
+      on() {},
+      provide() {},
+      logger: { info() {}, warn() {}, error() {} },
+      sessions: { get: (id) => (id === session.id ? session : undefined), async flush() {} },
+      tokenMeter: {
+        measure() {
+          const nodes = session.surface.nodes.map((seq) => ({
+            seq,
+            tokens: approxTokens(blocksToText(session.deriveEventMessage(session.eventAt(seq))?.content)),
+          }));
+          return { nodes, totalTokens: nodes.reduce((n, x) => n + x.tokens, 0) };
+        },
+      },
+      llm: {
+        async resolveModelInfo() {
+          return { contextWindow: 400_000, defaultMaxTokens: 4096 };
+        },
+        async *stream(options) {
+          calls.push(options);
+          if (failOnNextAuto && calls.length >= failStartCall + 2) {
+            throw Object.assign(new Error('transient upstream failure'), { code: 'ECONNRESET' });
+          }
+          yield { type: 'text-delta', text: makeValidContinuation('Keep port=8443 active.') };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+        },
+      },
+    };
+    const engine = new WeaveCompactionEngine(
+      ctx,
+      resolveConfig({
+        storageDir: root,
+        archiveDir: join(root, 'archive'),
+        windowFallback: 400_000,
+        thresholdRatio: 0.4,
+        retainRatio: 0.05,
+        preserveRecentMessages: 1,
+        summaryInputMaxBytes: 80_000,
+        maxSummaryChunks: 16,
+        summaryConcurrency: 1,
+        summaryRetryCount: 1,
+        summaryRetryDelayMs: 0,
+        continuationMaxExtraCalls: 0,
+        sessionMemoryMode: 'off',
+      }).config,
+    );
+    engine.historyToolsAvailable = true;
+    engine.log = () => {};
+    const agent = {
+      session,
+      options: { provider: 'p', model: 'm' },
+      async runMaintenance(fn) {
+        return fn(new AbortController().signal);
+      },
+    };
+
+    try {
+      await engine._compactNowInner(agent, new AbortController().signal, undefined, true);
+      for (let i = 0; i < 8; i += 1) {
+        if (i % 2 === 0) addUser(session, 'Keep port=8443 active.\n' + `blk${i} `.repeat(20_000));
+        else addAssistant(session, `blk${i} `.repeat(20_000));
+      }
+      addUser(session, 'Final tail check.');
+
+      const largerSeqs = session.surface.nodes.slice(1);
+      const existingSaved = writeResumableCompaction(engine.sessionState, session.id, {
+        jobId: 'existing-bigger-job',
+        trigger: 'manual',
+        status: 'interrupted',
+        interruptReason: 'cancelled',
+        remainingSeqs: largerSeqs,
+        remainingSourceSha256: engine._sourceHashForSeqs(session, largerSeqs),
+        initialTotalNodes: largerSeqs.length + 2,
+        completedNodes: 2,
+        initialTotalTokens: 300_000,
+        completedTokens: 50_000,
+        completedChunks: 2,
+        waveCount: 1,
+        batchCheckpointSeqs: [],
+        allowForeignFallback: false,
+        checkpointMeta: null,
+        originalBackupId: null,
+        consecutiveFailures: 0,
+      });
+
+      failStartCall = calls.length;
+      failOnNextAuto = true;
+      session.append('turn/start', { turn: 20 });
+      try {
+        await assert.rejects(
+          engine.compactIfNeeded(agent, 'pressure', new AbortController().signal),
+          (err) => err?.code === 'CONTINUATION_CALL_BUDGET',
+        );
+      } finally {
+        session.append('turn/end', { turn: 20, reason: { kind: 'completed' } });
+      }
+
+      const preserved = readResumableCompaction(engine.sessionState, session.id);
+      assert.ok(preserved);
+      assert.equal(preserved.jobId, existingSaved.jobId);
+      assert.equal(preserved.trigger, 'manual');
+      assert.deepEqual(preserved.remainingSeqs, largerSeqs);
+      assert.equal(preserved.completedChunks, 2);
+    } finally {
+      engine.dispose();
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+
+  // Part B: fixed weave/pre-compact hook focusInstruction must NOT duplicate or drift progressKey on resume
+  {
+    const root = await mkdtemp(join(tmpdir(), 'weave-w4-i72-hook-'));
+    const session = makeFakeSession(`w4-i72-hook-${randomUUID().slice(0, 8)}`);
+    addSystem(session, 'Keep port=8443 active.');
+    addUser(session, 'Keep port=8443 active.\n' + 'init '.repeat(25_000));
+    addAssistant(session, 'seed '.repeat(25_000));
+
+    const calls = [];
+    let failOnNextAuto = false;
+    let failStartCall = 0;
+    const hookFocus = 'Always keep database port=8443 pinned.';
+    const ctx = {
+      on() {},
+      provide() {},
+      logger: { info() {}, warn() {}, error() {} },
+      serial: async (eventName) => (eventName === 'weave/pre-compact' ? { focusInstruction: hookFocus } : undefined),
+      sessions: { get: (id) => (id === session.id ? session : undefined), async flush() {} },
+      tokenMeter: {
+        measure() {
+          const nodes = session.surface.nodes.map((seq) => ({
+            seq,
+            tokens: approxTokens(blocksToText(session.deriveEventMessage(session.eventAt(seq))?.content)),
+          }));
+          return { nodes, totalTokens: nodes.reduce((n, x) => n + x.tokens, 0) };
+        },
+      },
+      llm: {
+        async resolveModelInfo() {
+          return { contextWindow: 400_000, defaultMaxTokens: 4096 };
+        },
+        async *stream(options) {
+          calls.push(options);
+          if (failOnNextAuto && calls.length >= failStartCall + 2) {
+            throw Object.assign(new Error('transient upstream failure'), { code: 'ECONNRESET' });
+          }
+          yield { type: 'text-delta', text: makeValidContinuation('Keep port=8443 active.') };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+        },
+      },
+    };
+    const engine = new WeaveCompactionEngine(
+      ctx,
+      resolveConfig({
+        storageDir: root,
+        archiveDir: join(root, 'archive'),
+        windowFallback: 400_000,
+        thresholdRatio: 0.4,
+        retainRatio: 0.05,
+        preserveRecentMessages: 1,
+        summaryInputMaxBytes: 80_000,
+        maxSummaryChunks: 16,
+        summaryConcurrency: 1,
+        summaryRetryCount: 1,
+        summaryRetryDelayMs: 0,
+        continuationMaxExtraCalls: 0,
+        sessionMemoryMode: 'off',
+      }).config,
+    );
+    engine.historyToolsAvailable = true;
+    engine.log = () => {};
+    const agent = {
+      session,
+      options: { provider: 'p', model: 'm' },
+      async runMaintenance(fn) {
+        return fn(new AbortController().signal);
+      },
+    };
+
+    try {
+      await engine._compactNowInner(agent, new AbortController().signal, undefined, true);
+      for (let i = 0; i < 8; i += 1) {
+        if (i % 2 === 0) addUser(session, 'Keep port=8443 active.\n' + `blk${i} `.repeat(20_000));
+        else addAssistant(session, `blk${i} `.repeat(20_000));
+      }
+      addUser(session, 'Final tail check.');
+
+      failStartCall = calls.length;
+      failOnNextAuto = true;
+      session.append('turn/start', { turn: 21 });
+      try {
+        await assert.rejects(
+          engine.compactIfNeeded(agent, 'pressure', new AbortController().signal),
+          (err) => err?.code === 'CONTINUATION_CALL_BUDGET',
+        );
+      } finally {
+        session.append('turn/end', { turn: 21, reason: { kind: 'completed' } });
+      }
+
+      const pendingPaused = readPendingContinuation(engine.sessionState, session);
+      const resumable = readResumableCompaction(engine.sessionState, session.id);
+      assert.ok(pendingPaused?.progressKey);
+      assert.ok(resumable);
+      assert.equal(resumable.focusInstruction, null, 'auto hook focus must not be persisted onto resumableJob');
+
+      failOnNextAuto = false;
+      const callsBeforeResume = calls.length;
+      const resumed = await engine.resumeCompactionFor(session, { manualRetry: true, agent });
+      assert.ok(resumed && resumed.completed !== false);
+      assert.equal(resumed.continuation.progressKey, pendingPaused.progressKey, 'progressKey must stay identical across hook focus resume');
+      assert.ok(resumed.continuation.resumedPages >= 1, 'accepted pages must be reused');
+      assert.equal(calls.length - callsBeforeResume, resumed.continuation.pages.length - resumed.continuation.resumedPages);
+    } finally {
+      engine.dispose();
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });
 

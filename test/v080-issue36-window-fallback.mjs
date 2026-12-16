@@ -781,6 +781,82 @@ await test('issue73-physical-adapter-ceiling-and-q13-monotonicity-and-clear-exac
   assert.equal('mappedWindow' in cRecovered, false);
 });
 
+await test('issue73-legacy-and-known-physical-ceiling-survive-adapter-failure-and-config-clear-recovers', async () => {
+  resetWindowCache();
+
+  // 1. Legacy record (window=1M, safetyWindow=128k, no mappedWindow/adapterCeiling) with exact 1M
+  //    must NOT lift safetyWindow to 1M when adapter lookup fails (adapterWindow === undefined).
+  const legacySmall = lockWindow({
+    session: { id: 'i73-leg-ceil-' + randomUUID() },
+    persisted: {
+      window: 1_000_000,
+      firstResolved: 1_000_000,
+      safetyWindow: 128_000,
+      source: 'locked',
+      trusted: true,
+      provider: 'acme',
+      model: 'leg-small',
+    },
+    provider: 'acme',
+    model: 'leg-small',
+    adapterWindow: undefined,
+    providerMap: { 'acme/leg-small': 1_000_000 },
+    fallback: 200_000,
+    clampMin: 65536,
+  });
+  assert.equal(legacySmall.safetyWindow, 128_000, 'legacy safetyWindow < window must stay pinned when adapter fails');
+
+  // 2. Known physical 128k adapterCeiling remains enforced even after bumping exact map when adapter fails.
+  const knownSid = 'i73-known-ceil-' + randomUUID();
+  const knownFirst = lockWindow({
+    session: { id: knownSid },
+    provider: 'acme',
+    model: 'known-mini',
+    adapterWindow: 128_000,
+    providerMap: { 'acme/known-mini': 524_288 },
+    fallback: 200_000,
+    clampMin: 65536,
+  });
+  assert.equal(knownFirst.adapterCeiling, 128_000);
+  assert.equal(knownFirst.safetyWindow, 128_000);
+  const knownAfterBump = lockWindow({
+    session: { id: knownSid },
+    persisted: knownFirst,
+    provider: 'acme',
+    model: 'known-mini',
+    adapterWindow: undefined,
+    providerMap: { 'acme/known-mini': 1_000_000 },
+    fallback: 200_000,
+    clampMin: 65536,
+  });
+  assert.equal(knownAfterBump.safetyWindow, 128_000, 'persisted adapterCeiling must constrain bumped exact map without live adapter');
+  assert.equal(knownAfterBump.adapterCeiling, 128_000);
+
+  // 3. Legacy source:'config' small record (no mappedWindow) recovers when cleared against 1M+ adapter.
+  const legacyCleared = lockWindow({
+    session: { id: 'i73-leg-cfg-clear-' + randomUUID() },
+    persisted: {
+      window: 524_288,
+      firstResolved: 524_288,
+      safetyWindow: 524_288,
+      source: 'config',
+      trusted: true,
+      provider: 'acme',
+      model: 'cfg-clear',
+    },
+    provider: 'acme',
+    model: 'cfg-clear',
+    adapterWindow: 1_048_576,
+    providerMap: {},
+    fallback: 200_000,
+    clampMin: 65536,
+  });
+  assert.equal(legacyCleared.safetyWindow, 1_048_576);
+  assert.equal(legacyCleared.window, 1_048_576);
+  assert.equal(legacyCleared.firstResolved, 1_048_576);
+  assert.equal(legacyCleared.source, 'locked');
+});
+
 console.log(
   JSON.stringify(
     {

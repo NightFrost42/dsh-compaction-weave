@@ -346,6 +346,7 @@ for (const { label, contextWindow, maxTokens, expectedBudget } of [
             provider: 'p',
             model: 'm',
             trusted: true,
+            adapterCeiling: contextWindow,
             byRoute: {
               'p/m': {
                 window: contextWindow,
@@ -355,6 +356,7 @@ for (const { label, contextWindow, maxTokens, expectedBudget } of [
                 provider: 'p',
                 model: 'm',
                 trusted: true,
+                adapterCeiling: contextWindow,
               },
             },
           },
