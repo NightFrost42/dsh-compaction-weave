@@ -25,6 +25,7 @@ import { flattenToolInputForIsolation } from '../lib/region.js';
 import { buildCompactionInstruction } from '../lib/prompt.js';
 import { EN_V2_SECTION_TITLES } from '../lib/validate.js';
 import { FailureDiagnostics, diagnosticFor, failureExplanation } from '../lib/failure-diagnostics.js';
+import { memoryPolicyInstruction } from '../lib/memory-policy.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
 import { resolveConfig } from '../lib/config.js';
 import { RouteCacheHealthTracker } from '../lib/cache-health.js';
@@ -1014,19 +1015,35 @@ await test('v0822-non-prefix-initial-isolation-default-rebuild-and-partial-tool-
     const flatResultText = blocksToText(flatZh.messages[2].content);
     assert.match(flatResultText, /\[Historical tool result tool=query_db id=tc-long status=error\]/);
 
-    // language='auto' + preservePrefixCache=false must lock 'zh' from original user text (despite English tool headers)
-    const zhFix = makeChainArgs({
-      extraInput: zhToolInput,
-      extraOptions: { language: 'auto', preservePrefixCache: false, retryCount: 0 },
-      async *stream(req) {
-        const systemText = blocksToText(req.messages[0]?.content ?? []);
-        assert.match(systemText, /[\u4e00-\u9fff]/, 'isolated prompt must stay Chinese when original conversation is Chinese');
-        yield { type: 'text-delta', text: '## 1. 当前约束与参数\n保持账本只读。' };
-        yield { type: 'finish', kind: 'stop' };
-      },
-    });
-    const zhOut = await summarizeWithChain(zhFix.args);
-    assert.equal(zhOut.language, 'zh');
+    // language='auto' with real appended English memoryPolicyInstruction() tail must lock 'zh'
+    // on BOTH preservePrefixCache: false (pre-flattened isolation) and preservePrefixCache: true!
+    const policyTailMsg = {
+      role: 'user',
+      content: [{ type: 'text', text: memoryPolicyInstruction({ active: [], retained: [], governing: [], decisions: [] }) }],
+    };
+    const zhPolicyInput = {
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: '请排查这个错误。' }] },
+        zhToolInput.messages[1],
+        zhToolInput.messages[2],
+        policyTailMsg,
+      ],
+      tools: zhToolInput.tools,
+    };
+    for (const preservePrefixCache of [false, true]) {
+      const zhFix = makeChainArgs({
+        extraInput: zhPolicyInput,
+        extraOptions: { language: 'auto', preservePrefixCache, retryCount: 0 },
+        async *stream(req) {
+          const systemText = blocksToText(req.messages[0]?.content ?? []);
+          assert.match(systemText, /[\u4e00-\u9fff]/, `preservePrefixCache=${preservePrefixCache} prompt must stay Chinese`);
+          yield { type: 'text-delta', text: '## 1. 当前约束与参数\n保持账本只读。' };
+          yield { type: 'finish', kind: 'stop' };
+        },
+      });
+      const zhOut = await summarizeWithChain(zhFix.args);
+      assert.equal(zhOut.language, 'zh', `preservePrefixCache=${preservePrefixCache} must lock zh with memoryPolicyInstruction`);
+    }
 
     // SUMMARY_TOOL_CALL retry counts against extraGenerationBudget and stops when exhausted
     const budgetOk = { used: 0, max: 1 };

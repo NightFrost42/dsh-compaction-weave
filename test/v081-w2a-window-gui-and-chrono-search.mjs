@@ -31,6 +31,7 @@ import { apply } from '../lib/index.js';
 import { apply as applyEngine } from '../lib/engine-entry.js';
 import { CompactionArchive, HISTORY_TOOLS } from '../lib/history.js';
 import { CompactBM25FIndex, prepareSpanForSearch } from '../lib/history-search.js';
+import { evaluateWindowBudgetGuard, lockWindow } from '../lib/window.js';
 import { __test as toolsTest } from '../lib/tools.js';
 
 const testBaseRoot = process.env.WEAVE_TEST_ROOT ?? tmpdir();
@@ -950,21 +951,162 @@ await test('v0822-window-budget-guard-blocks-negative-allows-1m-map-and-warns-na
     });
     assert.equal(unrelatedRouteRes.ok, true, 'adding unrelated q/m-other=100000 or saving retryCount must not be blocked');
 
+    // 2c) Clearing or emptying p/*=200000 on locked p/m-1m (1M adapter, 256K reserve -> +150k -> -56k without scaling!)
+    //     MUST be hard-rejected across clear:['windowProviderMap'], {}, and null!
+    for (const clearParams of [
+      { sessionId, clear: ['windowProviderMap'] },
+      { sessionId, windowProviderMap: {} },
+      { sessionId, windowProviderMap: null },
+    ]) {
+      const clearFail = await callRpc({ method: 'set', params: clearParams });
+      assert.equal(clearFail.ok, false, `clearing/emptying p/*=200000 must fail (${JSON.stringify(clearParams)})`);
+      assert.equal(clearFail.error?.code, 'INVALID_WINDOW_MESSAGE_BUDGET');
+    }
+
+    // 2d) Real lockWindow fallback lock (200k) + changing windowFallback (400k / 40k):
+    //     evaluateWindowBudgetGuard must stay 100% identical to the next real engine._resolveSpec()!
+    {
+      const fbSessionId = `fb-lock-${randomUUID()}`;
+      const fbSession = {
+        id: fbSessionId,
+        surface: { nodes: [0], replaceGeneration: 0, contentGeneration: 0 },
+        get seq() { return events.length; },
+        eventAt: i => events[i],
+        snapshotEvents: () => [...events],
+        requestHeader: () => ({ config: { provider: 'unk', model: 'm-fb', maxTokens: 48000 }, tools: [] }),
+      };
+      sessions.set(fbSessionId, fbSession);
+      const realFbLock = lockWindow({
+        session: fbSession,
+        provider: 'unk',
+        model: 'm-fb',
+        adapterWindow: undefined,
+        providerMap: {},
+        fallback: 200000,
+        clampMin: 65536,
+      });
+      engine.sessionState.update(fbSessionId, st => ({ ...st, window: realFbLock }));
+      const fbWs = (await callRpc({ method: 'get', params: { sessionId: fbSessionId } })).value.windowStatus;
+      assert.equal(fbWs.lockedEntry?.safetyWindow, 200000);
+      const origResolve = ctx.llm.resolveModelInfo;
+      ctx.llm.resolveModelInfo = async (p, m, ...rest) => (p === 'unk' ? undefined : origResolve(p, m, ...rest));
+      try {
+        for (const candFallback of [400000, 40000]) {
+          engine.config = { ...engine.config, windowFallback: candFallback, windowProviderMap: {} };
+          const guardPred = evaluateWindowBudgetGuard({
+            provider: fbWs.provider,
+            model: fbWs.model,
+            liveAdapterWindow: fbWs.liveAdapterWindow,
+            rawReserved: fbWs.reservedCompletionTokens,
+            effectiveFallback: candFallback,
+            clampMin: 65536,
+            effectiveMap: {},
+            lockedEntry: fbWs.lockedEntry,
+          });
+          const realSpec = await engine._resolveSpec(
+            { session: fbSession, options: { provider: 'unk', model: 'm-fb' } },
+            { nodes: [{ seq: 0, tokens: 100 }], totalTokens: 100 },
+            new AbortController().signal,
+          );
+          assert.equal(guardPred.window, realSpec.safetyWindow, `fallback=${candFallback} prediction must match real resolveSpec`);
+          assert.equal(guardPred.effectiveBudget, realSpec.messageBudgetTokens);
+        }
+      } finally {
+        ctx.llm.resolveModelInfo = origResolve;
+        sessions.delete(fbSessionId);
+        engine.config = { ...engine.config, windowFallback: 200000 };
+      }
+    }
+
+    // 2e) Same-route first lookup succeeds (adapterWindow=1048576), second lookup fails and resolveSpec throws:
+    //     stale liveAdapterWindow MUST be invalidated so collectWindowStatus sees liveAdapterWindow=null and no scaling!
+    {
+      const failSessionId = `fail-after-ok-${randomUUID()}`;
+      const failSession = {
+        id: failSessionId,
+        surface: { nodes: [0], replaceGeneration: 0, contentGeneration: 0 },
+        get seq() { return events.length; },
+        eventAt: i => events[i],
+        snapshotEvents: () => [...events],
+        requestHeader: () => ({ config: { provider: 'p', model: 'm-1m', maxTokens: 256000 }, tools: [] }),
+      };
+      sessions.set(failSessionId, failSession);
+      let failLookup = false;
+      const origResolve = ctx.llm.resolveModelInfo;
+      ctx.llm.resolveModelInfo = async (...a) => (failLookup ? undefined : origResolve(...a));
+      try {
+        // Turn 1 succeeds with 1048576
+        await engine._resolveSpec(
+          { session: failSession, options: { provider: 'p', model: 'm-1m' } },
+          { nodes: [{ seq: 0, tokens: 100 }], totalTokens: 100 },
+          new AbortController().signal,
+        );
+        const okWs = (await callRpc({ method: 'get', params: { sessionId: failSessionId } })).value.windowStatus;
+        assert.equal(okWs.liveAdapterWindow, 1048576);
+
+        // Turn 2: configure p/*=200000 on locked 200000 (so losing liveAdapterWindow -> 200000 - 256000 <= 0 throws!)
+        engine.sessionState.update(failSessionId, st => ({
+          ...st,
+          window: {
+            window: 200000,
+            firstResolved: 200000,
+            safetyWindow: 200000,
+            source: 'locked',
+            trusted: true,
+            provider: 'p',
+            model: 'm-1m',
+            adapterCeiling: 1048576,
+          },
+        }));
+        engine.config = { ...engine.config, windowProviderMap: { 'p/*': 200000 } };
+        failLookup = true;
+        await assert.rejects(
+          () => engine._resolveSpec(
+            { session: failSession, options: { provider: 'p', model: 'm-1m' } },
+            { nodes: [{ seq: 0, tokens: 100 }], totalTokens: 100 },
+            new AbortController().signal,
+          ),
+          (e) => e?.code === 'COMPACTION_INVALID_BUDGET' || e?.code === 'COMPACTION_REQUEST_BUDGET_EXCEEDED',
+        );
+        const failWs = (await callRpc({ method: 'get', params: { sessionId: failSessionId } })).value.windowStatus;
+        assert.equal(failWs.liveAdapterWindow, null, 'stale liveAdapterWindow must be invalidated when same-route lookup fails');
+        assert.equal(failWs.adapterWindow, null);
+        assert.equal(failWs.lockedEntry?.adapterCeiling, 1048576, 'persisted adapterCeiling stays preserved separately');
+        const guardAfterFail = evaluateWindowBudgetGuard({
+          provider: failWs.provider,
+          model: failWs.model,
+          liveAdapterWindow: failWs.liveAdapterWindow,
+          rawReserved: failWs.reservedCompletionTokens,
+          effectiveFallback: 200000,
+          clampMin: 65536,
+          effectiveMap: { 'p/*': 200000 },
+          lockedEntry: failWs.lockedEntry,
+        });
+        assert.equal(guardAfterFail.scaled, false, 'invalidated liveAdapterWindow must not trigger reserve scaling');
+        assert.equal(guardAfterFail.effectiveBudget, -56000);
+      } finally {
+        ctx.llm.resolveModelInfo = origResolve;
+        sessions.delete(failSessionId);
+        engine.config = { ...engine.config, windowProviderMap: {} };
+      }
+    }
+
     // 3) UI test across zh & en: 1M map allowed, adapter fallback gives non-blocking warn, fallback route blocks -59392,
-    //    locked wildcard 200k->300k blocks -56000, clampMin=65536 (fallback=40000, reserved=48000 -> 17536) gives yellow warn + saves,
+    //    locked wildcard 200k->300k blocks -56000, clear/empty blocks -56000 (while unstick >0 clears!),
+    //    clampMin=65536 (fallback=40000, reserved=48000 -> 17536) gives yellow warn + saves,
     //    and non-window edits / cross-route saves + sessionId pass-through work cleanly!
     for (const language of ['zh', 'en']) {
       const uiRoot = await mkdtemp(join(testBaseRoot, `weave-v0822-ui-guard-${language}-`));
       try {
         const file = join(uiRoot, 'summary-config.json');
         const customSessionId = `ui-sess-${language}`;
-        const makeFallbackStatus = (reserved = 256000) => ({
+        const makeFallbackStatus = (reserved = 256000, lockedEntry = null) => ({
           source: 'fallback',
-          window: 200000,
-          safetyWindow: 200000,
+          window: lockedEntry ? lockedEntry.window : 200000,
+          safetyWindow: lockedEntry ? lockedEntry.safetyWindow : 200000,
           adapterWindow: null,
           liveAdapterWindow: null,
-          lockedEntry: { window: 200000, safetyWindow: 200000, source: 'fallback', trusted: false },
+          lockedEntry,
           reservedCompletionTokens: reserved,
           trusted: false,
           provider: 'other',
@@ -1100,6 +1242,61 @@ await test('v0822-window-budget-guard-blocks-negative-allows-1m-map-and-warns-na
         assert.match(textOf(wildErr), /-56000/);
         await hLocked.click('save');
         assert.equal(hLocked.requests.length, reqsBeforeWild);
+
+        // Clearing map input to '' + Save OR clicking dedicated Clear Overrides button MUST ALSO block (-56000) with 0 RPC calls!
+        hLocked.change('weave-window-provider-map', '');
+        await hLocked.click('save');
+        assert.equal(hLocked.requests.length, reqsBeforeWild, 'clearing map input must block Save when losing scaling gives -56000');
+        hLocked.change('weave-window-provider-map', 'p/*=200000');
+        hLocked.field('weave-window-clear-overrides').props.onClick();
+        await hLocked.settle();
+        assert.equal(hLocked.requests.length, reqsBeforeWild, 'dedicated clear-overrides button must block when clearing gives -56000');
+
+        // Unstick path: before <= 0 (fallback=150000, reserved=180000 -> -30000), clearing restores inherited 200000 (+20000 > 0) cleanly!
+        await writeFile(file, JSON.stringify({ windowFallback: 150000 }), 'utf8');
+        const hUnstick = await mountSettings({
+          language,
+          file,
+          rpcHandler: async payload => {
+            const res = await handleSummaryConfigRpc(payload, file);
+            if (['get', 'set', 'clear'].includes(payload.method)) {
+              return {
+                ...res,
+                inheritedWindowConfig: { windowFallback: 200000, defaultWindowFallback: 200000, windowClampMin: 65536, windowProviderMap: {} },
+                windowStatus: makeFallbackStatus(180000, null),
+              };
+            }
+            return res;
+          },
+        });
+        hUnstick.field('weave-window-clear-overrides').props.onClick();
+        await hUnstick.settle();
+        assert.equal(hUnstick.requests.at(-1).method, 'set');
+        assert.deepEqual(hUnstick.requests.at(-1).params.clear, ['windowProviderMap', 'windowFallback']);
+
+        // Existing fallback-locked session preserves safetyWindow=200000 when windowFallback is raised to 400000 in UI
+        await writeFile(file, JSON.stringify({}), 'utf8');
+        const lockedFbStatus = makeFallbackStatus(256000, { window: 200000, safetyWindow: 200000, source: 'fallback', trusted: false });
+        const hFbLocked = await mountSettings({
+          language,
+          file,
+          rpcHandler: async payload => {
+            const res = await handleSummaryConfigRpc(payload, file);
+            if (['get', 'set', 'clear'].includes(payload.method)) {
+              return {
+                ...res,
+                inheritedWindowConfig: { windowFallback: null, defaultWindowFallback: 200000, windowClampMin: 65536, windowProviderMap: {} },
+                windowStatus: lockedFbStatus,
+              };
+            }
+            return res;
+          },
+        });
+        hFbLocked.change('weave-window-fallback', '400000');
+        tree = hFbLocked.render();
+        const fbLockErr = find(tree, n => n.props?.['data-window-budget-alert'] === 'error');
+        assert.ok(fbLockErr, 'fallback-locked 200k session with reserved=256k must still predict -56000 even when windowFallback raised to 400k');
+        assert.match(textOf(fbLockErr), /-56000/);
 
         // (d) clampMin=65536 with fallback=40000 and reserved=48000 -> 65536 - 48000 = 17536 > 0 (< 32768) shows yellow warning and allows Save!
         await writeFile(file, JSON.stringify({}), 'utf8');

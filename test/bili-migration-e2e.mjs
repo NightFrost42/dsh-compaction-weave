@@ -2482,6 +2482,34 @@ await test('v0822-migration-preflight-and-non-auto-resume-on-ordinary-chat', asy
       totalTokens: s.surface.nodes.length * 12000,
     });
 
+    // Upstream HTTP 400 context_length_exceeded (while locally < budget) and compactIfNeeded('context-overflow')
+    // MUST NOT overwrite/delete the interrupted migration checkpoint or dispatch accidental LLM summary calls.
+    const callsBeforeOverflow = llmCalls;
+    const reqErrHandlers = hooks.get('agent/request-error') ?? [];
+    assert.ok(reqErrHandlers.length >= 1);
+    const overflowErr = Object.assign(new Error("This model's maximum context length is 65536 tokens (context_length_exceeded)."), {
+      status: 400,
+      code: 'context_length_exceeded',
+    });
+    await assert.rejects(
+      async () => {
+        for (const fn of reqErrHandlers) {
+          await fn({ agent, failure: overflowErr, signal: new AbortController().signal }, async () => null);
+        }
+      },
+      (err) =>
+        err?.code === 'MIGRATION_RESUME_REQUIRED' &&
+        /\/compact resume.*\/compact discard/.test(err?.message ?? ''),
+    );
+    const directOverflowRes = await engine.compactIfNeeded(agent, 'context-overflow', new AbortController().signal);
+    assert.equal(directOverflowRes, null, 'prepareAutoCompaction must skip context-overflow when migration checkpoint exists');
+    assert.equal(llmCalls, callsBeforeOverflow, 'upstream context_length_exceeded must trigger 0 summary LLM calls');
+    const keptAfterOverflow = readResumableCompaction(engine.sessionState, rawFix.session.id);
+    assert.ok(
+      keptAfterOverflow && keptAfterOverflow.jobId === 'mig-interrupted-v0822' && keptAfterOverflow.trigger === 'migration',
+      'upstream context_length_exceeded must keep the original migration checkpoint untouched',
+    );
+
     // Explicit manual resume completes migration cleanly
     rawFix.session.append('turn/end', { turn: 2 });
     const resumed = await engine.resumeCompactionFor(rawFix.session, { agent });
