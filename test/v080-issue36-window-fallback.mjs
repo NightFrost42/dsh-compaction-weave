@@ -855,6 +855,89 @@ await test('issue73-legacy-and-known-physical-ceiling-survive-adapter-failure-an
   assert.equal(legacyCleared.window, 1_048_576);
   assert.equal(legacyCleared.firstResolved, 1_048_576);
   assert.equal(legacyCleared.source, 'locked');
+
+  // 4. Legacy config record (window=1M, safetyWindow=128k) clearing exact map against wildcard 1M
+  //    with adapterWindow === undefined must stay safely pinned at 128k.
+  const legacyCfgWildcard = lockWindow({
+    session: { id: 'i73-leg-cfg-wc-' + randomUUID() },
+    persisted: {
+      window: 1_000_000,
+      firstResolved: 1_000_000,
+      safetyWindow: 128_000,
+      source: 'config',
+      trusted: true,
+      provider: 'acme',
+      model: 'cfg-wc',
+    },
+    provider: 'acme',
+    model: 'cfg-wc',
+    adapterWindow: undefined,
+    providerMap: { 'acme/*': 1_000_000 },
+    fallback: 200_000,
+    clampMin: 65536,
+  });
+  assert.equal(legacyCfgWildcard.safetyWindow, 128_000, 'cleared legacy config record with safetyWindow < window must not inflate on wildcard without adapter');
+
+  // 5. Legacy adapter record (source:'adapter', window=128k, safetyWindow=128k, no adapterCeiling)
+  //    must inherit physical ceiling 128k when an exact 1M map is added while adapter fails.
+  const legacyAdapterPinned = lockWindow({
+    session: { id: 'i73-leg-adp-' + randomUUID() },
+    persisted: {
+      window: 128_000,
+      firstResolved: 128_000,
+      safetyWindow: 128_000,
+      source: 'adapter',
+      trusted: true,
+      provider: 'acme',
+      model: 'adp-128',
+    },
+    provider: 'acme',
+    model: 'adp-128',
+    adapterWindow: undefined,
+    providerMap: { 'acme/adp-128': 1_000_000 },
+    fallback: 200_000,
+    clampMin: 65536,
+  });
+  assert.equal(legacyAdapterPinned.safetyWindow, 128_000, 'legacy adapter record must inherit 128k ceiling against exact 1M map when adapter fails');
+  assert.equal(legacyAdapterPinned.adapterCeiling, 128_000);
+
+  // 6. Legacy config record (source:'config', window=196608, safetyWindow=196608) clearing exact map:
+  //    transient adapterWindow === undefined preserves 196608 & 'config', then 1,048,576 adapter lifts cleanly.
+  const clearSeqSid = 'i73-leg-cfg-retry-' + randomUUID();
+  const afterTimeout = lockWindow({
+    session: { id: clearSeqSid },
+    persisted: {
+      window: 196_608,
+      firstResolved: 196_608,
+      safetyWindow: 196_608,
+      source: 'config',
+      trusted: true,
+      provider: 'acme',
+      model: 'cfg-retry',
+    },
+    provider: 'acme',
+    model: 'cfg-retry',
+    adapterWindow: undefined,
+    providerMap: {},
+    fallback: 200_000,
+    clampMin: 65536,
+  });
+  assert.equal(afterTimeout.safetyWindow, 196_608);
+  assert.equal(afterTimeout.source, 'config');
+  const afterRecover = lockWindow({
+    session: { id: clearSeqSid },
+    persisted: afterTimeout,
+    provider: 'acme',
+    model: 'cfg-retry',
+    adapterWindow: 1_048_576,
+    providerMap: {},
+    fallback: 200_000,
+    clampMin: 65536,
+  });
+  assert.equal(afterRecover.safetyWindow, 1_048_576);
+  assert.equal(afterRecover.window, 1_048_576);
+  assert.equal(afterRecover.firstResolved, 1_048_576);
+  assert.equal(afterRecover.source, 'locked');
 });
 
 console.log(
