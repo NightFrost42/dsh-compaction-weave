@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -580,7 +580,7 @@ await test('offloaded-missing-images-archived-and-verified-cleanly', async () =>
 
     const legacySpanPath = join(archive.dirFor(session.id), 'cmp-legacy-1.jsonl');
     const headerLine = JSON.stringify({ ...fullRead.header, compactionId: 'cmp-legacy-1' });
-    const bodyText = entries.map((e) => JSON.stringify(e)).join('\n');
+    const bodyText = fullRead.entries.map((e) => JSON.stringify(e)).join('\n');
     await writeFile(legacySpanPath, `${headerLine}\n${bodyText}\n`, 'utf8');
     const compRes = await archive.compressLegacySpans();
     assert.equal(compRes.failedCount, 0);
@@ -1152,6 +1152,539 @@ await test('tampering-header-offloadedMissingAttachments-rejected-with-manifest-
     assert.equal(res4.ok, false);
     assert.equal(res4.reason, 'attachment');
     assert.equal(res4.detail, 'attachment manifest mismatch');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+function makePrunerReplacement(session, prevEv, prunedText = '[pruned middle]') {
+  const original = session.deriveEventMessage(prevEv);
+  const nextContent = [];
+  let textReplaced = false;
+  for (const block of original.content) {
+    if (block?.type === 'text') {
+      if (!textReplaced) {
+        nextContent.push({ ...block, text: prunedText });
+        textReplaced = true;
+      }
+      continue;
+    }
+    nextContent.push(block);
+  }
+  if (!textReplaced) nextContent.unshift({ type: 'text', text: prunedText });
+  session.append('compaction/prune', {
+    shadowedRange: { start: prevEv.seq, end: prevEv.seq },
+    shadowedSeqs: [prevEv.seq],
+    shadowedTokenCount: 100,
+  });
+  return session.append(
+    'tool/result',
+    {
+      ...prevEv.data,
+      message: {
+        ...original,
+        content: nextContent,
+      },
+    },
+    {
+      surfaceOp: { op: 'replace', startSeq: prevEv.seq, endSeq: prevEv.seq },
+      sourceEventSeqs: [prevEv.seq],
+    },
+  );
+}
+
+await test('tool-result-pruner-replacement-chains-and-negative-boundaries', async () => {
+  const root = await mkdtemp(join(baseRoot, 'weave-pruner-chain-'));
+  try {
+    // 1. All 4 real ToolResultPruner + image/offload orders
+    for (const order of ['offload-offload', 'prune-offload-offload', 'offload-prune-offload', 'offload-offload-prune']) {
+      const { session } = makeOffloadSessionHarness();
+      const img0 = makeOffloadTestImg(`${order}-0`);
+      const img1 = makeOffloadTestImg(`${order}-1`);
+      const tc = session.append('tool/call', { callId: `call-${order}`, name: 'shot', arguments: '{}' }, { surfaceOp: 'append' });
+      const orig = session.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'toolResult',
+            toolCallId: `call-${order}`,
+            content: [
+              { type: 'text', text: 'A'.repeat(200) },
+              { type: 'image', attachment: img0.ref },
+              { type: 'image', attachment: img1.ref },
+            ],
+            source: { kind: 'tool-result', callId: `call-${order}` },
+          },
+        },
+        { surfaceOp: 'append', sourceEventSeqs: [tc.seq] },
+      );
+
+      let surfaceEv = orig;
+      if (order === 'offload-offload') {
+        session.append('image/offload', { targets: [{ seq: orig.seq, imageIndexes: [0] }] });
+        session.append('image/offload', { targets: [{ seq: orig.seq, imageIndexes: [1] }] });
+      } else if (order === 'prune-offload-offload') {
+        surfaceEv = makePrunerReplacement(session, orig);
+        session.append('image/offload', { targets: [{ seq: surfaceEv.seq, imageIndexes: [0] }] });
+        session.append('image/offload', { targets: [{ seq: surfaceEv.seq, imageIndexes: [1] }] });
+      } else if (order === 'offload-prune-offload') {
+        session.append('image/offload', { targets: [{ seq: orig.seq, imageIndexes: [0] }] });
+        surfaceEv = makePrunerReplacement(session, orig);
+        session.append('image/offload', { targets: [{ seq: surfaceEv.seq, imageIndexes: [1] }] });
+      } else if (order === 'offload-offload-prune') {
+        session.append('image/offload', { targets: [{ seq: orig.seq, imageIndexes: [0] }] });
+        session.append('image/offload', { targets: [{ seq: orig.seq, imageIndexes: [1] }] });
+        surfaceEv = makePrunerReplacement(session, orig);
+      }
+
+      const archive = new CompactionArchive({ root: join(root, `archive-${order}`) });
+      archive.attachments = {
+        async readImage() {
+          throw Object.assign(new Error('deleted by ScreenshotCache'), { code: 'ATTACHMENT_NOT_FOUND' });
+        },
+      };
+      const entries = spanEntries(session, [surfaceEv.seq]);
+      for (const e of entries.filter((x) => x.type === 'tool/result')) {
+        assert.deepEqual(e.snapshot.offloadedImageIndexes, [0, 1], `${order} seq=${e.seq} must mark [0,1]`);
+      }
+      const cid = `cmp-${order}`;
+      assert.ok(await archive.writeSpan({ sessionId: session.id, compactionId: cid, entries }), `${order} writeSpan failed`);
+      const read = await archive.readSpan(session.id, cid);
+      assert.equal(read.ok, true, `${order} readSpan failed: ${read.detail ?? read.reason}`);
+      assert.equal(read.header.offloadedMissingAttachments.length, 2);
+    }
+
+    // 2. Multi-hop replacement chain (orig -> rep1 -> rep2, offload only on rep2)
+    {
+      const { session } = makeOffloadSessionHarness();
+      const img0 = makeOffloadTestImg('multihop-0');
+      const tc = session.append('tool/call', { callId: 'call-hop', name: 'shot', arguments: '{}' }, { surfaceOp: 'append' });
+      const orig = session.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'call-hop',
+            content: [{ type: 'text', text: 'raw' }, { type: 'image', attachment: img0.ref }],
+            source: { kind: 'tool-result', callId: 'call-hop' },
+          },
+        },
+        { surfaceOp: 'append', sourceEventSeqs: [tc.seq] },
+      );
+      const rep1 = makePrunerReplacement(session, orig, '[pruned hop 1]');
+      const rep2 = makePrunerReplacement(session, rep1, '[pruned hop 2]');
+      session.append('image/offload', { targets: [{ seq: rep2.seq, imageIndexes: [0] }] });
+
+      const archive = new CompactionArchive({ root: join(root, 'archive-hop') });
+      archive.attachments = {
+        async readImage() {
+          throw Object.assign(new Error('not found'), { code: 'ATTACHMENT_NOT_FOUND' });
+        },
+      };
+      const entries = spanEntries(session, [rep2.seq]);
+      assert.equal(entries.filter((x) => x.type === 'tool/result').every((x) => JSON.stringify(x.snapshot.offloadedImageIndexes) === '[0]'), true);
+      assert.ok(await archive.writeSpan({ sessionId: session.id, compactionId: 'cmp-hop', entries }));
+      assert.equal((await archive.readSpan(session.id, 'cmp-hop')).ok, true);
+    }
+
+    // 3. Negative boundaries: partial offload, callId mismatch, image-list mismatch, multi tool/result predecessors
+    {
+      // (a) Partial offload on rep1: [0] offloaded, [1] still live -> missing [1] must fail closed
+      const { session } = makeOffloadSessionHarness();
+      const img0 = makeOffloadTestImg('part-0');
+      const img1 = makeOffloadTestImg('part-1');
+      const tc = session.append('tool/call', { callId: 'call-part', name: 'shot', arguments: '{}' }, { surfaceOp: 'append' });
+      const orig = session.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'call-part',
+            content: [{ type: 'image', attachment: img0.ref }, { type: 'image', attachment: img1.ref }],
+            source: { kind: 'tool-result', callId: 'call-part' },
+          },
+        },
+        { surfaceOp: 'append', sourceEventSeqs: [tc.seq] },
+      );
+      const rep1 = makePrunerReplacement(session, orig);
+      session.append('image/offload', { targets: [{ seq: rep1.seq, imageIndexes: [0] }] });
+      const entries = spanEntries(session, [rep1.seq]);
+      assert.deepEqual(entries.find((e) => e.seq === orig.seq).snapshot.offloadedImageIndexes, [0]);
+      const archive = new CompactionArchive({ root: join(root, 'archive-neg-chain') });
+      archive.attachments = {
+        async readImage() {
+          throw Object.assign(new Error('not found'), { code: 'ATTACHMENT_NOT_FOUND' });
+        },
+      };
+      assert.equal(await archive.writeSpan({ sessionId: session.id, compactionId: 'cmp-part-fail', entries }), null);
+
+      // (b) Mismatched image attachment bytes or callId on replacement must NOT back-propagate
+      const imgA = makeOffloadTestImg('mm-a');
+      const imgB = makeOffloadTestImg('mm-b');
+      const { session: sMm, events: evMm } = makeOffloadSessionHarness();
+      const tcM = sMm.append('tool/call', { callId: 'call-mm', name: 'shot', arguments: '{}' }, { surfaceOp: 'append' });
+      const origM = sMm.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'call-mm',
+            content: [{ type: 'image', attachment: imgA.ref }],
+            source: { kind: 'tool-result', callId: 'call-mm' },
+          },
+        },
+        { surfaceOp: 'append', sourceEventSeqs: [tcM.seq] },
+      );
+      const repWrong = sMm.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'call-mm',
+            content: [{ type: 'image', attachment: imgB.ref }],
+            source: { kind: 'tool-result', callId: 'call-mm' },
+          },
+        },
+        { surfaceOp: { op: 'replace', startSeq: origM.seq, endSeq: origM.seq }, sourceEventSeqs: [origM.seq] },
+      );
+      sMm.append('image/offload', { targets: [{ seq: repWrong.seq, imageIndexes: [0] }] });
+      const mmEntries = spanEntries(sMm, [repWrong.seq]);
+      assert.equal(mmEntries.find((e) => e.seq === origM.seq).snapshot.offloadedImageIndexes, undefined);
+
+      // Also verify multiple tool/result predecessors block back-propagation
+      const { session: sMulti } = makeOffloadSessionHarness();
+      const tcMu = sMulti.append('tool/call', { callId: 'call-mu', name: 'shot', arguments: '{}' }, { surfaceOp: 'append' });
+      const orig1 = sMulti.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'call-mu',
+            content: [{ type: 'image', attachment: imgA.ref }],
+            source: { kind: 'tool-result', callId: 'call-mu' },
+          },
+        },
+        { surfaceOp: 'append', sourceEventSeqs: [tcMu.seq] },
+      );
+      const orig2 = sMulti.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'call-mu',
+            content: [{ type: 'image', attachment: imgA.ref }],
+            source: { kind: 'tool-result', callId: 'call-mu' },
+          },
+        },
+        { surfaceOp: 'append', sourceEventSeqs: [tcMu.seq] },
+      );
+      const repMulti = sMulti.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'call-mu',
+            content: [{ type: 'image', attachment: imgA.ref }],
+            source: { kind: 'tool-result', callId: 'call-mu' },
+          },
+        },
+        { surfaceOp: { op: 'replace', startSeq: orig1.seq, endSeq: orig1.seq }, sourceEventSeqs: [orig1.seq, orig2.seq] },
+      );
+      sMulti.append('image/offload', { targets: [{ seq: repMulti.seq, imageIndexes: [0] }] });
+      const multiEntries = spanEntries(sMulti, [repMulti.seq]);
+      assert.equal(multiEntries.find((e) => e.seq === orig1.seq).snapshot.offloadedImageIndexes, undefined);
+      assert.equal(evMm.length > 0, true);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+await test('local-blob-reuse-corruption-race-and-content-addressed-recovery', async () => {
+  const root = await mkdtemp(join(baseRoot, 'weave-blob-race-'));
+  try {
+    const img = makeOffloadTestImg('race');
+    const digest = img.ref.attachmentId.slice('sha256:'.length);
+    const { session } = makeOffloadSessionHarness();
+    const u = session.append(
+      'user/message',
+      { id: randomUUID(), role: 'user', content: [{ type: 'image', attachment: img.ref }], source: { kind: 'user' } },
+      { surfaceOp: 'append' },
+    );
+    session.append('image/offload', { targets: [{ seq: u.seq, imageIndexes: [0] }] });
+    const entries = spanEntries(session, [u.seq]);
+
+    // (a) Pre-existing valid local .blob is reused even if host readImage throws ATTACHMENT_NOT_FOUND
+    const archiveReuse = new CompactionArchive({ root: join(root, 'archive-reuse') });
+    const reuseSessionDir = archiveReuse.dirFor(session.id);
+    await mkdir(join(reuseSessionDir, 'attachments'), { recursive: true });
+    await writeFile(join(reuseSessionDir, 'attachments', `${digest}.blob`), img.bytes);
+    archiveReuse.attachments = {
+      async readImage() {
+        throw Object.assign(new Error('not found'), { code: 'ATTACHMENT_NOT_FOUND' });
+      },
+    };
+    assert.ok(await archiveReuse.writeSpan({ sessionId: session.id, compactionId: 'cmp-reuse', entries }));
+    const rReuse = await archiveReuse.readSpan(session.id, 'cmp-reuse');
+    assert.equal(rReuse.ok, true);
+    assert.equal(rReuse.header.offloadedMissingAttachments, undefined);
+    assert.equal(rReuse.header.attachments.length, 1);
+
+    // (b) Corrupt local .blob + missing host image MUST fail closed (never exempt!)
+    const archiveCorrupt = new CompactionArchive({ root: join(root, 'archive-corrupt') });
+    const corruptDir = archiveCorrupt.dirFor(session.id);
+    await mkdir(join(corruptDir, 'attachments'), { recursive: true });
+    await writeFile(join(corruptDir, 'attachments', `${digest}.blob`), Buffer.alloc(img.ref.bytes, 0xaa));
+    archiveCorrupt.attachments = {
+      async readImage() {
+        throw Object.assign(new Error('not found'), { code: 'ATTACHMENT_NOT_FOUND' });
+      },
+    };
+    assert.equal(await archiveCorrupt.writeSpan({ sessionId: session.id, compactionId: 'cmp-corrupt', entries }), null);
+
+    // (b2) Unreadable local .blob (directory at .blob path -> EISDIR/read fault) + missing host image MUST fail closed
+    const archiveUnreadable = new CompactionArchive({ root: join(root, 'archive-unreadable') });
+    const unreadableDir = archiveUnreadable.dirFor(session.id);
+    await mkdir(join(unreadableDir, 'attachments', `${digest}.blob`), { recursive: true });
+    archiveUnreadable.attachments = {
+      async readImage() {
+        throw Object.assign(new Error('not found'), { code: 'ATTACHMENT_NOT_FOUND' });
+      },
+    };
+    assert.equal(await archiveUnreadable.writeSpan({ sessionId: session.id, compactionId: 'cmp-eisdir', entries }), null);
+
+    // (c) Dual concurrent writeSpan race: Writer A commits valid .blob while Writer B's readImage hits ATTACHMENT_NOT_FOUND;
+    // Writer B re-probes local .blob and promotes it into preserved without marking offloadedMissingAttachments.
+    const archiveRace = new CompactionArchive({ root: join(root, 'archive-race') });
+    let releaseB = null;
+    let bStarted = false;
+    const waitB = new Promise((resolve) => { releaseB = resolve; });
+    archiveRace.attachments = {
+      async readImage() {
+        if (!bStarted) {
+          bStarted = true;
+          await waitB;
+          throw Object.assign(new Error('cleaned right after A'), { code: 'ATTACHMENT_NOT_FOUND' });
+        }
+        return { data: img.bytes };
+      },
+    };
+    const writeB = archiveRace.writeSpan({ sessionId: session.id, compactionId: 'cmp-race-b', entries });
+    await new Promise((r) => setTimeout(r, 25));
+    const writeA = archiveRace.writeSpan({ sessionId: session.id, compactionId: 'cmp-race-a', entries });
+    assert.ok(await writeA);
+    releaseB();
+    assert.ok(await writeB);
+    const readB = await archiveRace.readSpan(session.id, 'cmp-race-b');
+    assert.equal(readB.ok, true);
+    assert.equal(readB.header.offloadedMissingAttachments, undefined);
+    assert.equal(readB.header.attachments.length, 1);
+
+    // (d) Subsequent content-addressed .blob recovery on readAttachmentScoped / inspectAttachmentScoped
+    const archiveRec = new CompactionArchive({ root: join(root, 'archive-recover') });
+    archiveRec.attachments = {
+      async readImage() {
+        throw Object.assign(new Error('not found'), { code: 'ATTACHMENT_NOT_FOUND' });
+      },
+    };
+    assert.ok(await archiveRec.writeSpan({ sessionId: session.id, compactionId: 'cmp-rec', entries }));
+    await assert.rejects(
+      archiveRec.inspectAttachmentScoped(session.id, 'cmp-rec', img.ref.attachmentId, null),
+      /already offloaded and removed from host storage/,
+    );
+    const blobTarget = join(archiveRec.dirFor(session.id), 'attachments', `${digest}.blob`);
+    // Corrupt blob placed later must surface SHA-256 verification error (not "already offloaded")
+    await writeFile(blobTarget, Buffer.alloc(img.ref.bytes, 0x11));
+    await assert.rejects(
+      archiveRec.readAttachmentScoped(session.id, 'cmp-rec', img.ref.attachmentId, 0, 128, null),
+      /SHA-256 verification/,
+    );
+    // Valid blob placed later restores read & inspect cleanly
+    await writeFile(blobTarget, img.bytes);
+    const recMeta = await archiveRec.inspectAttachmentScoped(session.id, 'cmp-rec', img.ref.attachmentId, null);
+    assert.equal(recMeta.verified, true);
+    const recPage = await archiveRec.readAttachmentScoped(session.id, 'cmp-rec', img.ref.attachmentId, 0, 128, null);
+    assert.equal(Buffer.from(recPage.base64, 'base64').toString('utf8'), img.bytes.toString('utf8'));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+await test('body-missing-checksum-tamper-foreignFallback-v2-isolation-and-fork-scope', async () => {
+  const root = await mkdtemp(join(baseRoot, 'weave-manifest-hardening-'));
+  try {
+    const ancestorSid = 'sess-ancestor-fork';
+    const childSid = 'sess-child-fork';
+    const offMissImg = makeOffloadTestImg('m-miss');
+    const offSavedImg = makeOffloadTestImg('m-saved');
+    const liveImg = makeOffloadTestImg('m-live');
+    const { session } = makeOffloadSessionHarness();
+    session.id = ancestorSid;
+
+    const u0 = session.append(
+      'user/message',
+      {
+        id: randomUUID(),
+        role: 'user',
+        content: [
+          { type: 'image', attachment: offMissImg.ref },
+          { type: 'image', attachment: offSavedImg.ref },
+          { type: 'image', attachment: liveImg.ref },
+        ],
+        source: { kind: 'user' },
+      },
+      { surfaceOp: 'append' },
+    );
+    session.append('image/offload', { targets: [{ seq: u0.seq, imageIndexes: [0, 1] }] });
+
+    const archive = new CompactionArchive({ root: join(root, 'archive') });
+    archive.attachments = {
+      async readImage(ref) {
+        if (ref.attachmentId === offMissImg.ref.attachmentId) {
+          throw Object.assign(new Error('not found'), { code: 'ATTACHMENT_NOT_FOUND' });
+        }
+        if (ref.attachmentId === offSavedImg.ref.attachmentId) return { data: offSavedImg.bytes };
+        return { data: liveImg.bytes };
+      },
+    };
+
+    // Pre-populated offloadedMissingImageIds from caller must be stripped by writeSpan
+    const entries = spanEntries(session, [u0.seq]);
+    entries[0].snapshot.offloadedMissingImageIds = [offSavedImg.ref.attachmentId, liveImg.ref.attachmentId];
+    const spanFile = await archive.writeSpan({ sessionId: ancestorSid, compactionId: 'cmp-ancestor', entries });
+    assert.ok(spanFile);
+
+    const readOk = await archive.readSpan(ancestorSid, 'cmp-ancestor');
+    assert.equal(readOk.ok, true);
+    assert.deepEqual(readOk.entries[0].snapshot.offloadedMissingImageIds, [offMissImg.ref.attachmentId]);
+    assert.deepEqual(readOk.header.offloadedMissingAttachments, [
+      { type: 'image', attachmentId: offMissImg.ref.attachmentId, bytes: offMissImg.ref.bytes },
+    ]);
+
+    // Fork-ancestor scoped read & inspect + content-addressed recovery
+    const forkScope = {
+      parentSessionHints: [ancestorSid],
+      allowedCompactionIds: ['cmp-ancestor'],
+    };
+    const scopedMetaSaved = await archive.inspectAttachmentScoped(childSid, 'cmp-ancestor', offSavedImg.ref.attachmentId, forkScope);
+    assert.equal(scopedMetaSaved.verified, true);
+    await assert.rejects(
+      archive.readAttachmentScoped(childSid, 'cmp-ancestor', offMissImg.ref.attachmentId, 0, 128, forkScope),
+      /already offloaded and removed from host storage/,
+    );
+    const missDigest = offMissImg.ref.attachmentId.slice('sha256:'.length);
+    await writeFile(join(archive.dirFor(ancestorSid), 'attachments', `${missDigest}.blob`), offMissImg.bytes);
+    const scopedRecovered = await archive.readAttachmentScoped(childSid, 'cmp-ancestor', offMissImg.ref.attachmentId, 0, 128, forkScope);
+    assert.equal(Buffer.from(scopedRecovered.base64, 'base64').toString('utf8'), offMissImg.bytes.toString('utf8'));
+    await unlink(join(archive.dirFor(ancestorSid), 'attachments', `${missDigest}.blob`));
+
+    // Tamper header ONLY to move saved offloaded image (offSavedImg) into offloadedMissingAttachments:
+    // MUST fail BOTH full readSpan and verifyAttachments:'stat' because body offloadedMissingImageIds locks missing set!
+    const origBuf = await readFile(spanFile);
+    const origText = (await zstdDecompress(origBuf)).toString('utf8');
+    const nl = origText.indexOf('\n');
+    const origHeader = JSON.parse(origText.slice(0, nl));
+    const bodyRest = origText.slice(nl);
+    const tamperedSavedMove = {
+      ...origHeader,
+      attachments: [{ type: 'image', attachmentId: liveImg.ref.attachmentId, bytes: liveImg.ref.bytes }],
+      offloadedMissingAttachments: [
+        { type: 'image', attachmentId: offMissImg.ref.attachmentId, bytes: offMissImg.ref.bytes },
+        { type: 'image', attachmentId: offSavedImg.ref.attachmentId, bytes: offSavedImg.ref.bytes },
+      ],
+    };
+    await writeFile(spanFile, await zstdCompress(Buffer.from(`${JSON.stringify(tamperedSavedMove)}${bodyRest}`, 'utf8')));
+    for (const mode of [{}, { verifyAttachments: 'stat' }]) {
+      const res = await archive.readSpan(ancestorSid, 'cmp-ancestor', mode);
+      assert.equal(res.ok, false);
+      assert.equal(res.reason, 'attachment');
+      assert.equal(res.detail, 'attachment manifest mismatch');
+    }
+
+    // foreignFallback branch validation: valid missing passes; overlap/forged/duplicate fails
+    const ffFile = await archive.writeSpan({
+      sessionId: ancestorSid,
+      compactionId: 'cmp-ff',
+      entries: spanEntries(session, [u0.seq], { allowForeignFallback: true }),
+      allowForeignFallback: true,
+    });
+    assert.ok(ffFile);
+    assert.equal((await archive.readSpan(ancestorSid, 'cmp-ff')).ok, true);
+    assert.equal((await archive.readSpan(ancestorSid, 'cmp-ff', { verifyAttachments: 'stat' })).ok, true);
+
+    const ffOrigText = (await zstdDecompress(await readFile(ffFile))).toString('utf8');
+    const ffNl = ffOrigText.indexOf('\n');
+    const ffOrigHeader = JSON.parse(ffOrigText.slice(0, ffNl));
+    const ffBodyRest = ffOrigText.slice(ffNl);
+    // Overlap in foreignFallback (attachments also contains offMissImg) -> rejected
+    const ffOverlap = {
+      ...ffOrigHeader,
+      attachments: [
+        { type: 'image', attachmentId: offMissImg.ref.attachmentId, bytes: offMissImg.ref.bytes },
+        ...ffOrigHeader.attachments,
+      ],
+    };
+    await writeFile(ffFile, await zstdCompress(Buffer.from(`${JSON.stringify(ffOverlap)}${ffBodyRest}`, 'utf8')));
+    assert.equal((await archive.readSpan(ancestorSid, 'cmp-ff')).detail, 'attachment manifest mismatch');
+    // Forged missing entry in foreignFallback -> rejected
+    const ffForged = {
+      ...ffOrigHeader,
+      attachments: [{ type: 'image', attachmentId: liveImg.ref.attachmentId, bytes: liveImg.ref.bytes }],
+      offloadedMissingAttachments: [
+        ...ffOrigHeader.offloadedMissingAttachments,
+        { type: 'image', attachmentId: offSavedImg.ref.attachmentId, bytes: offSavedImg.ref.bytes },
+      ],
+    };
+    await writeFile(ffFile, await zstdCompress(Buffer.from(`${JSON.stringify(ffForged)}${ffBodyRest}`, 'utf8')));
+    assert.equal((await archive.readSpan(ancestorSid, 'cmp-ff', { verifyAttachments: 'stat' })).detail, 'attachment manifest mismatch');
+
+    // V2 span with injected offloadedMissingAttachments must be ignored by _resolveOwnedAttachment
+    const v2Entries = spanEntries(session, [u0.seq]);
+    const v2Body = v2Entries.map((e) => JSON.stringify(e)).join('\n');
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < v2Body.length; i += 1) {
+      hash ^= v2Body.charCodeAt(i) & 0xff;
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+      hash ^= (v2Body.charCodeAt(i) >>> 8) & 0xff;
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    const v2Checksum = hash.toString(16).padStart(8, '0');
+    const v2Header = JSON.stringify({
+      kind: 'compaction-weave/span',
+      version: 2,
+      compactionId: 'cmp-v2-injected',
+      sessionId: ancestorSid,
+      entries: v2Entries.length,
+      bytes: Buffer.byteLength(v2Body, 'utf8'),
+      checksum: v2Checksum,
+      offloadedMissingAttachments: [
+        { type: 'image', attachmentId: offMissImg.ref.attachmentId, bytes: offMissImg.ref.bytes },
+      ],
+    });
+    await writeFile(
+      join(archive.dirFor(ancestorSid), 'cmp-v2-injected.jsonl.zstd'),
+      await zstdCompress(Buffer.from(`${v2Header}\n${v2Body}\n`, 'utf8')),
+    );
+    await assert.rejects(
+      archive.readAttachmentScoped(ancestorSid, 'cmp-v2-injected', offMissImg.ref.attachmentId, 0, 128, null),
+      (err) => err?.code === 'ARCHIVED_BLOB_MISSING' && /archived attachment blob missing/.test(err.message),
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }
