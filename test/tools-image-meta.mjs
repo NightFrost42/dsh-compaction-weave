@@ -9,7 +9,11 @@ import { collectOffloadedOnlyImageIds, preserveAttachments, verifyAttachment } f
 import { resolveConfig } from '../lib/config.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
 import { CompactionArchive, HISTORY_TOOLS, spanEntries } from '../lib/history.js';
+import { commitVisibleImageOffload } from '../lib/image-budget.js';
 import { approxTokens, blocksToText } from '../lib/meter.js';
+import { planMicrocompact } from '../lib/microcompact.js';
+import { commitObservationMask, planObservationMask } from '../lib/observation-mask.js';
+import { planPersistedOutput } from '../lib/persisted-output.js';
 import { __test } from '../lib/tools.js';
 import { EN_V2_SECTION_TITLES } from '../lib/validate.js';
 
@@ -1705,6 +1709,539 @@ await test('body-missing-checksum-tamper-foreignFallback-v2-isolation-and-fork-s
       archive.readAttachmentScoped(ancestorSid, 'cmp-v2-injected', offMissImg.ref.attachmentId, 0, 128, null),
       (err) => err?.code === 'ARCHIVED_BLOB_MISSING' && /archived attachment blob missing/.test(err.message),
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+await test('stage1-planners-and-commit-preserve-offloaded-images-and-toctou', async () => {
+  const root = await mkdtemp(join(baseRoot, 'weave-stage1-offload-'));
+  try {
+    const measureSession = (session) => {
+      const nodes = session.surface.nodes.map((seq) => {
+        const m = session.deriveEventMessage(session.eventAt(seq));
+        return { seq, tokens: approxTokens(blocksToText(m?.content)) };
+      });
+      return { nodes, totalTokens: nodes.reduce((a, b) => a + b.tokens, 0) };
+    };
+
+    // (1) Single offloaded+deleted screenshot: planObservationMask -> commitObservationMask -> engine.compactNow
+    {
+      const { session } = makeOffloadSessionHarness();
+      const deletedShot = makeOffloadTestImg('om-single-del');
+      session.append('turn/start', { turn: 1 });
+      session.append(
+        'user/message',
+        { id: randomUUID(), role: 'user', content: [{ type: 'text', text: `Take shot. ${'u1 '.repeat(600)}` }], source: { kind: 'user' } },
+        { surfaceOp: 'append' },
+      );
+      session.append(
+        'assistant/message',
+        { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c-om-1', name: 'bash', arguments: '{"command":"run"}' }] }, stream: [] },
+        { surfaceOp: 'append' },
+      );
+      const tc1 = session.append('tool/call', { callId: 'c-om-1', name: 'bash', arguments: '{"command":"run"}' });
+      const tr1 = session.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'c-om-1',
+            content: [
+              { type: 'text', text: `Long output ${'L'.repeat(2500)}` },
+              { type: 'image', attachment: deletedShot.ref },
+            ],
+            source: { kind: 'tool-result', callId: 'c-om-1' },
+          },
+        },
+        { surfaceOp: 'append', sourceEventSeqs: [tc1.seq] },
+      );
+      session.append(
+        'assistant/message',
+        { turn: 1, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'Done turn 1.' }] }, stream: [] },
+        { surfaceOp: 'append' },
+      );
+      session.append('turn/end', { turn: 1, reason: 'completed' });
+      session.append('turn/start', { turn: 2 });
+      session.append(
+        'user/message',
+        { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Recent turn 2.' }], source: { kind: 'user' } },
+        { surfaceOp: 'append' },
+      );
+      session.append(
+        'assistant/message',
+        { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Tail kept.' }] }, stream: [] },
+        { surfaceOp: 'append' },
+      );
+      session.append('turn/end', { turn: 2, reason: 'completed' });
+      // Open turn required for commitObservationMask
+      session.append('turn/start', { turn: 3 });
+
+      session.append('image/offload', { targets: [{ seq: tr1.seq, imageIndexes: [0] }] });
+
+      const archive = new CompactionArchive({ root: join(root, 'arch-om-1') });
+      archive.attachments = {
+        async readImage() {
+          throw Object.assign(new Error('deleted by clean()'), { code: 'ATTACHMENT_NOT_FOUND' });
+        },
+      };
+
+      const maskPlan = planObservationMask(session, measureSession(session), 10, {
+        compactionId: 'cmp-om-single',
+        thresholdChars: 500,
+        headChars: 100,
+        tailChars: 100,
+      });
+      assert.ok(maskPlan && maskPlan.targets.length === 1);
+      assert.equal(maskPlan.targets[0].nextContent[1].offloaded, true);
+
+      const maskRes = await commitObservationMask({ session, plan: maskPlan, archive });
+      assert.ok(maskRes);
+      const repSeq = session.surface.nodes.find((s) => session.eventAt(s)?.type === 'tool/result');
+      assert.ok(repSeq > tr1.seq);
+      const repEv = session.eventAt(repSeq);
+      assert.equal(repEv.data.message.content[1].offloaded, true, 'replacement tool/result must preserve offloaded:true');
+
+      // Subsequent full engine compaction over the replaced turn must succeed cleanly
+      session.append('turn/end', { turn: 3, reason: 'completed' });
+      const engine = new WeaveCompactionEngine(
+        {
+          logger: { info() {}, warn() {}, error() {} },
+          tokenMeter: { measure: () => measureSession(session) },
+          llm: {
+            resolveModelInfo: async () => ({ contextWindow: 200000, defaultMaxTokens: 8192 }),
+            async *stream() {
+              yield { type: 'text-delta', index: 0, text: makeOffloadValidV2Summary('Turn 1 masked and compacted.') };
+              yield { type: 'finish', kind: 'stop', usage: { inputTokens: 80, outputTokens: 50 } };
+            },
+          },
+          sessions: { flush: async () => {} },
+          on() {},
+          provide() {},
+        },
+        resolveConfig({
+          archiveDir: join(root, 'arch-om-1'),
+          archiveEnabled: true,
+          language: 'en',
+          preserveRecentMessages: 1,
+          preserveRecentUserTokens: 10,
+          maxSummaryTokens: 512,
+          headroomTokens: 512,
+          auditEnabled: false,
+          offloadImages: false,
+          observationMaskEnabled: false,
+          snipEnabled: false,
+          proactiveEnabled: false,
+          continuationEnabled: false,
+          sessionMemoryMode: 'off',
+        }).config,
+      );
+      engine.archive.attachments = archive.attachments;
+      const cmpRes = await engine.compactNow(
+        { session, options: { provider: 'p', model: 'm' }, runMaintenance: (fn) => fn(new AbortController().signal) },
+        new AbortController().signal,
+        'cmd-after-om',
+      );
+      assert.ok(cmpRes?.compactionId);
+      const spanCheck = await engine.archive.readSpan(session.id, cmpRes.compactionId);
+      assert.equal(spanCheck.ok, true, spanCheck.detail ?? spanCheck.reason);
+    }
+
+    // (2) Dual images (slot 0 offloaded+deleted, slot 1 live+readable): slot 0 keeps offloaded:true, slot 1 stays live,
+    // then offloading slot 1 on the replacement node works cleanly
+    {
+      const { session } = makeOffloadSessionHarness();
+      const img0 = makeOffloadTestImg('dual-0');
+      const img1 = makeOffloadTestImg('dual-1');
+      session.append('turn/start', { turn: 1 });
+      session.append(
+        'user/message',
+        { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Inspect two images.' }], source: { kind: 'user' } },
+        { surfaceOp: 'append' },
+      );
+      session.append(
+        'assistant/message',
+        { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c-dual', name: 'bash', arguments: '{}' }] }, stream: [] },
+        { surfaceOp: 'append' },
+      );
+      const tc = session.append('tool/call', { callId: 'c-dual', name: 'bash', arguments: '{}' });
+      const tr = session.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'c-dual',
+            content: [
+              { type: 'text', text: `Dual output ${'D'.repeat(2500)}` },
+              { type: 'image', attachment: img0.ref },
+              { type: 'image', attachment: img1.ref },
+            ],
+            source: { kind: 'tool-result', callId: 'c-dual' },
+          },
+        },
+        { surfaceOp: 'append', sourceEventSeqs: [tc.seq] },
+      );
+      session.append(
+        'assistant/message',
+        { turn: 1, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'Reviewed dual images.' }] }, stream: [] },
+        { surfaceOp: 'append' },
+      );
+      session.append('turn/end', { turn: 1, reason: 'completed' });
+      session.append('turn/start', { turn: 2 });
+      session.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Tail.' }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+      session.append(
+        'assistant/message',
+        { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Tail done.' }] }, stream: [] },
+        { surfaceOp: 'append' },
+      );
+
+      session.append('image/offload', { targets: [{ seq: tr.seq, imageIndexes: [0] }] });
+
+      const archive = new CompactionArchive({ root: join(root, 'arch-dual') });
+      archive.attachments = {
+        async readImage(ref) {
+          if (ref.attachmentId === img0.ref.attachmentId) {
+            throw Object.assign(new Error('deleted'), { code: 'ATTACHMENT_NOT_FOUND' });
+          }
+          return { data: img1.bytes };
+        },
+      };
+      const plan = planObservationMask(session, measureSession(session), 10, {
+        compactionId: 'cmp-dual',
+        thresholdChars: 500,
+        headChars: 100,
+        tailChars: 100,
+      });
+      assert.ok(plan && plan.targets.length === 1);
+      await commitObservationMask({ session, plan, archive });
+
+      const repSeq = session.surface.nodes.find((s) => session.eventAt(s)?.type === 'tool/result');
+      const repBlocks = session.eventAt(repSeq).data.message.content;
+      assert.equal(repBlocks[1].offloaded, true);
+      assert.equal(repBlocks[2].offloaded, undefined);
+
+      // Now offload slot 1 on the replacement node (img0 already offloaded:true, img1 live)
+      session.append('image/offload', { targets: [{ seq: repSeq, imageIndexes: [1] }] });
+      const derivedAfter = session.deriveEventMessage(session.eventAt(repSeq));
+      assert.equal(derivedAfter.content[1].offloaded, true);
+      assert.equal(derivedAfter.content[2].offloaded, true);
+      const entriesAfter = spanEntries(session, [repSeq]);
+      assert.deepEqual(entriesAfter.find((e) => e.seq === tr.seq).snapshot.offloadedImageIndexes, [0, 1]);
+    }
+
+    // (3) planMicrocompact Pass A + Pass A.2 + Pass B + planPersistedOutput preserve offloaded:true
+    {
+      const { session } = makeOffloadSessionHarness();
+      const imgA = makeOffloadTestImg('mc-passA');
+      const imgA2 = makeOffloadTestImg('mc-passA2');
+      const imgB = makeOffloadTestImg('mc-passB');
+      const imgTail = makeOffloadTestImg('po-tail');
+      session.append('turn/start', { turn: 1 });
+      session.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Run checks.' }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+
+      // Pass A older read_file(a.txt)
+      const tcA = session.append('tool/call', { callId: 'mc-a', name: 'read_file', arguments: '{"path":"a.txt"}' });
+      const trA = session.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'mc-a',
+            content: [{ type: 'text', text: `file a ${'X'.repeat(2500)}` }, { type: 'image', attachment: imgA.ref }],
+            source: { kind: 'tool-result', callId: 'mc-a' },
+          },
+        },
+        { surfaceOp: 'append', sourceEventSeqs: [tcA.seq] },
+      );
+      // Pass A.2 older rg query
+      const tcA2 = session.append('tool/call', { callId: 'mc-a2', name: 'rg', arguments: '{"pattern":"needle"}' });
+      const trA2 = session.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 2,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'mc-a2',
+            content: [{ type: 'text', text: `rg 1 ${'Y'.repeat(2500)}` }, { type: 'image', attachment: imgA2.ref }],
+            source: { kind: 'tool-result', callId: 'mc-a2' },
+          },
+        },
+        { surfaceOp: 'append', sourceEventSeqs: [tcA2.seq] },
+      );
+      // Pass B oversized bash output
+      const tcB = session.append('tool/call', { callId: 'mc-b', name: 'bash', arguments: '{"command":"make"}' });
+      const trB = session.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 3,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'mc-b',
+            content: [{ type: 'text', text: `build ${'Z'.repeat(3000)}` }, { type: 'image', attachment: imgB.ref }],
+            source: { kind: 'tool-result', callId: 'mc-b' },
+          },
+        },
+        { surfaceOp: 'append', sourceEventSeqs: [tcB.seq] },
+      );
+      // Newer duplicates in hot tail so Pass A and Pass A.2 supersede trA / trA2
+      const tcADup = session.append('tool/call', { callId: 'mc-a-dup', name: 'read_file', arguments: '{"path":"a.txt"}' });
+      session.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 4,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'mc-a-dup',
+            content: [{ type: 'text', text: 'file a latest' }],
+            source: { kind: 'tool-result', callId: 'mc-a-dup' },
+          },
+        },
+        { surfaceOp: 'append', sourceEventSeqs: [tcADup.seq] },
+      );
+      const tcA2Dup = session.append('tool/call', { callId: 'mc-a2-dup', name: 'rg', arguments: '{"pattern":"needle"}' });
+      session.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 5,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'mc-a2-dup',
+            content: [{ type: 'text', text: 'rg latest' }],
+            source: { kind: 'tool-result', callId: 'mc-a2-dup' },
+          },
+        },
+        { surfaceOp: 'append', sourceEventSeqs: [tcA2Dup.seq] },
+      );
+
+      // New open turn tail for planPersistedOutput
+      session.append('turn/end', { turn: 1, reason: 'completed' });
+      session.append('turn/start', { turn: 2 });
+      const tcPo = session.append('tool/call', { callId: 'po-1', name: 'bash', arguments: '{"command":"cat big"}' });
+      const trPo = session.append(
+        'tool/result',
+        {
+          turn: 2,
+          step: 1,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'po-1',
+            content: [{ type: 'text', text: `tail ${'T'.repeat(3000)}` }, { type: 'image', attachment: imgTail.ref }],
+            source: { kind: 'tool-result', callId: 'po-1' },
+          },
+        },
+        { surfaceOp: 'append', sourceEventSeqs: [tcPo.seq] },
+      );
+
+      session.append('image/offload', {
+        targets: [
+          { seq: trA.seq, imageIndexes: [0] },
+          { seq: trA2.seq, imageIndexes: [0] },
+          { seq: trB.seq, imageIndexes: [0] },
+          { seq: trPo.seq, imageIndexes: [0] },
+        ],
+      });
+
+      const archive = new CompactionArchive({ root: join(root, 'arch-mc-po') });
+      archive.attachments = {
+        async readImage() {
+          throw Object.assign(new Error('deleted'), { code: 'ATTACHMENT_NOT_FOUND' });
+        },
+      };
+
+      const mcPlan = planMicrocompact(session, measureSession(session), {
+        compactionId: 'cmp-mc-offload',
+        keepRecentTools: 3,
+        thresholdChars: 500,
+        repeatedReadMinChars: 500,
+        headChars: 100,
+        tailChars: 100,
+      });
+      assert.ok(mcPlan && mcPlan.targets.length === 3, `expected 3 microcompact targets, got ${mcPlan?.targets?.length}`);
+      for (const t of mcPlan.targets) {
+        const imgs = t.nextContent.filter((b) => b.type === 'image');
+        assert.equal(imgs.length, 1);
+        assert.equal(imgs[0].offloaded, true);
+      }
+      await commitObservationMask({ session, plan: mcPlan, archive });
+      for (const origSeq of [trA.seq, trA2.seq, trB.seq]) {
+        const repSeq = session.surface.nodes.find((s) => session.eventAt(s)?.sourceEventSeqs?.includes(origSeq));
+        assert.ok(repSeq, `replacement for seq ${origSeq} missing`);
+        const imgs = session.eventAt(repSeq).data.message.content.filter((b) => b.type === 'image');
+        assert.equal(imgs[0].offloaded, true, `microcompact replacement for ${origSeq} must retain offloaded:true`);
+      }
+
+      const poPlan = planPersistedOutput(session, {
+        compactionId: 'cmp-po-offload',
+        thresholdChars: 500,
+        explicitThreshold: true,
+        headChars: 100,
+        tailChars: 100,
+      });
+      assert.ok(poPlan && poPlan.targets.length === 1);
+      assert.equal(poPlan.targets[0].nextContent[1].offloaded, true);
+      await commitObservationMask({ session, plan: poPlan, archive });
+      const poRepSeq = session.surface.nodes.find((s) => session.eventAt(s)?.sourceEventSeqs?.includes(trPo.seq));
+      assert.equal(session.eventAt(poRepSeq).data.message.content[1].offloaded, true);
+    }
+
+    // (4) Async TOCTOU + frozen block protection + mismatched image-budget fallback count guard
+    {
+      const { session } = makeOffloadSessionHarness();
+      const imgToctou = makeOffloadTestImg('toctou');
+      session.append('turn/start', { turn: 1 });
+      session.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Run.' }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+      session.append(
+        'assistant/message',
+        { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c-toctou', name: 'bash', arguments: '{}' }] }, stream: [] },
+        { surfaceOp: 'append' },
+      );
+      const tc = session.append('tool/call', { callId: 'c-toctou', name: 'bash', arguments: '{}' });
+      const tr = session.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'c-toctou',
+            content: [
+              Object.freeze({ type: 'text', text: `Output ${'Q'.repeat(2500)}` }),
+              Object.freeze({ type: 'image', attachment: Object.freeze({ ...imgToctou.ref }) }),
+            ],
+            source: { kind: 'tool-result', callId: 'c-toctou' },
+          },
+        },
+        { surfaceOp: 'append', sourceEventSeqs: [tc.seq] },
+      );
+      session.append(
+        'assistant/message',
+        { turn: 1, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] }, stream: [] },
+        { surfaceOp: 'append' },
+      );
+      session.append('turn/end', { turn: 1, reason: 'completed' });
+      session.append('turn/start', { turn: 2 });
+      session.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Tail.' }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+      session.append(
+        'assistant/message',
+        { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Tail done.' }] }, stream: [] },
+        { surfaceOp: 'append' },
+      );
+
+      // Plan BEFORE image/offload arrives
+      const plan = planObservationMask(session, measureSession(session), 10, {
+        compactionId: 'cmp-toctou',
+        onlySeqs: new Set([tr.seq]),
+        thresholdChars: 500,
+        headChars: 100,
+        tailChars: 100,
+      });
+      assert.ok(plan && plan.targets.length === 1);
+      assert.equal(plan.targets[0].nextContent[1].offloaded, undefined);
+      // Freeze planned nextContent image block to guarantee commitObservationMask clones rather than mutates in place
+      Object.freeze(plan.targets[0].nextContent[1]);
+
+      // image/offload lands AFTER planObservationMask and BEFORE commitObservationMask!
+      session.append('image/offload', { targets: [{ seq: tr.seq, imageIndexes: [0] }] });
+
+      const archive = new CompactionArchive({ root: join(root, 'arch-toctou') });
+      archive.attachments = {
+        async readImage() {
+          return { data: imgToctou.bytes };
+        },
+      };
+      await commitObservationMask({ session, plan, archive });
+      const repSeq = session.surface.nodes.find((s) => session.eventAt(s)?.sourceEventSeqs?.includes(tr.seq));
+      assert.equal(session.eventAt(repSeq).data.message.content[1].offloaded, true, 'TOCTOU offload must merge into committed replacement');
+
+      // Also verify image-budget fallback (missing image projection): only replaces un-offloaded slot 1, preserves offloaded slot 0
+      const imgFb0 = makeOffloadTestImg('fb-0');
+      const imgFb1 = makeOffloadTestImg('fb-1');
+      const { session: sFb } = makeOffloadSessionHarness();
+      sFb.append('turn/start', { turn: 1 });
+      const tcFb = sFb.append('tool/call', { callId: 'c-fb', name: 'bash', arguments: '{}' });
+      const trFb = sFb.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'c-fb',
+            content: [{ type: 'image', attachment: imgFb0.ref }, { type: 'image', attachment: imgFb1.ref }],
+            source: { kind: 'tool-result', callId: 'c-fb' },
+          },
+        },
+        { surfaceOp: 'append', sourceEventSeqs: [tcFb.seq] },
+      );
+      sFb.append('image/offload', { targets: [{ seq: trFb.seq, imageIndexes: [0] }] });
+      const archFb = new CompactionArchive({ root: join(root, 'arch-fb') });
+      archFb.attachments = {
+        async readImage(ref) {
+          if (ref.attachmentId === imgFb0.ref.attachmentId) {
+            throw Object.assign(new Error('not found'), { code: 'ATTACHMENT_NOT_FOUND' });
+          }
+          return { data: imgFb1.bytes };
+        },
+      };
+      // Test specifically via no-native-projection path:
+      const origAppendFb = sFb.append.bind(sFb);
+      sFb.append = (type, data, meta) => {
+        if (type === 'image/offload') throw new Error('missing imageOffloadProjection');
+        return origAppendFb(type, data, meta);
+      };
+      const fbRes = await commitVisibleImageOffload({
+        session: sFb,
+        plan: { targets: [{ seq: trFb.seq, imageIndexes: [0, 1] }], stats: { visibleImageCount: 2 } },
+        policy: { offloadImages: true, archiveEnabled: true },
+        archive: archFb,
+      });
+      assert.ok(fbRes);
+      const fbRepSeq = sFb.surface.nodes.find((s) => sFb.eventAt(s)?.sourceEventSeqs?.includes(trFb.seq));
+      const fbContent = sFb.eventAt(fbRepSeq).data.message.content;
+      assert.equal(fbContent[0].type, 'image');
+      assert.equal(fbContent[0].offloaded, true, 'already offloaded slot 0 must stay offloaded:true and not be text-replaced');
+      assert.equal(fbContent[1].type, 'text', 'only live slot 1 should be replaced in fallback');
+
+      // Mismatch-count guard in commitObservationMask: nextContent has fewer images than origMessage -> must NOT mislabel slot 1
+      const { session: sMis } = makeOffloadSessionHarness();
+      sMis.append('turn/start', { turn: 1 });
+      const tcMis = sMis.append('tool/call', { callId: 'c-mis', name: 'bash', arguments: '{}' });
+      const trMis = sMis.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'c-mis',
+            content: [{ type: 'image', attachment: imgFb0.ref }, { type: 'image', attachment: imgFb1.ref }],
+            source: { kind: 'tool-result', callId: 'c-mis' },
+          },
+        },
+        { surfaceOp: 'append', sourceEventSeqs: [tcMis.seq] },
+      );
+      sMis.append('image/offload', { targets: [{ seq: trMis.seq, imageIndexes: [0] }] });
+      await commitObservationMask({
+        session: sMis,
+        plan: {
+          compactionId: 'cmp-mis',
+          targets: [{ seq: trMis.seq, nextContent: [{ type: 'text', text: '[img0 stripped]' }, { type: 'image', attachment: imgFb1.ref }], savedTokens: 256 }],
+        },
+        archive: archFb,
+      });
+      const misRepSeq = sMis.surface.nodes.find((s) => sMis.eventAt(s)?.sourceEventSeqs?.includes(trMis.seq));
+      assert.equal(sMis.eventAt(misRepSeq).data.message.content[1].offloaded, undefined, 'mismatched image count must never mislabel surviving live image');
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }

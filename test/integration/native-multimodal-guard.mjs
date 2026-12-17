@@ -12,6 +12,9 @@ import { approxTokens, blocksToText } from '../../lib/meter.js';
 import { measureVisibleImages } from '../../lib/image-budget.js';
 import { buildCompactionInstruction } from '../../lib/prompt.js';
 import { EN_V2_SECTION_TITLES } from '../../lib/validate.js';
+import { planMicrocompact } from '../../lib/microcompact.js';
+import { commitObservationMask, planObservationMask } from '../../lib/observation-mask.js';
+import { planPersistedOutput } from '../../lib/persisted-output.js';
 
 const modules = process.env.DSH_TEST_NODE_MODULES;
 const load = (file) => import(pathToFileURL(path.join(modules, file)));
@@ -452,6 +455,152 @@ await test('host-finish-error-chunk-IMAGE_OFFLOAD_REQUIRED-offloads-or-strips-in
     assert.equal(fWithoutProj.session.snapshotEvents().some((e) => e.type === 'image/offload'), false);
   } finally {
     await fWithoutProj.close();
+  }
+});
+
+await test('real-host-session-stage1-preserves-offloaded-projection-with-deleted-blobs', async () => {
+  const f = await hostFixture({
+    mountOffloadPlugin: true,
+    extraConfig: {
+      preserveRecentMessages: 1,
+      preserveRecentUserTokens: 10,
+      maxSummaryTokens: 512,
+      headroomTokens: 512,
+      auditEnabled: false,
+      offloadImages: false,
+      snipEnabled: false,
+      proactiveEnabled: false,
+      continuationEnabled: false,
+      sessionMemoryMode: 'off',
+    },
+  });
+  const missingIds = new Set();
+  const origReadImage = f.engine.archive.attachments.readImage;
+  f.engine.archive.attachments.readImage = async (ref) => {
+    if (missingIds.has(ref.attachmentId)) {
+      throw Object.assign(new Error('Cleaned by external cache'), { code: 'ATTACHMENT_NOT_FOUND' });
+    }
+    return origReadImage(ref);
+  };
+  const measureHost = () => {
+    const nodes = f.session.surface.nodes.map((seq) => ({
+      seq,
+      tokens: approxTokens(blocksToText(f.session.deriveEventMessage(f.session.eventAt(seq))?.content)),
+    }));
+    return { nodes, totalTokens: nodes.reduce((n, x) => n + x.tokens, 0) };
+  };
+
+  try {
+    f.session.append('turn/start', { turn: 1 });
+    f.session.append('step/start', { turn: 1, step: 1 });
+    f.addSystem('Stable system prefix.');
+    f.addUser([{ type: 'text', text: 'Inspect screenshots. ' + 'note '.repeat(600) }]);
+
+    const imgOff = f.mkImg('host-off-del');
+    const imgLive = f.mkImg('host-live-keep');
+    const tc1 = f.addAssistantToolCall('tc-host-om', 'bash');
+    const tr1 = f.addToolResult(
+      'tc-host-om',
+      [
+        { type: 'text', text: 'Host output ' + 'H'.repeat(2500) },
+        imgOff,
+        imgLive,
+      ],
+      tc1.seq,
+    );
+
+    f.session.append('step/end', { turn: 1, step: 1 });
+    f.session.append('turn/end', { turn: 1, reason: 'completed' });
+    f.session.append('turn/start', { turn: 2 });
+    f.session.append('step/start', { turn: 2, step: 1 });
+    f.addUser([{ type: 'text', text: 'Recent turn 2.' }]);
+    // Append trPo in the live open-turn tail after step/start so planPersistedOutput selects it
+    const imgPo = f.mkImg('host-po-del');
+    const tcPo = f.addAssistantToolCall('tc-host-po', 'bash');
+    const trPo = f.addToolResult(
+      'tc-host-po',
+      [
+        { type: 'text', text: 'Persisted output ' + 'P'.repeat(2500) },
+        imgPo,
+      ],
+      tcPo.seq,
+    );
+
+    // Real DSH imageOffloadProjection marks imgOff (slot 0 of tr1) and imgPo (slot 0 of trPo); simulate deleted blobs
+    f.session.append('image/offload', {
+      targets: [
+        { seq: tr1.seq, imageIndexes: [0] },
+        { seq: trPo.seq, imageIndexes: [0] },
+      ],
+    });
+    missingIds.add(imgOff.attachment.attachmentId);
+    missingIds.add(imgPo.attachment.attachmentId);
+
+    // Run Stage-1 observation mask on tr1 and persisted-output spill on trPo against real DSH Session
+    const omPlan = planObservationMask(f.session, measureHost(), 10, {
+      compactionId: 'cmp-host-om',
+      onlySeqs: new Set([tr1.seq]),
+      thresholdChars: 500,
+      headChars: 100,
+      tailChars: 100,
+    });
+    assert.ok(omPlan && omPlan.targets.length === 1);
+    assert.equal(omPlan.targets[0].nextContent[1].offloaded, true);
+    assert.equal(omPlan.targets[0].nextContent[2].offloaded, undefined);
+    await commitObservationMask({ session: f.session, plan: omPlan, archive: f.engine.archive });
+
+    const rep1Seq = f.session.surface.nodes.find((s) => f.session.eventAt(s)?.sourceEventSeqs?.includes(tr1.seq));
+    assert.ok(rep1Seq > tr1.seq);
+    const rep1Msg = f.session.deriveEventMessage(f.session.eventAt(rep1Seq));
+    assert.equal(rep1Msg.content[1].offloaded, true, 'real host replacement must preserve offloaded:true on slot 0');
+    assert.equal(rep1Msg.content[2].offloaded, undefined, 'real host replacement must keep slot 1 live');
+
+    // Real DSH imageOffloadProjection must allow offloading slot 1 on rep1Seq (and reject re-offloading slot 0)
+    assert.throws(
+      () => f.session.append('image/offload', { targets: [{ seq: rep1Seq, imageIndexes: [0] }] }),
+      /already offloaded/,
+    );
+    f.session.append('image/offload', { targets: [{ seq: rep1Seq, imageIndexes: [1] }] });
+    missingIds.add(imgLive.attachment.attachmentId);
+    assert.equal(f.session.deriveEventMessage(f.session.eventAt(rep1Seq)).content[2].offloaded, true);
+
+    // Also run planMicrocompact + commitObservationMask and planPersistedOutput + commitObservationMask on trPo
+    const poPlan = planPersistedOutput(f.session, {
+      compactionId: 'cmp-host-po',
+      thresholdChars: 500,
+      explicitThreshold: true,
+      headChars: 100,
+      tailChars: 100,
+    });
+    assert.ok(poPlan && poPlan.targets.length >= 1);
+    await commitObservationMask({ session: f.session, plan: poPlan, archive: f.engine.archive });
+    const repPoSeq = f.session.surface.nodes.find((s) => f.session.eventAt(s)?.sourceEventSeqs?.includes(trPo.seq));
+    assert.ok(repPoSeq > trPo.seq);
+    assert.equal(f.session.deriveEventMessage(f.session.eventAt(repPoSeq)).content[1].offloaded, true);
+
+    const mcPlan = planMicrocompact(f.session, measureHost(), {
+      compactionId: 'cmp-host-mc',
+      keepRecentTools: 0,
+      onlySeqs: new Set([repPoSeq]),
+      thresholdChars: 10,
+      headChars: 5,
+      tailChars: 5,
+    });
+    if (mcPlan && mcPlan.targets.length > 0) {
+      await commitObservationMask({ session: f.session, plan: mcPlan, archive: f.engine.archive });
+    }
+
+    // End turn and run full engine compaction on real DSH Session
+    f.session.append('step/end', { turn: 2, step: 1 });
+    f.session.append('turn/end', { turn: 2, reason: 'completed' });
+    await f.store.flush(f.session);
+
+    const cmpRes = await f.engine.compactNow(f.agent, new AbortController().signal, 'cmd-host-offload');
+    assert.ok(cmpRes?.compactionId, `expected host compactNow to succeed, got ${JSON.stringify(cmpRes)}`);
+    const spanVerified = await f.engine.archive.readSpan(f.sessionId, cmpRes.compactionId);
+    assert.equal(spanVerified.ok, true, spanVerified.detail ?? spanVerified.reason);
+  } finally {
+    await f.close();
   }
 });
 
