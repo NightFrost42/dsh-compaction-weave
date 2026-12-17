@@ -698,11 +698,31 @@ await test('text-only-zero-overhead-and-readable-offloaded-kept-normal', async (
       },
     };
     const imgEntries = spanEntries(session, [uImg.seq]);
+    assert.deepEqual(imgEntries[0].snapshot.offloadedImageIndexes, [0]);
+    const baselineEntries = JSON.parse(JSON.stringify(imgEntries));
+    delete baselineEntries[0].snapshot.offloadedImageIndexes;
+
     const written = await archive.writeSpan({ sessionId: session.id, compactionId: 'cmp-kept', entries: imgEntries });
     assert.ok(written);
+    assert.ok(await archive.writeSpan({ sessionId: session.id, compactionId: 'cmp-kept-base', entries: baselineEntries }));
+
     const read = await archive.readSpan(session.id, 'cmp-kept');
+    const readBase = await archive.readSpan(session.id, 'cmp-kept-base');
     assert.equal(read.ok, true);
+    assert.equal(readBase.ok, true);
     assert.equal(read.header.offloadedMissingAttachments, undefined);
+    assert.equal(Object.hasOwn(read.header, 'offloadedMissingAttachments'), false);
+    assert.equal(read.entries[0].snapshot.offloadedImageIndexes, undefined);
+    assert.equal(read.entries[0].snapshot.offloadedMissingImageIds, undefined);
+    assert.equal(
+      Buffer.compare(
+        Buffer.from(read.entries.map((e) => JSON.stringify(e)).join('\n'), 'utf8'),
+        Buffer.from(readBase.entries.map((e) => JSON.stringify(e)).join('\n'), 'utf8'),
+      ),
+      0,
+    );
+    assert.equal(read.header.bytes, readBase.header.bytes);
+    assert.equal(read.header.checksum, readBase.header.checksum);
     assert.deepEqual(read.header.attachments, [
       { type: 'image', attachmentId: keptImg.ref.attachmentId, bytes: keptImg.ref.bytes },
     ]);
