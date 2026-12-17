@@ -1,5 +1,17 @@
 # 更新记录
 
+## [0.8.23] - 2026-12-18
+
+### 修复与改进
+
+- **已卸载且宿主已删除的旧图片不再卡死归档与压缩**：当历史截图已在 `image/offload`（含单节点 `tool/result` 替换链中的后续投影节点）中确认卸载、且宿主缓存已清理对应原图时，归档与 `readSpan` 不再触发 `ARCHIVE_FAILED`，而是改由绑定归档正文 SHA-256 校验和的 `offloadedMissingAttachments` 防篡改清单安全放行（同时支持本地 `.blob` 并发复查与内容寻址恢复，并保持 `foreignFallback` 严格校验与 V2 隔离；无缺失普通归档段自动移除 `offloadedImageIndexes`，实现逐字节兼容）。
+- **工具输出阶段一替换路径统一保留 `offloaded: true` 投影**：`lib/observation-mask.js`、`lib/microcompact.js`、`lib/persisted-output.js` 与 `lib/image-budget.js` 改写 `tool/result` 时统一通过 `deriveToolResultMessage(session, event)` 读取投影消息，并在 `commitObservationMask` 提交期补充防 TOCTOU 图片卸载状态合并守卫，避免工具输出裁剪、微压缩或持久化替换把已卸载图片重新复活为活跃图片。
+
+### 验证
+
+- `npm test`：136 个离线测试集全部通过（`2,086` 项检查，`0` 失败）。
+- 5 套本地 DSH 宿主回归全部通过：`0.2.2-rc.5`（`2,230` 项）、`0.2.3-alpha.4`（`2,230` 项）、`0.3.0-alpha.1`（`2,231` 项）、`0.3.0-rc.1`（`2,231` 项）、`0.3.0-rc.2`（`2,231` 项），均为 `0` 失败。
+
 ## [0.8.22] - 2026-12-17
 
 ### 修复与改进
