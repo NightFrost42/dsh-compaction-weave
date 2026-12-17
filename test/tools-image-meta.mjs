@@ -1767,17 +1767,26 @@ await test('stage1-planners-and-commit-preserve-offloaded-images-and-toctou', as
       session.append('turn/start', { turn: 2 });
       session.append(
         'user/message',
-        { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Recent turn 2.' }], source: { kind: 'user' } },
+        { id: randomUUID(), role: 'user', content: [{ type: 'text', text: `Recent turn 2. ${'t2 '.repeat(250)}` }], source: { kind: 'user' } },
         { surfaceOp: 'append' },
       );
       session.append(
         'assistant/message',
-        { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Tail kept.' }] }, stream: [] },
+        { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: `Tail kept. ${'a2 '.repeat(250)}` }] }, stream: [] },
         { surfaceOp: 'append' },
       );
       session.append('turn/end', { turn: 2, reason: 'completed' });
-      // Open turn required for commitObservationMask
       session.append('turn/start', { turn: 3 });
+      session.append(
+        'user/message',
+        { id: randomUUID(), role: 'user', content: [{ type: 'text', text: `Recent turn 3. ${'t3 '.repeat(250)}` }], source: { kind: 'user' } },
+        { surfaceOp: 'append' },
+      );
+      session.append(
+        'assistant/message',
+        { turn: 3, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Final tail kept.' }] }, stream: [] },
+        { surfaceOp: 'append' },
+      );
 
       session.append('image/offload', { targets: [{ seq: tr1.seq, imageIndexes: [0] }] });
 
@@ -1790,6 +1799,7 @@ await test('stage1-planners-and-commit-preserve-offloaded-images-and-toctou', as
 
       const maskPlan = planObservationMask(session, measureSession(session), 10, {
         compactionId: 'cmp-om-single',
+        onlySeqs: new Set([tr1.seq]),
         thresholdChars: 500,
         headChars: 100,
         tailChars: 100,
@@ -1804,7 +1814,7 @@ await test('stage1-planners-and-commit-preserve-offloaded-images-and-toctou', as
       const repEv = session.eventAt(repSeq);
       assert.equal(repEv.data.message.content[1].offloaded, true, 'replacement tool/result must preserve offloaded:true');
 
-      // Subsequent full engine compaction over the replaced turn must succeed cleanly
+      // Subsequent full engine compaction must cover the replaced tool/result node repSeq and its source tr1.seq
       session.append('turn/end', { turn: 3, reason: 'completed' });
       const engine = new WeaveCompactionEngine(
         {
@@ -1847,6 +1857,12 @@ await test('stage1-planners-and-commit-preserve-offloaded-images-and-toctou', as
       assert.ok(cmpRes?.compactionId);
       const spanCheck = await engine.archive.readSpan(session.id, cmpRes.compactionId);
       assert.equal(spanCheck.ok, true, spanCheck.detail ?? spanCheck.reason);
+      assert.equal(spanCheck.entries.some((e) => e.seq === repSeq), true, 'archived span must include replacement node repSeq');
+      assert.equal(spanCheck.entries.some((e) => e.seq === tr1.seq), true, 'archived span must include original source tr1.seq');
+      assert.deepEqual(spanCheck.header.attachments, []);
+      assert.deepEqual(spanCheck.header.offloadedMissingAttachments, [
+        { type: 'image', attachmentId: deletedShot.ref.attachmentId, bytes: deletedShot.ref.bytes },
+      ]);
     }
 
     // (2) Dual images (slot 0 offloaded+deleted, slot 1 live+readable): slot 0 keeps offloaded:true, slot 1 stays live,
@@ -1944,6 +1960,11 @@ await test('stage1-planners-and-commit-preserve-offloaded-images-and-toctou', as
       session.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Run checks.' }], source: { kind: 'user' } }, { surfaceOp: 'append' });
 
       // Pass A older read_file(a.txt)
+      session.append(
+        'assistant/message',
+        { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'mc-a', name: 'read_file', arguments: '{"path":"a.txt"}' }] }, stream: [] },
+        { surfaceOp: 'append' },
+      );
       const tcA = session.append('tool/call', { callId: 'mc-a', name: 'read_file', arguments: '{"path":"a.txt"}' });
       const trA = session.append(
         'tool/result',
@@ -1960,6 +1981,11 @@ await test('stage1-planners-and-commit-preserve-offloaded-images-and-toctou', as
         { surfaceOp: 'append', sourceEventSeqs: [tcA.seq] },
       );
       // Pass A.2 older rg query
+      session.append(
+        'assistant/message',
+        { turn: 1, step: 2, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'mc-a2', name: 'rg', arguments: '{"pattern":"needle"}' }] }, stream: [] },
+        { surfaceOp: 'append' },
+      );
       const tcA2 = session.append('tool/call', { callId: 'mc-a2', name: 'rg', arguments: '{"pattern":"needle"}' });
       const trA2 = session.append(
         'tool/result',
@@ -1976,6 +2002,11 @@ await test('stage1-planners-and-commit-preserve-offloaded-images-and-toctou', as
         { surfaceOp: 'append', sourceEventSeqs: [tcA2.seq] },
       );
       // Pass B oversized bash output
+      session.append(
+        'assistant/message',
+        { turn: 1, step: 3, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'mc-b', name: 'bash', arguments: '{"command":"make"}' }] }, stream: [] },
+        { surfaceOp: 'append' },
+      );
       const tcB = session.append('tool/call', { callId: 'mc-b', name: 'bash', arguments: '{"command":"make"}' });
       const trB = session.append(
         'tool/result',
@@ -1991,7 +2022,12 @@ await test('stage1-planners-and-commit-preserve-offloaded-images-and-toctou', as
         },
         { surfaceOp: 'append', sourceEventSeqs: [tcB.seq] },
       );
-      // Newer duplicates in hot tail so Pass A and Pass A.2 supersede trA / trA2
+      // Newer duplicates in hot tail (> 500 chars so repeatedReadMinChars: 500 triggers Pass A & Pass A.2)
+      session.append(
+        'assistant/message',
+        { turn: 1, step: 4, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'mc-a-dup', name: 'read_file', arguments: '{"path":"a.txt"}' }] }, stream: [] },
+        { surfaceOp: 'append' },
+      );
       const tcADup = session.append('tool/call', { callId: 'mc-a-dup', name: 'read_file', arguments: '{"path":"a.txt"}' });
       session.append(
         'tool/result',
@@ -2001,11 +2037,16 @@ await test('stage1-planners-and-commit-preserve-offloaded-images-and-toctou', as
           message: {
             role: 'toolResult',
             toolCallId: 'mc-a-dup',
-            content: [{ type: 'text', text: 'file a latest' }],
+            content: [{ type: 'text', text: `file a latest ${'F'.repeat(600)}` }],
             source: { kind: 'tool-result', callId: 'mc-a-dup' },
           },
         },
         { surfaceOp: 'append', sourceEventSeqs: [tcADup.seq] },
+      );
+      session.append(
+        'assistant/message',
+        { turn: 1, step: 5, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'mc-a2-dup', name: 'rg', arguments: '{"pattern":"needle"}' }] }, stream: [] },
+        { surfaceOp: 'append' },
       );
       const tcA2Dup = session.append('tool/call', { callId: 'mc-a2-dup', name: 'rg', arguments: '{"pattern":"needle"}' });
       session.append(
@@ -2016,7 +2057,7 @@ await test('stage1-planners-and-commit-preserve-offloaded-images-and-toctou', as
           message: {
             role: 'toolResult',
             toolCallId: 'mc-a2-dup',
-            content: [{ type: 'text', text: 'rg latest' }],
+            content: [{ type: 'text', text: `rg latest ${'R'.repeat(600)}` }],
             source: { kind: 'tool-result', callId: 'mc-a2-dup' },
           },
         },
@@ -2067,6 +2108,8 @@ await test('stage1-planners-and-commit-preserve-offloaded-images-and-toctou', as
         tailChars: 100,
       });
       assert.ok(mcPlan && mcPlan.targets.length === 3, `expected 3 microcompact targets, got ${mcPlan?.targets?.length}`);
+      assert.equal(mcPlan.repeatedReadCount, 2, 'Pass A and Pass A.2 must both hit');
+      assert.equal(mcPlan.maskedToolCount, 1, 'Pass B must mask remaining oversized output');
       for (const t of mcPlan.targets) {
         const imgs = t.nextContent.filter((b) => b.type === 'image');
         assert.equal(imgs.length, 1);

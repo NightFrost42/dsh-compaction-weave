@@ -509,11 +509,22 @@ await test('real-host-session-stage1-preserves-offloaded-projection-with-deleted
       tc1.seq,
     );
 
+    const imgMc = f.mkImg('host-mc-del');
+    const tcMc = f.addAssistantToolCall('tc-host-mc', 'bash');
+    const trMc = f.addToolResult(
+      'tc-host-mc',
+      [
+        { type: 'text', text: 'Microcompact output ' + 'M'.repeat(2500) },
+        imgMc,
+      ],
+      tcMc.seq,
+    );
+
     f.session.append('step/end', { turn: 1, step: 1 });
     f.session.append('turn/end', { turn: 1, reason: 'completed' });
     f.session.append('turn/start', { turn: 2 });
     f.session.append('step/start', { turn: 2, step: 1 });
-    f.addUser([{ type: 'text', text: 'Recent turn 2.' }]);
+    f.addUser([{ type: 'text', text: 'Recent turn 2. ' + 't2 '.repeat(250) }]);
     // Append trPo in the live open-turn tail after step/start so planPersistedOutput selects it
     const imgPo = f.mkImg('host-po-del');
     const tcPo = f.addAssistantToolCall('tc-host-po', 'bash');
@@ -526,17 +537,19 @@ await test('real-host-session-stage1-preserves-offloaded-projection-with-deleted
       tcPo.seq,
     );
 
-    // Real DSH imageOffloadProjection marks imgOff (slot 0 of tr1) and imgPo (slot 0 of trPo); simulate deleted blobs
+    // Real DSH imageOffloadProjection marks imgOff (tr1), imgMc (trMc), and imgPo (trPo); simulate deleted blobs
     f.session.append('image/offload', {
       targets: [
         { seq: tr1.seq, imageIndexes: [0] },
+        { seq: trMc.seq, imageIndexes: [0] },
         { seq: trPo.seq, imageIndexes: [0] },
       ],
     });
     missingIds.add(imgOff.attachment.attachmentId);
+    missingIds.add(imgMc.attachment.attachmentId);
     missingIds.add(imgPo.attachment.attachmentId);
 
-    // Run Stage-1 observation mask on tr1 and persisted-output spill on trPo against real DSH Session
+    // Run Stage-1 observation mask on tr1 against real DSH Session
     const omPlan = planObservationMask(f.session, measureHost(), 10, {
       compactionId: 'cmp-host-om',
       onlySeqs: new Set([tr1.seq]),
@@ -564,7 +577,24 @@ await test('real-host-session-stage1-preserves-offloaded-projection-with-deleted
     missingIds.add(imgLive.attachment.attachmentId);
     assert.equal(f.session.deriveEventMessage(f.session.eventAt(rep1Seq)).content[2].offloaded, true);
 
-    // Also run planMicrocompact + commitObservationMask and planPersistedOutput + commitObservationMask on trPo
+    // Run planMicrocompact + commitObservationMask on unpruned trMc
+    const mcPlan = planMicrocompact(f.session, measureHost(), {
+      compactionId: 'cmp-host-mc',
+      keepRecentTools: 0,
+      onlySeqs: new Set([trMc.seq]),
+      thresholdChars: 500,
+      headChars: 100,
+      tailChars: 100,
+    });
+    assert.ok(mcPlan && mcPlan.targets.length === 1, 'real host microcompact must hit unpruned trMc');
+    assert.equal(mcPlan.targets[0].nextContent[1].offloaded, true);
+    const mcCommit = await commitObservationMask({ session: f.session, plan: mcPlan, archive: f.engine.archive });
+    assert.ok(mcCommit);
+    const repMcSeq = f.session.surface.nodes.find((s) => f.session.eventAt(s)?.sourceEventSeqs?.includes(trMc.seq));
+    assert.ok(repMcSeq > trMc.seq);
+    assert.equal(f.session.deriveEventMessage(f.session.eventAt(repMcSeq)).content[1].offloaded, true);
+
+    // Run planPersistedOutput + commitObservationMask on tail trPo
     const poPlan = planPersistedOutput(f.session, {
       compactionId: 'cmp-host-po',
       thresholdChars: 500,
@@ -578,27 +608,36 @@ await test('real-host-session-stage1-preserves-offloaded-projection-with-deleted
     assert.ok(repPoSeq > trPo.seq);
     assert.equal(f.session.deriveEventMessage(f.session.eventAt(repPoSeq)).content[1].offloaded, true);
 
-    const mcPlan = planMicrocompact(f.session, measureHost(), {
-      compactionId: 'cmp-host-mc',
-      keepRecentTools: 0,
-      onlySeqs: new Set([repPoSeq]),
-      thresholdChars: 10,
-      headChars: 5,
-      tailChars: 5,
-    });
-    if (mcPlan && mcPlan.targets.length > 0) {
-      await commitObservationMask({ session: f.session, plan: mcPlan, archive: f.engine.archive });
-    }
-
-    // End turn and run full engine compaction on real DSH Session
+    // Close turn 2 and add turn 3 so Turn 1 replacements (rep1Seq, repMcSeq) sit outside compactNow tail retention
     f.session.append('step/end', { turn: 2, step: 1 });
     f.session.append('turn/end', { turn: 2, reason: 'completed' });
+    f.session.append('turn/start', { turn: 3 });
+    f.session.append('step/start', { turn: 3, step: 1 });
+    f.addUser([{ type: 'text', text: 'Turn 3 recent check. ' + 't3 '.repeat(250) }]);
+    f.session.append('step/end', { turn: 3, step: 1 });
+    f.session.append('turn/end', { turn: 3, reason: 'completed' });
     await f.store.flush(f.session);
 
     const cmpRes = await f.engine.compactNow(f.agent, new AbortController().signal, 'cmd-host-offload');
     assert.ok(cmpRes?.compactionId, `expected host compactNow to succeed, got ${JSON.stringify(cmpRes)}`);
     const spanVerified = await f.engine.archive.readSpan(f.sessionId, cmpRes.compactionId);
     assert.equal(spanVerified.ok, true, spanVerified.detail ?? spanVerified.reason);
+    const archivedSeqs = new Set(spanVerified.entries.map((e) => e.seq));
+    assert.equal(archivedSeqs.has(rep1Seq), true, 'host compactNow must archive observation-masked rep1Seq');
+    assert.equal(archivedSeqs.has(tr1.seq), true, 'host compactNow must archive original tr1.seq');
+    assert.equal(archivedSeqs.has(repMcSeq), true, 'host compactNow must archive microcompacted repMcSeq');
+    assert.equal(archivedSeqs.has(trMc.seq), true, 'host compactNow must archive original trMc.seq');
+    // imgLive was still live when commitObservationMask archived tr1, so preserveAttachments
+    // recovers its local archive .blob into header.attachments even after host readImage deletes it;
+    // imgOff and imgMc were already deleted before Stage-1 archive and land in offloadedMissingAttachments.
+    assert.deepEqual(
+      spanVerified.header.attachments.map((a) => a.attachmentId),
+      [imgLive.attachment.attachmentId],
+    );
+    const archivedMissingIds = new Set((spanVerified.header.offloadedMissingAttachments ?? []).map((x) => x.attachmentId));
+    assert.equal(archivedMissingIds.has(imgOff.attachment.attachmentId), true);
+    assert.equal(archivedMissingIds.has(imgMc.attachment.attachmentId), true);
+    assert.equal(archivedMissingIds.has(imgLive.attachment.attachmentId), false);
   } finally {
     await f.close();
   }
