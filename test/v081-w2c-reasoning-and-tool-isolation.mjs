@@ -6,6 +6,8 @@ import { join } from 'node:path';
 
 import { SummaryAssembler, approxTokens, blocksToText } from '../lib/meter.js';
 import {
+  applyEmptySummaryEffortDowngrade,
+  buildReasoningEffortFallbackChain,
   getReasoningRouteHint,
   hasToolIsolationRoute,
   isReasoningExhaustedError,
@@ -1074,6 +1076,318 @@ await test('v0822-non-prefix-initial-isolation-default-rebuild-and-partial-tool-
     });
     await assert.rejects(() => summarizeWithChain(fBudgetCap.args), (e) => e?.code === 'SUMMARY_TOOL_CALL');
     assert.equal(fBudgetCap.calls.length, 1, 'must NOT exceed extraGenerationBudget.max on SUMMARY_TOOL_CALL');
+  }
+});
+
+await test('issue79-disabled-effort-mapping-and-no-default-escalation', async () => {
+  const deepseekModelInfo = async () => ({
+    id: 'deepseek-reasoner',
+    provider: 'deepseek',
+    maxOutputTokens: 32768,
+    reasoning: { efforts: ['off', 'low', 'high', 'max'], defaultEffort: 'max' },
+  });
+  const noDisableModelInfo = async () => ({
+    id: 'thinking-only',
+    provider: 'p',
+    maxOutputTokens: 32768,
+    reasoning: { efforts: ['low', 'high', 'max'], defaultEffort: 'max' },
+  });
+
+  // 1) Issue #79 repro: summaryReasoningEffort='none' maps to 'off' on ['off','low','high','max'] (not omitted -> max)
+  const noneCalls = [];
+  const fNone = makeChainArgs({
+    resolveModelInfo: deepseekModelInfo,
+    extraOptions: {
+      summaryReasoningEffort: 'none',
+      reasoningEffortPolicy: 'none',
+      primary: { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'max' },
+    },
+    async *stream(req) {
+      noneCalls.push(req.reasoningEffort);
+      yield { type: 'text-delta', index: 0, text: 'clean summary' };
+      yield { type: 'finish', kind: 'stop' };
+    },
+  });
+  fNone.args.chain = { targets: [{ provider: 'deepseek', model: 'deepseek-reasoner' }], source: 'config' };
+  await summarizeWithChain(fNone.args);
+  assert.deepEqual(noneCalls, ['off']);
+
+  // Case-preserving adapter effort id ('Off')
+  const mixedCaseCalls = [];
+  const fMixed = makeChainArgs({
+    resolveModelInfo: async () => ({
+      id: 'm-case',
+      provider: 'p',
+      reasoning: { efforts: [{ id: 'Off' }, { id: 'High' }], defaultEffort: 'High' },
+    }),
+    extraOptions: { summaryReasoningEffort: 'none', reasoningEffortPolicy: 'none' },
+    async *stream(req) {
+      mixedCaseCalls.push(req.reasoningEffort);
+      yield { type: 'text-delta', index: 0, text: 'ok' };
+      yield { type: 'finish', kind: 'stop' };
+    },
+  });
+  await summarizeWithChain(fMixed.args);
+  assert.deepEqual(mixedCaseCalls, ['Off']);
+
+  // 2) Issue #79 repro: high + MAX_TOKENS reasoning exhaustion rescues to 'off' (never undefined -> max) + caches route hint
+  const rescueCalls = [];
+  const diagRoot = await mkdtemp(join(testBaseRoot, 'weave-i79-diag-'));
+  try {
+    const diag = new FailureDiagnostics(diagRoot);
+    const fRescue = makeChainArgs({
+      resolveModelInfo: deepseekModelInfo,
+      extraOptions: {
+        summaryReasoningEffort: 'high',
+        reasoningEffortPolicy: 'high',
+        primary: { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'max' },
+      },
+      async *stream(req, n) {
+        rescueCalls.push('reasoningEffort' in req ? req.reasoningEffort : '(omitted)');
+        if (n === 1) {
+          yield { type: 'reasoning-delta', index: 0, text: 'r'.repeat(4500) };
+          yield { type: 'finish', kind: 'error', failure: { code: 'MAX_TOKENS', message: 'hit max tokens' } };
+          return;
+        }
+        yield { type: 'text-delta', index: 0, text: 'rescued summary' };
+        yield { type: 'finish', kind: 'stop' };
+      },
+    });
+    fRescue.args.chain = { targets: [{ provider: 'deepseek', model: 'deepseek-reasoner' }], source: 'config' };
+    await diag.run(fRescue.args.agent.session, { trigger: 'manual' }, () => summarizeWithChain(fRescue.args));
+    assert.deepEqual(rescueCalls, ['high', 'off']);
+    const hint = getReasoningRouteHint(fRescue.llm, 'deepseek/deepseek-reasoner');
+    assert.equal(hint?.preferEffortNone, true);
+
+    // Subsequent call honors cached route hint by sending 'off' (not omitting into defaultEffort='max')
+    const cachedCalls = [];
+    await summarizeWithTarget({
+      ctx: { llm: fRescue.llm },
+      agent: fRescue.args.agent,
+      input: fRescue.args.input,
+      target: { provider: 'deepseek', model: 'deepseek-reasoner' },
+      options: { maxTokens: 8192, timeoutMs: 120000, language: 'en', summaryReasoningEffort: 'auto', reasoningEffortPolicy: 'auto' },
+      signal: new AbortController().signal,
+    });
+    // Also verify FailureDiagnostics kept 'off' without washing to null and recorded pure metadata fields
+    const diagFiles = await readdir(diag.root);
+    assert.equal(diagFiles.length, 1);
+    const report = JSON.parse(await readFile(join(diag.root, diagFiles[0]), 'utf8'));
+    assert.equal(report.attempts[0].effort, 'high');
+    assert.equal(report.attempts[0].effortPolicy, 'high');
+    assert.equal(report.attempts[0].appliedEffort, 'high');
+    assert.equal(report.attempts[0].effortReason, 'policy');
+    assert.equal(report.attempts[1].effort, 'off');
+    assert.equal(report.attempts[1].effortPolicy, 'high');
+    assert.equal(report.attempts[1].appliedEffort, 'off');
+    assert.equal(report.attempts[1].effortReason, 'reasoning-rescue');
+    void cachedCalls;
+  } finally {
+    await rm(diagRoot, { recursive: true, force: true });
+  }
+
+  // Subsequent route-hint call verification directly inspecting stream args
+  const hintCalls = [];
+  const hintLlm = {
+    resolveModelInfo: deepseekModelInfo,
+    async *stream(req) {
+      hintCalls.push('reasoningEffort' in req ? req.reasoningEffort : '(omitted)');
+      yield { type: 'text-delta', index: 0, text: 'hint ok' };
+      yield { type: 'finish', kind: 'stop' };
+    },
+  };
+  rememberReasoningRouteHint(hintLlm, 'deepseek/deepseek-reasoner', { preferEffortNone: true, minMaxTokens: 16384 });
+  await summarizeWithTarget({
+    ctx: { llm: hintLlm },
+    agent: { session: { id: `sess-${randomUUID()}`, toolHistory: () => [] } },
+    input: { messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] },
+    target: { provider: 'deepseek', model: 'deepseek-reasoner' },
+    options: { maxTokens: 8192, timeoutMs: 120000, language: 'en', summaryReasoningEffort: 'auto', reasoningEffortPolicy: 'auto' },
+    signal: new AbortController().signal,
+  });
+  assert.deepEqual(hintCalls, ['off']);
+
+  // 3) Model without disabled tier & high defaultEffort ('low','high','max', defaultEffort='max'):
+  //    none -> 'low'; high rescue -> 'low'; low rescue -> holds 'low' (never omits -> max)
+  const runNoDisable = async (policy, failCount = 0) => {
+    const seen = [];
+    const f = makeChainArgs({
+      resolveModelInfo: noDisableModelInfo,
+      extraOptions: {
+        summaryReasoningEffort: policy,
+        reasoningEffortPolicy: policy,
+        retryCount: 2,
+        primary: { provider: 'p', model: 'thinking-only', reasoningEffort: 'high' },
+      },
+      async *stream(req, n) {
+        seen.push('reasoningEffort' in req ? req.reasoningEffort : '(omitted)');
+        if (n <= failCount) {
+          yield { type: 'reasoning-delta', index: 0, text: 'r'.repeat(4500) };
+          yield { type: 'finish', kind: 'error', failure: { code: 'MAX_TOKENS', message: 'cap' } };
+          return;
+        }
+        yield { type: 'text-delta', index: 0, text: 'ok' };
+        yield { type: 'finish', kind: 'stop' };
+      },
+    });
+    f.args.chain = { targets: [{ provider: 'p', model: 'thinking-only' }], source: 'config' };
+    await summarizeWithChain(f.args);
+    return seen;
+  };
+  assert.deepEqual(await runNoDisable('none', 0), ['low']);
+  assert.deepEqual(await runNoDisable('high', 1), ['high', 'low']);
+  assert.deepEqual(await runNoDisable('low', 1), ['low', 'low']);
+
+  // 4) Non-thinking model (no reasoning metadata) still omits under 'none' without UNSUPPORTED_REASONING_EFFORT
+  const nonThinkingCalls = [];
+  const fNonThinking = makeChainArgs({
+    resolveModelInfo: async () => ({ id: 'plain-chat', provider: 'p', contextWindow: 128000 }),
+    extraOptions: { summaryReasoningEffort: 'none', reasoningEffortPolicy: 'none' },
+    async *stream(req) {
+      nonThinkingCalls.push('reasoningEffort' in req ? req.reasoningEffort : '(omitted)');
+      yield { type: 'text-delta', index: 0, text: 'ok' };
+      yield { type: 'finish', kind: 'stop' };
+    },
+  });
+  await summarizeWithChain(fNonThinking.args);
+  assert.deepEqual(nonThinkingCalls, ['(omitted)']);
+
+  // 5) Primary session disabled ('off' / 'disabled') under 'auto' & 'low' stays disabled same-route and maps cross-route
+  for (const policy of ['auto', 'low']) {
+    const sameCalls = [];
+    const fSame = makeChainArgs({
+      resolveModelInfo: deepseekModelInfo,
+      extraOptions: {
+        summaryReasoningEffort: policy,
+        reasoningEffortPolicy: policy,
+        primary: { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'off' },
+      },
+      async *stream(req) {
+        sameCalls.push(req.reasoningEffort);
+        yield { type: 'text-delta', index: 0, text: 'ok' };
+        yield { type: 'finish', kind: 'stop' };
+      },
+    });
+    fSame.args.chain = { targets: [{ provider: 'deepseek', model: 'deepseek-reasoner' }], source: 'session' };
+    await summarizeWithChain(fSame.args);
+    assert.deepEqual(sameCalls, ['off'], `same-route primary='off' under policy=${policy} must stay 'off'`);
+
+    const crossCalls = [];
+    const fCross = makeChainArgs({
+      resolveModelInfo: async () => ({
+        id: 'other-reasoner',
+        provider: 'other',
+        reasoning: { efforts: ['none', 'low', 'high'], defaultEffort: 'high' },
+      }),
+      extraOptions: {
+        summaryReasoningEffort: policy,
+        reasoningEffortPolicy: policy,
+        primary: { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'disabled' },
+      },
+      async *stream(req) {
+        crossCalls.push(req.reasoningEffort);
+        yield { type: 'text-delta', index: 0, text: 'ok' };
+        yield { type: 'finish', kind: 'stop' };
+      },
+    });
+    fCross.args.chain = { targets: [{ provider: 'other', model: 'other-reasoner' }], source: 'config' };
+    await summarizeWithChain(fCross.args);
+    assert.deepEqual(crossCalls, ['none'], `cross-route primary='disabled' under policy=${policy} must map to target disable tier`);
+  }
+
+  // 6) Truncation retry (short reasoning < 4000), emptyStarved, downgrade helper, and UNSUPPORTED_REASONING_EFFORT fallback
+  const truncCalls = [];
+  const fTrunc = makeChainArgs({
+    resolveModelInfo: deepseekModelInfo,
+    extraOptions: { summaryReasoningEffort: 'high', reasoningEffortPolicy: 'high', retryCount: 2 },
+    async *stream(req, n) {
+      truncCalls.push('reasoningEffort' in req ? req.reasoningEffort : '(omitted)');
+      if (n === 1) {
+        yield { type: 'reasoning-delta', index: 0, text: 'short thinking' };
+        yield { type: 'finish', kind: 'length' };
+        return;
+      }
+      yield { type: 'text-delta', index: 0, text: 'ok' };
+      yield { type: 'finish', kind: 'stop' };
+    },
+  });
+  await summarizeWithChain(fTrunc.args);
+  assert.deepEqual(truncCalls, ['high', 'off'], 'truncation rescue must pick off instead of omitting into max');
+
+  const starvedCalls = [];
+  const fStarved = makeChainArgs({
+    resolveModelInfo: deepseekModelInfo,
+    extraOptions: { summaryReasoningEffort: 'high', reasoningEffortPolicy: 'high', retryCount: 2 },
+    async *stream(req, n) {
+      starvedCalls.push('reasoningEffort' in req ? req.reasoningEffort : '(omitted)');
+      if (n === 1) {
+        yield { type: 'reasoning-delta', index: 0, text: 'short' };
+        yield { type: 'usage', usage: { outputTokens: 120, reasoningTokens: 120 } };
+        yield { type: 'finish', kind: 'stop' };
+        return;
+      }
+      yield { type: 'text-delta', index: 0, text: 'ok' };
+      yield { type: 'finish', kind: 'stop' };
+    },
+  });
+  await summarizeWithChain(fStarved.args);
+  assert.deepEqual(starvedCalls, ['high', 'off'], 'emptyStarved retry must pick off instead of omitting into max');
+
+  // UNSUPPORTED_REASONING_EFFORT rejecting 'off' falls back safely to 'low' -> '(omitted)'
+  const rejCalls = [];
+  const fRej = makeChainArgs({
+    resolveModelInfo: deepseekModelInfo,
+    extraOptions: { summaryReasoningEffort: 'none', reasoningEffortPolicy: 'none' },
+    async *stream(req) {
+      rejCalls.push('reasoningEffort' in req ? req.reasoningEffort : '(omitted)');
+      if (req.reasoningEffort === 'off') {
+        throw Object.assign(new Error('unsupported reasoning effort: off'), { code: 'UNSUPPORTED_REASONING_EFFORT' });
+      }
+      yield { type: 'text-delta', index: 0, text: 'recovered at low' };
+      yield { type: 'finish', kind: 'stop' };
+    },
+  });
+  fRej.args.chain = { targets: [{ provider: 'deepseek', model: 'deepseek-reasoner' }], source: 'config' };
+  await summarizeWithChain(fRej.args);
+  assert.deepEqual(rejCalls, ['off', 'low']);
+
+  // Direct unit checks on applyEmptySummaryEffortDowngrade & buildReasoningEffortFallbackChain
+  assert.equal(
+    applyEmptySummaryEffortDowngrade('high', 2, { supportedEfforts: ['off', 'low', 'high', 'max'], defaultEffort: 'max' }),
+    'off',
+  );
+  assert.equal(
+    applyEmptySummaryEffortDowngrade('low', 1, { supportedEfforts: ['low', 'high', 'max'], defaultEffort: 'max' }),
+    'low',
+  );
+  assert.deepEqual(
+    buildReasoningEffortFallbackChain('none', { supportedEfforts: ['off', 'low', 'high', 'max'], defaultEffort: 'max' }),
+    ['off', 'low'],
+  );
+  assert.deepEqual(
+    buildReasoningEffortFallbackChain('none', { supportedEfforts: ['low', 'high', 'max'], defaultEffort: 'max' }),
+    ['low'],
+  );
+
+  // Diagnostic omitted case records appliedEffort='omitted' and effortReason='no-reasoning-capability'
+  const omitDiagRoot = await mkdtemp(join(testBaseRoot, 'weave-i79-omit-'));
+  try {
+    const diagOmit = new FailureDiagnostics(omitDiagRoot);
+    const fOmitFail = makeChainArgs({
+      resolveModelInfo: async () => ({ id: 'plain-chat', provider: 'p' }),
+      extraOptions: { summaryReasoningEffort: 'none', reasoningEffortPolicy: 'none', retryCount: 0 },
+      async *stream() {
+        throw Object.assign(new Error('boom'), { code: 'STREAM_ERROR' });
+      },
+    });
+    await assert.rejects(() => diagOmit.run(fOmitFail.args.agent.session, { trigger: 'manual' }, () => summarizeWithChain(fOmitFail.args)));
+    const files = await readdir(diagOmit.root);
+    const report = JSON.parse(await readFile(join(diagOmit.root, files[0]), 'utf8'));
+    assert.equal(report.attempts[0].effortPolicy, 'none');
+    assert.equal(report.attempts[0].appliedEffort, 'omitted');
+    assert.equal(report.attempts[0].effortReason, 'no-reasoning-capability');
+  } finally {
+    await rm(omitDiagRoot, { recursive: true, force: true });
   }
 });
 

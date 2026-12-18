@@ -32,7 +32,7 @@
 | 重试基础间隔 | `summaryRetryDelayMs` | 1000 | 0–30000 毫秒 |
 | 每次等待上限 | `summaryTimeoutMs` | 180000 | 5000–3600000 毫秒 |
 | 摘要并发数 | `summaryConcurrency` | 2 | 1–6 整数（多块并行生成，严格按顺序提交；遇到 HTTP 429 自动降为 1） |
-| 摘要推理力度 | `summaryReasoningEffort` | `auto` | `auto`（默认按路由自适应：仅 Anthropic 同路由继承，非 Anthropic 路由有思考时压到 `low`，主会话未开思考时不强行开启）/ `low` / `none`（关闭）/ `minimal` / `medium` / `high` / `xhigh` / `max` / `inherit`（跟随会话）；不支持时自动逐级向下回退，并在 `0.8.1` 支持大思考零正文自愈重试（ADR-039） |
+| 摘要推理力度 | `summaryReasoningEffort` | `auto` | `auto`（默认按路由自适应：仅 Anthropic 同路由继承，非 Anthropic 路由有思考时压到 `low`，主会话未开思考或为 `none`/`off`/`disabled` 时保持关闭）/ `low` / `none`（显式关闭思考：当目标模型声明了关闭档位 `none`/`off`/`disabled` 时优先匹配下发以防止省略后回落到模型 `defaultEffort`，若仅声明更高档且默认档位更高则降到最低合法档，仅在无思考元数据等场景省略）/ `minimal` / `medium` / `high` / `xhigh` / `max` / `inherit`（跟随会话）；不支持或遇大思考自愈/截断重试时自动向下回退，且绝不因省略参数反向升回更高的 `defaultEffort`（ADR-039） |
 | CJK 预算保守权重 | `summaryCjkTokensPerChar` | `0.75` | `0.5–1.5`（默认 `0.75`，使 128k 中文会话正常保留前部 KV 缓存；需要兼容较碎分词器时可调到 `1.0`） |
 | 要求保留审计拦截 | `auditBlockOnLoss` | `true`（开启） | 开启 / 关闭（用户紧急逃生阀：关闭后仅放行纯 `coverage` 覆盖缺失，**极性反转、数值/单位/条件/区间等硬语义冲突与硬来源冲突 `untrusted-source`/`revoked` 仍严格拦截**） |
 | 覆盖率审计窗口范围 | `auditCoverageScope` | `'recent'` | `'recent'`（默认：覆盖近期原话保留窗口及本跨度新增近期原始用户消息，按至少 `32` 条 / `4096` token 封顶；窗外旧跨度/超大规模迁移原话普通遗漏记软警告不阻塞；`/compact <focus>` 仅柔化纯 `coverage` 缺口）/ `'span-new'`（仅对本跨度新增原始用户消息强制覆盖率）/ `'all'`（全跨度严格覆盖）；**所有冲突红线（`polarity`/`value`/`unit`/`condition`/`range`/`relation`/`exception`/`reference`/`provenance`）在三档下始终全局强制执行** |
@@ -224,7 +224,7 @@ Weave 按缓存友好与零额外计费优先的顺序分层缩减上下文：
 | `summaryInputMaxBytes` | `2097152` | 完整摘要请求的独立 UTF-8 字节硬上限（2 MiB） |
 | `summaryCjkTokensPerChar` | `0.75` | 摘要与上下文规划对 CJK/韩文/假名的启发式每字 token 估算权重（`0.5–1.5`，支持在设置页热生效；插件采用轻量化启发式估算，ASCII ≈ `0.25` tok/char、不含外部 BPE 运行表，实际计费仍以模型分词器为准；需兼容较碎分词器时可调至 `1.0`） |
 | `summaryConcurrency` | `2` | 多分片/分页摘要的并行生成上限（1–6；首片串行探针后并行生成、严格按顺序提交，429 自动降至 1） |
-| `summaryReasoningEffort` | `'auto'` | 摘要请求推理力度策略：`auto`（默认按路由自适应：仅 Anthropic/Claude 同路由沿用主会话设置以复用提示词缓存，非 Anthropic 路由有思考时压到 `low`，主会话未设力度时不强行开启思考）、`low`（显式指定低档；主会话已设更低档位 `minimal` / `none` 时沿用更低档，未设或跨路由时按 `'low'` 下发）、`none`（省略参数）、`minimal` / `medium` / `high` / `xhigh` / `max`（直接指定思考档位；上述直接档位在遇到 `UNSUPPORTED_REASONING_EFFORT` 时均会自动沿阶梯 `max → xhigh → high → medium → low → minimal → none → 省略` 向下回退并按路由缓存）、`inherit`（强制继承主会话设置） |
+| `summaryReasoningEffort` | `'auto'` | 摘要请求推理力度策略：`auto`（默认按路由自适应：仅 Anthropic/Claude 同路由沿用主会话设置以复用提示词缓存，非 Anthropic 路由有思考时压到 `low`，主会话未设或已关闭思考如 `off`/`disabled`/`none` 时保持关闭且跨路由映射到目标模型关闭档位）、`low`（显式指定低档；主会话已设更低档位 `minimal` / `none` / `off` / `disabled` 时保持关闭或更低档，未设或跨路由时按 `'low'` 下发）、`none`（关闭思考：目标模型声明了 `none` / `off` / `disabled` 等关闭档位时按适配器声明原样下发，避免省略后回落到模型 `defaultEffort`；无关闭档但 `defaultEffort` 更高时降至最低合法档，仅无思考元数据或无更高默认档时省略参数）、`minimal` / `medium` / `high` / `xhigh` / `max`（直接指定思考档位；遇 `UNSUPPORTED_REASONING_EFFORT`、截断或大思考零正文自愈时沿支持的关闭/更低档位向下回退并按路由缓存，若已处于最低合法档且省略会升回更高 `defaultEffort` 则保持当前档位不反向升档）、`inherit`（强制继承主会话设置） |
 | `compactionRetries` | `1` | 宿主架构/规格兼容保留占位字段（运行时摘要重试请配置 `summaryRetryCount` 与 `summaryRetryDelayMs`，本字段不参与运行期重试循环） |
 | `maxSummaryChunks` | `32` | 一次流程允许的成功分块数量 |
 | `continuationEnabled` | `true` | 开启大段历史的分页接续 |
