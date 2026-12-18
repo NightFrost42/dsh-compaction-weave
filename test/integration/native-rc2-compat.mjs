@@ -581,12 +581,78 @@ if (!supports030Loop) {
 
 const toolRegistryNativePath = path.join(modules, '@deepseek-ai/dsh-tool-registry-native/lib/index.js');
 const attachmentPkgPath = path.join(modules, '@deepseek-ai/dsh-attachment/lib/index.js');
-const toolRegistryNativePrecheck = fs.existsSync(toolRegistryNativePath)
-  ? await import(pathToFileURL(toolRegistryNativePath).href).catch(() => null)
-  : null;
+let toolRegistryNativePrecheck = null;
+if (fs.existsSync(toolRegistryNativePath)) {
+  try {
+    toolRegistryNativePrecheck = await import(pathToFileURL(toolRegistryNativePath).href);
+  } catch (err) {
+    if (err?.code === 'ERR_MODULE_NOT_FOUND' || err?.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED') {
+      console.error(`skip native allowlist check: ${err.code} (${err.message})`);
+      toolRegistryNativePrecheck = null;
+    } else {
+      throw err;
+    }
+  }
+}
 const supportsNativeAllowlist = Boolean(supports030Loop && toolRegistryNativePrecheck?.Config);
+
+if (!supports030Loop) {
+  await test('inactive-resumed-session-retry-skipped-on-pre-030-host', async () => {
+    assert.equal(supports030Loop, false);
+  });
+} else {
+  await test('inactive-resumed-session-retry-never-reads-uninjected-cordis-tools', async () => {
+  const { Context } = await load('@deepseek-ai/cordis/lib/index.js');
+  const { default: gatePlugin } = await import('../../lib/bundle-index.mjs');
+  const { default: enginePlugin } = await import('../../lib/bundle-engine.mjs');
+  const workDir = fs.mkdtempSync(path.join(process.env.WEAVE_TEST_ROOT ?? os.tmpdir(), 'weave-no-agent-retry-'));
+  const prevDshHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = path.join(workDir, 'dsh-home');
+  try {
+    const { createDetachedSession } = await loadDshSessionCompat(modules);
+    const { default: LlmRuntime } = await load('@deepseek-ai/dsh-llm/lib/index.js');
+    const jsonlP = await load('@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js');
+    const { SessionProjectionRegistry } = await load('@deepseek-ai/dsh-session-projection/lib/index.js');
+    const { TokenMeter } = await load('@deepseek-ai/dsh-token-meter/lib/index.js');
+    const { SessionStore } = await load('@deepseek-ai/dsh-session-store/lib/index.js');
+    const { PersistedSessionDataService } = await load('@deepseek-ai/dsh-session-data-persisted/lib/index.js');
+    const { ToolsService } = await load('@deepseek-ai/dsh-tools/lib/index.js');
+    const { SystemPrompt } = await load('@deepseek-ai/dsh-system-prompt/lib/index.js');
+    const { AgentRegistry } = await load('@deepseek-ai/dsh-agent/lib/index.js');
+    const ctx = new Context();
+    await ctx.plugin(SessionStore).await();
+    await ctx.plugin(PersistedSessionDataService).await();
+    await ctx.plugin(jsonlP, { root: path.join(workDir, 'sessions'), compression: 'none' }).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
+    await ctx.plugin(TokenMeter).await();
+    await ctx.plugin(SystemPrompt).await();
+    await ctx.plugin(ToolsService).await();
+    await ctx.plugin(AgentRegistry).await();
+    await ctx.plugin(LlmRuntime).await();
+    await ctx.plugin(gatePlugin, { mode: 'replace', engine: {}, storageDir: path.join(workDir, 'weave-state') }).await();
+    await ctx.plugin(enginePlugin, { archiveDir: path.join(workDir, 'weave-archive'), sessionMemoryMode: 'off' }).await();
+
+    const detached = createDetachedSession({ id: 'no-agent-sess-' + randomUUID() });
+    // Inactive session (no agent registered in _agentBySession): historyToolsAvailableFor and retryCompactionFor must never throw
+    // Cordis `cannot get property "tools" without inject`
+    assert.equal(typeof ctx.compaction.historyToolsAvailableFor(detached), 'boolean');
+    assert.equal(typeof ctx.compaction.historyToolsAvailableFor({ session: detached, options: {} }), 'boolean');
+    await assert.rejects(
+      () => ctx.compaction.retryCompactionFor(detached),
+      (err) => err?.code === 'NOTHING_TO_COMPACT' && !String(err?.message ?? '').includes('without inject'),
+    );
+    await ctx.fiber.dispose();
+  } finally {
+    if (prevDshHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prevDshHome;
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+  });
+}
+
 if (!supportsNativeAllowlist || !fs.existsSync(attachmentPkgPath)) {
   await test('rc4-tool-allowlist-and-real-attachment-missing-file-skipped-when-unsupported', async () => {
+    console.error(`skip rc4 suite on host ${hostVersion}: supportsNativeAllowlist=${supportsNativeAllowlist}`);
     assert.equal(supportsNativeAllowlist, false);
   });
 } else {
@@ -736,16 +802,34 @@ if (!supportsNativeAllowlist || !fs.existsSync(attachmentPkgPath)) {
       const stdRt = await bootPreset('standard', {});
       const ptcRt = await bootPreset('ptc', undefined, true);
       const chatRt = await bootPreset('chat', { allow: ['web_search', 'web_fetch'] });
+      const partialReadRt = await bootPreset('partial-read', { allow: ['history_read'] });
+      const partialSearchRt = await bootPreset('partial-search', { allow: ['history_search'] });
       try {
         const stdHandle = await stdRt.ctx.agents.create({ sessionId: 'std-' + randomUUID(), agentOptions: { provider: 'p', model: 'm' } });
         const ptcHandle = await ptcRt.ctx.agents.create({ sessionId: 'ptc-' + randomUUID(), agentOptions: { provider: 'p', model: 'm' } });
         const chatHandle = await chatRt.ctx.agents.create({ sessionId: 'chat-' + randomUUID(), agentOptions: { provider: 'p', model: 'm' } });
+        const partialReadHandle = await partialReadRt.ctx.agents.create({ sessionId: 'pr-' + randomUUID(), agentOptions: { provider: 'p', model: 'm' } });
+        const partialSearchHandle = await partialSearchRt.ctx.agents.create({ sessionId: 'ps-' + randomUUID(), agentOptions: { provider: 'p', model: 'm' } });
 
-        assert.equal(stdRt.engine.historyToolsAvailableFor(stdHandle.agent), true, 'preset-standard exposes history tools');
+        assert.equal(stdRt.engine.historyToolsAvailableFor(stdHandle.agent), true, 'preset-standard exposes all 3 history tools');
         assert.equal(ptcRt.engine.historyToolsAvailableFor(ptcHandle.agent), true, 'preset-ptc exposes run_code');
         assert.equal(chatRt.engine.historyToolsAvailableFor(chatHandle.agent), false, 'preset-chat allowlist hides history tools');
+        assert.equal(partialReadRt.engine.historyToolsAvailableFor(partialReadHandle.agent), false, 'partial allowlist with only history_read -> false');
+        assert.equal(partialSearchRt.engine.historyToolsAvailableFor(partialSearchHandle.agent), false, 'partial allowlist with only history_search -> false');
         const exposedInChat = chatRt.ctx.tools.getAll(chatHandle.agent).map((t) => t.name);
         assert.deepEqual(exposedInChat.sort(), ['web_fetch', 'web_search']);
+
+        // Standard preset real compaction emits History archive pointers
+        const stdAgent = stdHandle.agent;
+        let stdGuard = 0;
+        while (!stdAgent.session.snapshotEvents().some((e) => e.type === 'compaction/summary') && stdGuard < 6) {
+          stdGuard += 1;
+          stdAgent.followup(createUserMessage({ content: [{ type: 'text', text: `Std turn ${stdGuard} keep port=9443. ` + 'detail '.repeat(2200) }], source: { kind: 'user' } }));
+          await stdAgent.whenIdle();
+        }
+        assert.ok(stdAgent.session.snapshotEvents().some((e) => e.type === 'compaction/summary'), 'preset-standard compacted');
+        const stdCpSeq = stdAgent.session.surface.nodes.find((seq) => stdAgent.session.eventAt(seq)?.data?.source?.kind === 'compact-checkpoint');
+        assert.ok(JSON.stringify(stdAgent.session.eventAt(stdCpSeq).data.content).includes('history_read('), 'preset-standard checkpoint retains history_read hint');
 
         // Admit a real file attachment via TestFileAttachmentStore, attach to chat session, then delete host object before compaction
         const missingBuf = Buffer.from('user secret attachment payload before deletion');
@@ -787,6 +871,8 @@ if (!supportsNativeAllowlist || !fs.existsSync(attachmentPkgPath)) {
         assert.equal(readRes.ok, true);
         assert.deepEqual(readRes.header.missingFileAttachments, [{ type: 'file', attachmentId: fileRef.attachmentId, bytes: missingBuf.length }]);
       } finally {
+        await partialSearchRt.ctx.fiber.dispose();
+        await partialReadRt.ctx.fiber.dispose();
         await chatRt.ctx.fiber.dispose();
         await ptcRt.ctx.fiber.dispose();
         await stdRt.ctx.fiber.dispose();

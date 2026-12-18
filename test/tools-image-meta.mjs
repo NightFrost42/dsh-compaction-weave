@@ -10,9 +10,10 @@ import { decorateCompactCommand } from '../lib/command-compact.js';
 import { resolveConfig } from '../lib/config.js';
 import { probeDiskLiveness } from '../lib/disk-liveness.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
+import { appendMissingFileNoticeToCheckpointBlocks, combineBatchResults } from '../lib/engine/shared.js';
 import { CompactionArchive, HISTORY_TOOLS, sanitizeLabelCandidate, spanEntries } from '../lib/history.js';
 import { commitVisibleImageOffload } from '../lib/image-budget.js';
-import { approxTokens, blocksToText } from '../lib/meter.js';
+import { approxTokens, blocksToText, estimateHostHeuristicMessage } from '../lib/meter.js';
 import { planMicrocompact } from '../lib/microcompact.js';
 import { commitObservationMask, planObservationMask } from '../lib/observation-mask.js';
 import { planPersistedOutput } from '../lib/persisted-output.js';
@@ -2584,7 +2585,17 @@ await test('issue-84-missing-file-attachments-timing-safety-recovery-and-notices
       const recoveredMeta = await archive.inspectAttachmentScoped('s-v3', 'cmp-miss', fileARef.attachmentId);
       assert.equal(recoveredMeta.verified, true);
 
-      // Tamper matrix
+      // Tamper matrix using exact FNV-1a checksum matching lib/history.js
+      const fnv1aChecksum = (text) => {
+        let hash = 0x811c9dc5;
+        for (let i = 0; i < text.length; i += 1) {
+          hash ^= text.charCodeAt(i) & 0xff;
+          hash = Math.imul(hash, 0x01000193) >>> 0;
+          hash ^= (text.charCodeAt(i) >>> 8) & 0xff;
+          hash = Math.imul(hash, 0x01000193) >>> 0;
+        }
+        return hash.toString(16).padStart(8, '0');
+      };
       const rawText = (await zstdDecompress(await readFile(missPath))).toString('utf8').trimEnd();
       const [hdrStr, ...bodyLines] = rawText.split('\n');
       const origHdr = JSON.parse(hdrStr);
@@ -2595,7 +2606,7 @@ await test('issue-84-missing-file-attachments-timing-safety-recovery-and-notices
           ...origHdr,
           ...hdrPatch,
           bytes: Buffer.byteLength(bodyStr, 'utf8'),
-          checksum: createHash('sha256').update(bodyStr).digest('hex').slice(0, 8),
+          checksum: fnv1aChecksum(bodyStr),
           entries: nextEntries.length,
         };
         const cid = `cmp-${name}`;
@@ -2605,6 +2616,10 @@ await test('issue-84-missing-file-attachments-timing-safety-recovery-and-notices
         return archive.readSpan('s-v3', cid);
       };
 
+      // Control: untampered FNV-1a clone reads ok: true
+      const controlRes = await writeTampered('tamper-control', {});
+      assert.equal(controlRes.ok, true, 'FNV-1a untampered control must pass');
+
       // T1: forged empty missingFileAttachments: [] on normal span
       const normalLines = normalRaw.trimEnd().split('\n');
       const normalHdr = JSON.parse(normalLines[0]);
@@ -2613,7 +2628,17 @@ await test('issue-84-missing-file-attachments-timing-safety-recovery-and-notices
         join(archive.dirFor('s-v3'), 'cmp-tamper-empty.jsonl.zstd'),
         await zstdCompress(Buffer.from(`${JSON.stringify({ ...normalHdr, compactionId: 'cmp-tamper-empty', missingFileAttachments: [] })}\n${normalBody}\n`, 'utf8')),
       );
-      assert.equal((await archive.readSpan('s-v3', 'cmp-tamper-empty')).ok, false);
+      const emptyHdrRes = await archive.readSpan('s-v3', 'cmp-tamper-empty');
+      assert.equal(emptyHdrRes.ok, false);
+      assert.equal(emptyHdrRes.reason, 'attachment');
+      assert.equal(emptyHdrRes.detail, 'attachment manifest mismatch');
+
+      // T1b: body empty array missingFileAttachmentIds: [] rejected as attachment manifest mismatch
+      const bodyEmptyEntries = origBodyEntries.map((e, idx) => (idx === 0 ? { ...e, snapshot: { missingFileAttachmentIds: [] } } : e));
+      const bodyEmptyRes = await writeTampered('tamper-body-empty', {}, bodyEmptyEntries);
+      assert.equal(bodyEmptyRes.ok, false);
+      assert.equal(bodyEmptyRes.reason, 'attachment');
+      assert.equal(bodyEmptyRes.detail, 'attachment manifest mismatch');
 
       // T2: move fileB from attachments -> missingFileAttachments in header only (body missing declaration absent)
       const movedRes = await writeTampered('tamper-move', {
@@ -2621,24 +2646,75 @@ await test('issue-84-missing-file-attachments-timing-safety-recovery-and-notices
         missingFileAttachments: [...origHdr.missingFileAttachments, { type: 'file', attachmentId: fileBRef.attachmentId, bytes: fileB.length }],
       });
       assert.equal(movedRes.ok, false);
+      assert.equal(movedRes.reason, 'attachment');
+      assert.equal(movedRes.detail, 'attachment manifest mismatch');
 
       // T3: half-declared entry (strip entry[1].snapshot.missingFileAttachmentIds)
       const halfEntries = origBodyEntries.map((e, idx) => (idx === 1 ? { ...e, snapshot: undefined } : e));
-      assert.equal((await writeTampered('tamper-half', {}, halfEntries)).ok, false);
+      const halfRes = await writeTampered('tamper-half', {}, halfEntries);
+      assert.equal(halfRes.ok, false);
+      assert.equal(halfRes.reason, 'attachment');
+      assert.equal(halfRes.detail, 'attachment manifest mismatch');
 
       // T4: overlap in both attachments and missingFileAttachments
-      assert.equal(
-        (await writeTampered('tamper-overlap', {
-          attachments: [...origHdr.attachments, { type: 'file', attachmentId: fileARef.attachmentId, bytes: fileA.length }],
-        })).ok,
-        false,
-      );
+      const overlapRes = await writeTampered('tamper-overlap', {
+        attachments: [...origHdr.attachments, { type: 'file', attachmentId: fileARef.attachmentId, bytes: fileA.length }],
+      });
+      assert.equal(overlapRes.ok, false);
+      assert.equal(overlapRes.reason, 'attachment');
+      assert.equal(overlapRes.detail, 'attachment manifest mismatch');
 
       // T5: V2 span carrying missingFileAttachments / missingFileAttachmentIds rejected
-      assert.equal((await writeTampered('tamper-v2', { version: 2 })).ok, false);
+      const v2Res = await writeTampered('tamper-v2', { version: 2 });
+      assert.equal(v2Res.ok, false);
+      assert.equal(v2Res.reason, 'attachment');
+      assert.equal(v2Res.detail, 'attachment manifest mismatch');
 
       // T6: foreignFallback span with missingFileAttachments rejected
-      assert.equal((await writeTampered('tamper-ff', { foreignFallback: true })).ok, false);
+      const ffRes = await writeTampered('tamper-ff', { foreignFallback: true });
+      assert.equal(ffRes.ok, false);
+      assert.equal(ffRes.reason, 'attachment');
+      assert.equal(ffRes.detail, 'attachment manifest mismatch');
+
+      // Same-digest file BEFORE live image must promote file to preserved when live image writes .blob
+      const dirSameDigest = join(root, 'same-digest-order');
+      const sharedMissing = [];
+      const dualImgSameDigest = { ...fileARef, width: 32, height: 32 };
+      const sameDigestPreserved = await preserveAttachments(
+        dirSameDigest,
+        [
+          makeFileEntry(1, fileARef),
+          { seq: 2, type: 'user/message', role: 'user', text: 'img', blocks: [{ type: 'image', attachment: dualImgSameDigest }] },
+        ],
+        {
+          async *readFileStream() {
+            throw Object.assign(new Error('missing file stream'), { code: 'ATTACHMENT_NOT_FOUND' });
+          },
+          async readImage() {
+            return { data: fileA };
+          },
+        },
+        undefined,
+        { allowMissingFiles: true, missingFiles: sharedMissing },
+      );
+      assert.equal(sharedMissing.length, 0, 'file promoted when same-digest image wrote blob');
+      assert.deepEqual(
+        sameDigestPreserved.map((x) => `${x.type}:${x.attachmentId}`),
+        [`file:${fileARef.attachmentId}`, `image:${fileARef.attachmentId}`],
+      );
+
+      // writeSpan failure (ARCHIVE_OVERSIZE) & deleteSpan clear consumeLastWriteMissingFiles
+      const tinyLimitArch = new CompactionArchive({ root: join(root, 'arch-tiny-limit'), maxDecompressedBytes: 600 });
+      tinyLimitArch.attachments = archive.attachments;
+      const failWrite = await tinyLimitArch.writeSpan({
+        sessionId: 's-fail',
+        compactionId: 'cmp-oversize',
+        entries: [{ ...makeFileEntry(1, fileARef), text: 'z'.repeat(1000) }],
+      });
+      assert.equal(failWrite, null);
+      assert.equal(tinyLimitArch.consumeLastWriteMissingFiles('s-fail', 'cmp-oversize').length, 0, 'oversize write failure must not leave missing file record');
+      await archive.deleteSpan('s-v3', 'cmp-miss');
+      assert.equal(archive.consumeLastWriteMissingFiles('s-v3', 'cmp-miss').length, 0);
     }
 
     // 4. End-to-end engine (/compact), disk-liveness/metadataBytes, history_read, observation-mask, snip, & historyToolsAvailableFor
@@ -2647,7 +2723,7 @@ await test('issue-84-missing-file-attachments-timing-safety-recovery-and-notices
       const archDir = join(engineDir, 'arch');
       const hostModulesPath = [];
       let allowList = null;
-      const allFakeTools = [{ name: 'web_search' }, { name: 'web_fetch' }, { name: 'history_read' }, { name: 'history_search' }, { name: 'run_code' }];
+      const allFakeTools = [{ name: 'web_search' }, { name: 'web_fetch' }, { name: 'history_list' }, { name: 'history_read' }, { name: 'history_search' }, { name: 'run_code' }];
       const fakeCtx = {
         logger: { info() {}, warn() {}, error() {} },
         tokenMeter: {
@@ -2695,8 +2771,11 @@ await test('issue-84-missing-file-attachments-timing-safety-recovery-and-notices
         },
       };
 
-      // historyToolsAvailableFor scopes
+      // historyToolsAvailableFor scopes (strict 3-tool check + PTC + error fallback)
       assert.equal(engine.historyToolsAvailableFor({ ctx: fakeCtx, allow: ['web_search', 'web_fetch'] }), false);
+      assert.equal(engine.historyToolsAvailableFor({ ctx: fakeCtx, allow: ['history_read'] }), false, 'partial allowlist missing list/search -> false');
+      assert.equal(engine.historyToolsAvailableFor({ ctx: fakeCtx, allow: ['history_search'] }), false, 'partial allowlist missing list/read -> false');
+      assert.equal(engine.historyToolsAvailableFor({ ctx: fakeCtx, allow: ['history_list', 'history_read', 'history_search'] }), true);
       assert.equal(engine.historyToolsAvailableFor({ ctx: fakeCtx, allow: ['run_code'] }), true);
       assert.equal(engine.historyToolsAvailableFor({ ctx: fakeCtx }), true);
       assert.equal(
@@ -2782,6 +2861,336 @@ await test('issue-84-missing-file-attachments-timing-safety-recovery-and-notices
       const attReadText = await runTool('history_read', engine.archive, { compactionId: spanId, attachmentId: fileARef.attachmentId }, { session });
       assert.ok(attReadText.includes('archived file attachment was already removed from host storage before compaction and is unavailable'));
 
+      // After restoring local .blob on disk, history_read reports recovered locally instead of unavailable
+      await writeFile(join(engine.archive.dirFor(session.id), 'attachments', `${fileADigest}.blob`), fileA);
+      const readRecoveredText = await runTool('history_read', engine.archive, { compactionId: spanId, seq: 1 }, { session });
+      assert.ok(
+        readRecoveredText.includes('status=missing-at-compaction (recovered locally; readable)'),
+        `history_read must show local recovery status: ${readRecoveredText}`,
+      );
+      await rm(join(engine.archive.dirFor(session.id), 'attachments', `${fileADigest}.blob`), { force: true });
+
+      // Prose containing <missing-file-attachments> string must NOT suppress appending the real standalone block
+      const proseAnnotated = appendMissingFileNoticeToCheckpointBlocks(
+        [{ type: 'text', text: 'Prose mentioned <missing-file-attachments> as an example tag.' }],
+        [{ type: 'file', attachmentId: fileARef.attachmentId, bytes: fileA.length, name: 'x.pdf' }],
+      );
+      assert.equal(proseAnnotated.length, 2, 'must append standalone block even when prose mentions tag');
+      assert.ok(proseAnnotated[1].text.trim().startsWith('<missing-file-attachments>'));
+
+      // Hierarchical fold inherits child checkpoints' source.missingFileAttachments & combineBatchResults stays accurate
+      assert.ok(session.eventAt(cpSeq).data.source.missingFileAttachments.length === 1);
+      const { session: sFold } = makeOffloadSessionHarness('sess-fold-inherit');
+      sFold.append('turn/start', { turn: 1 });
+      const foldCp1 = sFold.append(
+        'user/message',
+        {
+          id: randomUUID(),
+          role: 'user',
+          content: [{ type: 'text', text: 'Checkpoint 1 ' + 'word '.repeat(250) }],
+          source: {
+            kind: 'compact-checkpoint',
+            compactionId: 'cmp-c1',
+            preserved: [],
+            missingFileAttachments: [{ type: 'file', attachmentId: fileARef.attachmentId, bytes: fileA.length, name: 'f1.pdf' }],
+          },
+        },
+        { surfaceOp: 'append' },
+      );
+      const foldCp2 = sFold.append(
+        'user/message',
+        {
+          id: randomUUID(),
+          role: 'user',
+          content: [{ type: 'text', text: 'Checkpoint 2 ' + 'word '.repeat(250) }],
+          source: { kind: 'compact-checkpoint', compactionId: 'cmp-c2', preserved: [] },
+        },
+        { surfaceOp: 'append' },
+      );
+      sFold.append('turn/end', { turn: 1, reason: 'completed' });
+      const foldRes = await engine._tryHierarchicalFold({
+        session: sFold,
+        agent: { session: sFold },
+        signal: new AbortController().signal,
+        batchCheckpointSeqs: [foldCp1.seq, foldCp2.seq],
+        policy: cfg,
+        budgetSpec: { contextWindow: 40000, thresholdTokens: 32000, retainTokens: 4096 },
+        manual: true,
+        waveIndex: 0,
+      });
+      assert.ok(foldRes?.replacementSeq !== undefined, 'hierarchical fold committed');
+      assert.equal(foldRes.skippedMissingFilesCount, 1);
+      const foldedEv = sFold.eventAt(foldRes.replacementSeq);
+      assert.ok(blocksToText(foldedEv.data.content).includes('<missing-file-attachments>'));
+      assert.equal(foldedEv.data.source.missingFileAttachments.length, 1);
+      const batchMerged = combineBatchResults(
+        [
+          { compactionId: 'cmp-c1', replacementSeq: foldCp1.seq, shadowedSeqs: [1], shadowedTokenCount: 100, missingFileAttachments: [{ type: 'file', attachmentId: fileARef.attachmentId, bytes: fileA.length }] },
+          { compactionId: 'cmp-c2', replacementSeq: foldCp2.seq, shadowedSeqs: [2], shadowedTokenCount: 100 },
+        ],
+        [
+          { compactionId: foldRes.compactionId, shadowedSeqs: [foldCp1.seq, foldCp2.seq], missingFileAttachments: [] },
+        ],
+      );
+      assert.equal(batchMerged.skippedMissingFilesCount, undefined, 'combineBatchResults drops child count superseded by fold without notice');
+
+      // Budget protection: small span degrades to compact notice or rolls back archive on overflow (P1-1, P2-8)
+      const makeTightSession = (sid, fileRefOrNull, assistantRepeat = 2000) => {
+        const { session: s } = makeOffloadSessionHarness(sid);
+        s.append('turn/start', { turn: 1 });
+        const u = s.append(
+          'user/message',
+          {
+            id: randomUUID(),
+            role: 'user',
+            content: [
+              { type: 'text', text: 'Verify tight budget.' },
+              ...(fileRefOrNull ? [{ type: 'file', attachment: fileRefOrNull }] : []),
+            ],
+            source: { kind: 'user' },
+          },
+          { surfaceOp: 'append' },
+        );
+        const a = s.append(
+          'assistant/message',
+          {
+            turn: 1,
+            step: 1,
+            message: { role: 'assistant', content: [{ type: 'text', text: 'Tight payload. ' + 'word '.repeat(assistantRepeat) }] },
+            stream: [],
+          },
+          { surfaceOp: 'append' },
+        );
+        s.append('turn/end', { turn: 1, reason: 'completed' });
+        s.append('turn/start', { turn: 2 });
+        s.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Tail.' }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+        s.append('assistant/message', { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] }, stream: [] }, { surfaceOp: 'append' });
+        s.append('turn/end', { turn: 2, reason: 'completed' });
+        return { session: s, u, a };
+      };
+
+      const { session: sCal } = makeTightSession('sess-tight-cal', null);
+      const calEngine = new WeaveCompactionEngine(fakeCtx, cfg);
+      calEngine.historyToolsAvailable = false;
+      await calEngine.compactNow({ session: sCal, runMaintenance: async (fn) => fn(new AbortController().signal) }, new AbortController().signal, 'cmd-cal');
+      const calCpSeq = sCal.surface.nodes.find((seq) => sCal.eventAt(seq)?.data?.source?.kind === 'compact-checkpoint');
+      const calCpContent = sCal.eventAt(calCpSeq).data.content;
+      const calCpText = blocksToText(calCpContent);
+      const baseCpTokens = Math.min(approxTokens(calCpText), estimateHostHeuristicMessage({ role: 'user', content: calCpContent }));
+
+      const makeExactTokenEngine = (uSeq, aSeq, targetShadowedTokens, extraCfg = {}, customSummaryBody = null) => {
+        const engineInst = new WeaveCompactionEngine(
+          {
+            ...fakeCtx,
+            llm: customSummaryBody
+              ? {
+                  ...fakeCtx.llm,
+                  async *stream() {
+                    yield { type: 'text-delta', index: 0, text: customSummaryBody };
+                    yield { type: 'finish', kind: 'stop', usage: { inputTokens: 80, outputTokens: 40 } };
+                  },
+                }
+              : fakeCtx.llm,
+            tokenMeter: {
+              measure: (s) => ({
+                surfaceTokens: s.surface.nodes.length * 600,
+                totalTokens: s.surface.nodes.length * 600,
+                nodes: s.surface.nodes.map((seq, idx) => ({
+                  seq,
+                  tokens:
+                    idx === s.surface.nodes.length - 1
+                      ? 600
+                      : seq === uSeq
+                        ? 10
+                        : seq === aSeq
+                          ? Math.max(10, targetShadowedTokens - 15)
+                          : 5,
+                })),
+              }),
+            },
+          },
+          resolveConfig({ ...cfg, ...extraCfg }).config,
+        );
+        engineInst.historyToolsAvailable = true;
+        engineInst.archive.attachments = engine.archive.attachments;
+        return engineInst;
+      };
+
+      // Case A: full notice exceeds shadowedTokenCount, compact notice fits -> degrades cleanly to compact notice
+      const longFileRef = {
+        attachmentId: `sha256:${'f'.repeat(64)}`,
+        mediaType: 'application/pdf',
+        bytes: 4096,
+        name: `C:\\Users\\alice\\Desktop\\${'very-long-secret-report-name-'.repeat(4)}.pdf`,
+      };
+      const { session: sDeg, u: degU, a: degA } = makeTightSession('sess-tight-degrade', longFileRef);
+      const degradeEngine = makeExactTokenEngine(degU.seq, degA.seq, baseCpTokens + 65);
+      degradeEngine.historyToolsAvailable = false;
+      await degradeEngine.compactNow({ session: sDeg, runMaintenance: async (fn) => fn(new AbortController().signal) }, new AbortController().signal, 'cmd-degrade');
+      const degCpSeq = sDeg.surface.nodes.find((seq) => sDeg.eventAt(seq)?.data?.source?.kind === 'compact-checkpoint');
+      const degNoticeText = blocksToText(sDeg.eventAt(degCpSeq).data.content);
+      assert.ok(
+        degNoticeText.includes('1 historical file attachment(s) were missing from host storage before compaction and could not be archived.'),
+        `tight budget must degrade full notice to compact count-only missing-file notice (baseCpTokens=${baseCpTokens}); got: ${degNoticeText}`,
+      );
+      assert.ok(!degNoticeText.includes('very-long-secret-report-name'), 'degraded compact notice must omit per-file filename');
+
+      // Case B: compact notice also exceeds shadowedTokenCount -> rolls back uncommitted archive and throws SUMMARY_NOT_SMALLER
+      const { session: sTight, u: tightU, a: tightA } = makeTightSession('sess-tight-budget', fileARef);
+      const tightTokenEngine = makeExactTokenEngine(tightU.seq, tightA.seq, baseCpTokens + 15);
+      tightTokenEngine.historyToolsAvailable = false;
+      const tightAgent = { session: sTight, runMaintenance: async (fn) => fn(new AbortController().signal) };
+      let tightRes = null;
+      let tightErr = null;
+      try {
+        tightRes = await tightTokenEngine.compactNow(tightAgent, new AbortController().signal, 'cmd-tight');
+      } catch (err) {
+        tightErr = err;
+      }
+      assert.ok(
+        tightErr && (tightErr?.cause?.code === 'SUMMARY_NOT_SMALLER' || tightErr?.code === 'SUMMARY_NOT_SMALLER' || tightErr?.code === 'capacity'),
+        `expected SUMMARY_NOT_SMALLER/capacity error, got res=${JSON.stringify(tightRes)} err=${tightErr?.stack ?? tightErr}, nodes=${JSON.stringify(sTight.surface.nodes.map((q) => sTight.eventAt(q)?.data?.source?.kind ?? sTight.eventAt(q)?.type))}`,
+      );
+      assert.equal((await tightTokenEngine.archive.listSpans(sTight.id)).length, 0, 'budget rollback must clean up uncommitted archive');
+      assert.ok(sTight.surface.nodes.includes(tightU.seq), 'original session surface untouched after budget rollback');
+
+      // Case C: continuation continuationMaxBytes overflow from missing-file notice throws CONTINUATION_TOO_LARGE & rolls back archive
+      const makeContNotes = (padLen) =>
+        `## Goal\nContinue diagnostics.\n\n## State\nVerified evidence remains archived. ${'b'.repeat(padLen)}\n\n## Next\nReview pending results.\n\n## Uncertain\nRuntime verification remains pending.`;
+      const { session: sContCal, u: contCalU, a: contCalA } = makeTightSession('sess-tight-cont-cal', null, 1800);
+      const contCalEngine = makeExactTokenEngine(
+        contCalU.seq,
+        contCalA.seq,
+        6000,
+        {
+          archiveDir: join(root, 'e2e-cont-cal-arch'),
+          continuationEnabled: true,
+          continuationMaxBytes: 16384,
+          continuationMemoryBytes: 4096,
+          maxSummaryTokens: 2048,
+        },
+        makeContNotes(50),
+      );
+      const contCalRes = await contCalEngine._compactRegionCore(
+        contCalU.seq,
+        contCalA.seq,
+        { session: sContCal, runMaintenance: async (fn) => fn(new AbortController().signal) },
+        new AbortController().signal,
+        { manual: true, policy: contCalEngine.config, continuation: true, continuationBudgetTokens: 4096 },
+      );
+      const calContMsgBytes = Buffer.byteLength(JSON.stringify({ role: 'user', content: contCalRes.summary }), 'utf8');
+      const padNeeded = Math.max(50, 50 + (4096 - 80 - calContMsgBytes));
+
+      const { session: sCont, u: contU, a: contA } = makeTightSession('sess-tight-cont-bytes', fileARef, 1800);
+      const contEngine = makeExactTokenEngine(
+        contU.seq,
+        contA.seq,
+        6000,
+        {
+          archiveDir: join(root, 'e2e-cont-rollback-arch'),
+          continuationEnabled: true,
+          continuationMaxBytes: 4096,
+          continuationMemoryBytes: 4096,
+          maxSummaryTokens: 2048,
+        },
+        makeContNotes(padNeeded),
+      );
+      const contAgent = { session: sCont, runMaintenance: async (fn) => fn(new AbortController().signal) };
+      await assert.rejects(
+        () => contEngine._compactRegionCore(
+          contU.seq,
+          contA.seq,
+          contAgent,
+          new AbortController().signal,
+          { manual: true, policy: contEngine.config, continuation: true, continuationBudgetTokens: 4096 },
+        ),
+        (err) => err?.code === 'CONTINUATION_TOO_LARGE',
+      );
+      assert.equal((await contEngine.archive.listSpans(sCont.id)).length, 0, 'continuation maxBytes rollback must clean up uncommitted archive');
+
+      // Case D: fixed-clock V3 byte-identity determinism with 0 missing files & strict header schema
+      const fixedNowIso = '2026-01-02T03:04:05.000Z';
+      const RealDate = Date;
+      class FixedDate extends RealDate {
+        constructor(...args) {
+          super(args.length === 0 ? fixedNowIso : args[0]);
+        }
+        static now() {
+          return new RealDate(fixedNowIso).getTime();
+        }
+      }
+      const detEntries = [
+        {
+          seq: 1,
+          type: 'user/message',
+          role: 'user',
+          text: 'deterministic archive sample',
+          blocks: [{ type: 'text', text: 'deterministic archive sample' }],
+          mediaRefs: [],
+        },
+      ];
+      globalThis.Date = FixedDate;
+      try {
+        const detDir = join(root, 'det-v3');
+        const detArch1 = new CompactionArchive({ root: detDir });
+        const detOut1 = await detArch1.writeSpan({ sessionId: 's-det', compactionId: 'cmp-det', entries: detEntries });
+        const idxRaw1 = await readFile(join(detArch1.dirFor('s-det'), 'index.jsonl'));
+        const spanRaw1 = await readFile(detOut1);
+        await rm(detDir, { recursive: true, force: true });
+
+        const detArch2 = new CompactionArchive({ root: detDir });
+        const detOut2 = await detArch2.writeSpan({ sessionId: 's-det', compactionId: 'cmp-det', entries: detEntries });
+        const idxRaw2 = await readFile(join(detArch2.dirFor('s-det'), 'index.jsonl'));
+        const spanRaw2 = await readFile(detOut2);
+        assert.equal(Buffer.compare(idxRaw1, idxRaw2), 0, '0-missing-file index.jsonl must be byte-identical under fixed clock');
+        assert.equal(Buffer.compare(spanRaw1, spanRaw2), 0, '0-missing-file V3 archive must be byte-identical under fixed clock');
+        const decomp1 = (await zstdDecompress(spanRaw1)).toString('utf8').split('\n').filter(Boolean);
+        const parsedDet = JSON.parse(decomp1[0]);
+        assert.deepEqual(
+          Object.keys(parsedDet).sort(),
+          ['at', 'attachments', 'bytes', 'checksum', 'compactionId', 'entries', 'kind', 'sessionId', 'version'],
+          '0-missing-file V3 header must not add any extra fields',
+        );
+      } finally {
+        globalThis.Date = RealDate;
+      }
+
+      // decorateCompactError & /compact resume propagate missing file notice on partialCommit
+      const partialErr = Object.assign(new Error('partial interrupt'), {
+        code: 'commit',
+        partialCommit: true,
+        committedChunks: 1,
+        skippedMissingFilesCount: 2,
+      });
+      const decCmd = decorateCompactCommand(
+        {
+          name: 'compact',
+          handler: async () => {
+            throw partialErr;
+          },
+        },
+        { failureForCommand: () => ({ explanation: '部分提交中断。', id: 'diag-1', status: 'missing', code: 'commit', stage: 'commit', attempts: 0, writeError: 'n/a', auditWriteFailures: 0 }) },
+      );
+      const decErrOut = await decCmd.handler({ agent, commandId: 'cmd-partial', rawArgs: '-- test', signal: new AbortController().signal });
+      assert.equal(decErrOut.kind, 'error');
+      const resumeCmd = decorateCompactCommand({ name: 'compact', handler: async () => ({ kind: 'success', text: 'ok' }) }, {
+        resumeCompactionFor: async () => ({ compactionIds: ['cmp-r1'], skippedMissingFilesCount: 1 }),
+      });
+      const resumeOut = await resumeCmd.handler({ agent, commandId: 'cmd-res', rawArgs: 'resume', signal: new AbortController().signal });
+      assert.ok(resumeOut.text.includes('已跳过 1 个宿主存储中已缺失的历史文件附件（已在检查点提醒 AI 原文件丢失）'));
+
+      // Verify compactNow partialCommit direct error decoration shows missing count via subcommand error handler
+      const subPartialCmd = decorateCompactCommand(
+        { name: 'compact', handler: async () => ({ kind: 'success', text: 'host' }) },
+        {
+          compactNow: async () => {
+            throw partialErr;
+          },
+        },
+      );
+      const subErrRes = await subPartialCmd.handler({ agent, commandId: 'cmd-sub-p', rawArgs: '-- focus', signal: new AbortController().signal });
+      assert.ok(subErrRes.text.includes('已跳过 2 个宿主存储中已缺失的历史文件附件（已在检查点提醒 AI 原文件丢失）'));
+
       // observation-mask stub warning when missing file in tool/result
       const { session: sMask } = makeOffloadSessionHarness('sess-mask-missing');
       sMask.append('turn/start', { turn: 1 });
@@ -2845,6 +3254,73 @@ await test('issue-84-missing-file-attachments-timing-safety-recovery-and-notices
       assert.equal(snipOut.skippedMissingFilesCount, 1);
       const snipStubSeq = snipOut.stubSeqs[0];
       assert.ok(blocksToText(sSnip.eventAt(snipStubSeq).data.content).includes('Missing file attachments skipped before archiving'));
+
+      // snip with tight stub text cap skips detailed suffix -> falls back cleanly or skips span when over 550B / 0 net savings
+      const { session: sSnipShort } = makeOffloadSessionHarness('sess-snip-short');
+      sSnipShort.append('turn/start', { turn: 1 });
+      sSnipShort.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Run short snip.' }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+      const aCallShort = sSnipShort.append(
+        'assistant/message',
+        { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c-sh', name: 'bash', arguments: '{}' }] }, stream: [] },
+        { surfaceOp: 'append' },
+      );
+      const trShort = sSnipShort.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'c-sh',
+            content: [{ type: 'text', text: 'short body '.repeat(200) }, { type: 'file', attachment: fileARef }],
+            source: { kind: 'tool-result', callId: 'c-sh' },
+          },
+        },
+        { surfaceOp: 'append' },
+      );
+      sSnipShort.append('assistant/message', { turn: 1, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }, stream: [] }, { surfaceOp: 'append' });
+      const longBaseStub = '[Archived compact stub ' + 'z'.repeat(450) + ']'; // + detailed ~175B > 550B, while + short [Note: 1 file...] ~52B <= 550B
+      const snipShortOut = await commitSnip({
+        session: sSnipShort,
+        plan: {
+          precision: 'heuristic',
+          spans: [{ compactionId: 'cmp-snip-short-84', startSeq: aCallShort.seq, endSeq: trShort.seq, seqs: [aCallShort.seq, trShort.seq], savedTokens: 400, stubText: longBaseStub }],
+        },
+        archive: engine.archive,
+      });
+      assert.ok(snipShortOut && snipShortOut.stubSeqs.length === 1);
+      assert.ok(blocksToText(sSnipShort.eventAt(snipShortOut.stubSeqs[0]).data.content).includes('[Note: 1 file attachment(s) missing before archiving]'));
+
+      // observation-mask where short suffix also exceeds original size cleans up archive and returns null
+      const { session: sMaskTiny } = makeOffloadSessionHarness('sess-mask-tiny');
+      sMaskTiny.append('turn/start', { turn: 1 });
+      const tcTiny = sMaskTiny.append('tool/call', { callId: 'c-tiny', name: 'bash', arguments: '{}' });
+      const trTiny = sMaskTiny.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'c-tiny',
+            content: [{ type: 'text', text: 'tiny' }, { type: 'file', attachment: fileARef }],
+            source: { kind: 'tool-result', callId: 'c-tiny' },
+          },
+        },
+        { surfaceOp: 'append', sourceEventSeqs: [tcTiny.seq] },
+      );
+      const tinyArch = new CompactionArchive({ root: join(root, 'arch-mask-tiny') });
+      tinyArch.attachments = engine.archive.attachments;
+      const tinyMaskOut = await commitObservationMask({
+        session: sMaskTiny,
+        plan: {
+          compactionId: 'cmp-mask-tiny',
+          targets: [{ seq: trTiny.seq, nextContent: [{ type: 'text', text: '[ok]' }, { type: 'file', attachment: fileARef }], savedTokens: 1 }],
+        },
+        archive: tinyArch,
+      });
+      assert.equal(tinyMaskOut, null, 'observation-mask returns null when notice makes masked output larger');
+      assert.equal((await tinyArch.listSpans(sMaskTiny.id)).length, 0, 'aborted mask batch cleans up uncommitted archive');
     }
   } finally {
     await rm(root, { recursive: true, force: true });
