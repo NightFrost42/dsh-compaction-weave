@@ -11,7 +11,7 @@ import { resolveConfig } from '../lib/config.js';
 import { probeDiskLiveness } from '../lib/disk-liveness.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
 import { buildSpanCheckpointWithMetadata } from '../lib/engine/parallel-fold.js';
-import { appendMissingFileNoticeToCheckpointBlocks, combineBatchResults } from '../lib/engine/shared.js';
+import { appendMissingFileNoticeToCheckpointBlocks, canonicalMessageBytes, combineBatchResults } from '../lib/engine/shared.js';
 import { buildBiliMigrationPlan, detectBiliSession } from '../lib/foreign-fold.js';
 import { CompactionArchive, HISTORY_TOOLS, sanitizeLabelCandidate, spanEntries } from '../lib/history.js';
 import { commitVisibleImageOffload } from '../lib/image-budget.js';
@@ -3852,6 +3852,10 @@ await test('issue-84-round3-p1-p2-regressions', async () => {
       const trimmedText = blocksToText(trimRes.summary);
       assert.ok(trimmedText.includes('<missing-file-attachments>'), 'trimmed span keeps missing file notice');
       assert.ok(!trimmedText.includes('<active-workspace-files'), 'buildSpanCheckpoint drops active-workspace-files via skipReinject to save span');
+      const trimSnap = trimEngine.progressTracker.snapshot(sTrim.id);
+      assert.equal(trimSnap.reinjectFiles, 0, 'P2-4 normal trimmed span resets progressTracker reinjectFiles to 0');
+      assert.equal(trimSnap.reinjectBytes, 0, 'P2-4 normal trimmed span resets progressTracker reinjectBytes to 0');
+      assert.ok(trimSnap.effectiveReinjectMaxBytes > 0, 'P2-4 normal trimmed span preserves effectiveReinjectMaxBytes');
 
       const makeContReinjectSess = (sid, withMissingFile) => {
         const { session: s, u } = makeSession(sid, { cwd: wsDir, assistantRepeat: 2500, withFile: withMissingFile, withOpenTurn: true, closeTurn: false });
@@ -4054,6 +4058,7 @@ await test('issue-84-round3-p1-p2-regressions', async () => {
         step: 1,
         message: { role: 'toolResult', toolCallId: 'c-o2', content: [{ type: 'text', text: 'line '.repeat(1200) }, { type: 'file', attachment: missingFileRef }], source: { kind: 'tool-result', callId: 'c-o2' } },
       }, { surfaceOp: 'append', sourceEventSeqs: [tcK.seq] });
+      // 5a. Standalone commitObservationMask boundary check (explicitly constructed nextContent hits 652B full vs 539B short cap)
       const okPlan = planObservationMask(
         sObsOk,
         { nodes: sObsOk.surface.nodes.map((q) => ({ seq: q, tokens: 1200 })) },
@@ -4089,6 +4094,59 @@ await test('issue-84-round3-p1-p2-regressions', async () => {
       const fullAfterMask = await okEngine.compactNow({ session: sObsOk, runMaintenance: async (fn) => fn(new AbortController().signal) }, new AbortController().signal, 'cmd-obs-all', '--all');
       assert.equal(fullAfterMask.skippedMissingFilesCount, 1);
       assert.ok(blocksToText(fullAfterMask.summary).includes('<missing-file-attachments>'));
+
+      // 5b. Unmodified production planObservationMask -> commitObservationMask (no manual nextContent rewrite)
+      const { session: sProdOver } = makeSession('sess-obs-prod-over', { withFile: false, closeTurn: false });
+      const tcPO = sProdOver.append('assistant/message', {
+        turn: 1, step: 2, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c-po', name: 'bash', arguments: '{}' }] }, stream: [],
+      }, { surfaceOp: 'append' });
+      const trPO = sProdOver.append('tool/result', {
+        turn: 1,
+        step: 2,
+        message: { role: 'toolResult', toolCallId: 'c-po', content: [{ type: 'text', text: 'line '.repeat(1200) }, { type: 'file', attachment: missingFileRef }], source: { kind: 'tool-result', callId: 'c-po' } },
+      }, { surfaceOp: 'append', sourceEventSeqs: [tcPO.seq] });
+      const prodOverPlan = planObservationMask(
+        sProdOver,
+        { nodes: sProdOver.surface.nodes.map((q) => ({ seq: q, tokens: 1200 })) },
+        10,
+        { compactionId: 'cmp-obs-po', thresholdChars: 1000, headChars: 20, tailChars: 20, onlySeqs: new Set([trPO.seq]) },
+      );
+      assert.ok(prodOverPlan && prodOverPlan.targets.length === 1);
+      const prodOverArch = new CompactionArchive({ root: join(root, 'arch-obs-prod-over') });
+      prodOverArch.attachments = missingOnlyAttachments;
+      const prodOverRes = await commitObservationMask({ session: sProdOver, plan: prodOverPlan, archive: prodOverArch });
+      assert.equal(prodOverRes, null, 'unmodified production plan exceeding 550B/600B cap is skipped & archive cleaned');
+      assert.equal((await prodOverArch.listSpans(sProdOver.id)).length, 0);
+
+      // Concise attachment + zero head/tail keeps unmodified production stub + short missing notice within 550B/600B
+      const conciseMissingRef = {
+        attachmentId: `sha256:${fileDigest}`,
+        mediaType: 'application/pdf',
+        bytes: fileBytes.length,
+        name: 'a.pdf',
+      };
+      const { session: sProdOk } = makeSession('sess-obs-prod-ok', { withFile: false, closeTurn: false });
+      const tcPK = sProdOk.append('assistant/message', {
+        turn: 1, step: 2, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c-pk', name: 'bash', arguments: '{}' }] }, stream: [],
+      }, { surfaceOp: 'append' });
+      const trPK = sProdOk.append('tool/result', {
+        turn: 1,
+        step: 2,
+        message: { role: 'toolResult', toolCallId: 'c-pk', content: [{ type: 'text', text: 'line '.repeat(1200) }, { type: 'file', attachment: conciseMissingRef }], source: { kind: 'tool-result', callId: 'c-pk' } },
+      }, { surfaceOp: 'append', sourceEventSeqs: [tcPK.seq] });
+      const prodOkPlan = planObservationMask(
+        sProdOk,
+        { nodes: sProdOk.surface.nodes.map((q) => ({ seq: q, tokens: 1200 })) },
+        10,
+        { compactionId: 'cmp-obs-pk', thresholdChars: 1000, headChars: 0, tailChars: 0, onlySeqs: new Set([trPK.seq]) },
+      );
+      assert.ok(prodOkPlan && prodOkPlan.targets.length === 1);
+      const prodOkArch = new CompactionArchive({ root: join(root, 'arch-obs-prod-ok') });
+      prodOkArch.attachments = missingOnlyAttachments;
+      const prodOkRes = await commitObservationMask({ session: sProdOk, plan: prodOkPlan, archive: prodOkArch });
+      assert.ok(prodOkRes && prodOkRes.skippedMissingFilesCount === 1, 'unmodified production plan within 550B/600B succeeds');
+      const prodMaskedTr = sProdOk.eventAt(sProdOk.surface.nodes.find((q) => sProdOk.eventAt(q)?.type === 'tool/result'));
+      assert.ok(blocksToText(prodMaskedTr.data.message.content).includes('missing before archiving'));
     }
 
     // 6. P2-5: /compact resume error path still reports partialCommit missing files
@@ -4290,6 +4348,423 @@ await test('issue-84-round3-p1-p2-regressions', async () => {
       assert.equal(tightOut, null, 'payload where body fits alone but header+body exceeds maxDecompressedBytes must fail cleanly');
       assert.equal(tightHdrArch.consumeLastWriteMissingFiles('s-hdr-tight', 'cmp-hdr-tight').length, 0);
       assert.equal((await tightHdrArch.listSpans('s-hdr-tight')).length, 0);
+    }
+
+    // 11. P2-1: cross-parent/child fork batch history_read isolates recovery status per ownerDir in both [12, 1] and [1, 12] orders
+    {
+      const runBatchOwnerIsolation = async ({ parentState, childState }) => {
+        const tag = `${parentState}-${childState}`;
+        const forkArch = new CompactionArchive({ root: join(root, `arch-fork-iso-${tag}`) });
+        forkArch.attachments = missingOnlyAttachments;
+        const parentOwnerDir = forkArch.dirFor('sess-parent');
+        const childOwnerDir = forkArch.dirFor('sess-child');
+        await forkArch.writeSpan({
+          sessionId: 'sess-parent',
+          compactionId: 'cmp-parent-1',
+          entries: [{ seq: 1, type: 'user/message', role: 'user', text: 'parent msg', blocks: [{ type: 'text', text: 'parent msg' }, { type: 'file', attachment: missingFileRef }], mediaRefs: [] }],
+        });
+        await forkArch.writeSpan({
+          sessionId: 'sess-child',
+          compactionId: 'cmp-child-1',
+          entries: [{ seq: 12, type: 'user/message', role: 'user', text: 'child msg', blocks: [{ type: 'text', text: 'child msg' }, { type: 'file', attachment: missingFileRef }], mediaRefs: [] }],
+        });
+        const setupBlob = async (ownerDir, mode) => {
+          if (mode === 'missing') return;
+          const dir = join(ownerDir, 'attachments');
+          await mkdir(dir, { recursive: true });
+          const content = mode === 'readable' ? fileBytes : Buffer.alloc(fileBytes.length, 0xbb);
+          await writeFile(join(dir, `${fileDigest}.blob`), content);
+        };
+        await setupBlob(parentOwnerDir, parentState);
+        await setupBlob(childOwnerDir, childState);
+
+        const scopedStore = {
+          dirFor: (sid) => forkArch.dirFor(sid),
+          listSpansScoped: async () => ({
+            localIds: ['cmp-child-1'],
+            allIds: ['cmp-child-1', 'cmp-parent-1'],
+            spans: [{ compactionId: 'cmp-child-1' }, { compactionId: 'cmp-parent-1' }],
+          }),
+          findSpanBySeq: async (_sid, seq) => {
+            if (seq === 12) {
+              const res = await forkArch.readSpan('sess-child', 'cmp-child-1');
+              return { found: true, compactionId: 'cmp-child-1', result: { ...res, ownerDir: childOwnerDir }, ownerDir: childOwnerDir, inherited: false };
+            }
+            return { found: false, unreadable: [] };
+          },
+          findSpanBySeqScoped: async (_sid, seq) => {
+            if (seq === 1) {
+              const res = await forkArch.readSpan('sess-parent', 'cmp-parent-1');
+              return { found: true, compactionId: 'cmp-parent-1', result: { ...res, ownerDir: parentOwnerDir }, ownerDir: parentOwnerDir, inherited: true };
+            }
+            if (seq === 12) {
+              const res = await forkArch.readSpan('sess-child', 'cmp-child-1');
+              return { found: true, compactionId: 'cmp-child-1', result: { ...res, ownerDir: childOwnerDir }, ownerDir: childOwnerDir, inherited: false };
+            }
+            return { found: false, unreadable: [] };
+          },
+          verifyAttachment: (ownerDir, ref) => verifyAttachment(ownerDir, ref),
+        };
+
+        const assertChunkStatus = (output, seqLabel, state) => {
+          const idx = output.indexOf(`[compactionId=${seqLabel === 1 ? 'cmp-parent-1' : 'cmp-child-1'}`);
+          assert.ok(idx >= 0, `missing ${seqLabel} chunk in ${output}`);
+          const nextIdx = output.indexOf('[compactionId=', idx + 1);
+          const chunk = nextIdx >= 0 ? output.slice(idx, nextIdx) : output.slice(idx);
+          if (state === 'readable') {
+            assert.ok(chunk.includes('status=missing-at-compaction (recovered locally; readable)'), `${tag} seq ${seqLabel} must be readable: ${chunk}`);
+          } else if (state === 'corrupt') {
+            assert.ok(!chunk.includes('recovered locally; readable'), `${tag} seq ${seqLabel} corrupt must not be readable: ${chunk}`);
+            assert.ok(chunk.includes('status=missing-at-compaction (local blob verification failed; binary unavailable)'), `${tag} seq ${seqLabel} corrupt must report binary unavailable: ${chunk}`);
+          } else {
+            assert.ok(!chunk.includes('recovered locally; readable'), `${tag} seq ${seqLabel} missing must not be readable: ${chunk}`);
+            assert.ok(chunk.includes('status=missing-before-compaction (original file deleted from host storage; binary unavailable)'), `${tag} seq ${seqLabel} missing must stay plain missing: ${chunk}`);
+          }
+        };
+
+        for (const seqsOrder of [[12, 1], [1, 12]]) {
+          const batchOut = await runTool(
+            'history_read',
+            scopedStore,
+            { seqs: seqsOrder },
+            { session: { id: 'sess-child', header: { id: 'sess-child', forkedFrom: { sessionId: 'sess-parent', seq: 11 } } } },
+          );
+          assertChunkStatus(batchOut, 1, parentState);
+          assertChunkStatus(batchOut, 12, childState);
+        }
+      };
+      await runBatchOwnerIsolation({ parentState: 'missing', childState: 'readable' });
+      await runBatchOwnerIsolation({ parentState: 'readable', childState: 'corrupt' });
+    }
+
+    // 12. P2-2 + P2-3: default /compact (with host error conversion stripping fields) + /compact -- focus + /compact --all
+    // retain missing file notices across both ECONNRESET and maintenanceSignal cancellation
+    {
+      const expectedNotice = '已跳过 1 个宿主存储中已缺失的历史文件附件（已在检查点提醒 AI 原文件丢失）';
+      const makeTwoChunkSession = (sid) => {
+        const events = [];
+        const surface = { nodes: [], replaceGeneration: 0 };
+        const s = {
+          id: sid,
+          surface,
+          get seq() { return events.length; },
+          requestHeader: () => ({ config: { provider: 'p', model: 'm' } }),
+          deriveEventMessage(e) {
+            if (!e) return undefined;
+            if (e.type === 'user/message') return e.data;
+            if (e.type === 'assistant/message') return e.data?.message;
+            return undefined;
+          },
+          eventAt: (q) => events[q],
+          snapshotEvents: () => [...events],
+          append(type, data, opts = {}) {
+            const ev = { seq: events.length, type, data };
+            events.push(ev);
+            if (opts?.surfaceOp === 'append') surface.nodes.push(ev.seq);
+            else if (opts?.surfaceOp?.op === 'replace') {
+              const i = surface.nodes.indexOf(opts.surfaceOp.startSeq);
+              const j = surface.nodes.indexOf(opts.surfaceOp.endSeq);
+              if (i >= 0 && j >= i) {
+                surface.nodes.splice(i, j - i + 1, ev.seq);
+                surface.replaceGeneration += 1;
+              }
+            }
+            return ev;
+          },
+        };
+        s.append('turn/start', { turn: 1 });
+        s.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Keep R1.' }, { type: 'file', attachment: missingFileRef }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+        s.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Chunk1 ' + 'alpha '.repeat(2500) }] }, stream: [] }, { surfaceOp: 'append' });
+        s.append('turn/end', { turn: 1, reason: 'completed' });
+        for (let t = 2; t <= 4; t += 1) {
+          s.append('turn/start', { turn: t });
+          s.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: `Keep R${t}.` }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+          s.append('assistant/message', { turn: t, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: `Chunk${t} ` + 'beta '.repeat(2500) }] }, stream: [] }, { surfaceOp: 'append' });
+          s.append('turn/end', { turn: t, reason: 'completed' });
+        }
+        s.append('turn/start', { turn: 5 });
+        s.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Tail R5.' }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+        s.append('assistant/message', { turn: 5, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Tail ' + 'omega '.repeat(1200) }] }, stream: [] }, { surfaceOp: 'append' });
+        s.append('turn/end', { turn: 5, reason: 'completed' });
+        return s;
+      };
+
+      const makePartialCmdEngine = (tag, onSecondStreamCall) => {
+        let calls = 0;
+        const ctx = makeBaseCtx(baseV2Summary, (s) => {
+          const nodes = s.surface.nodes.map((seq) => {
+            const text = blocksToText(s.deriveEventMessage(s.eventAt(seq))?.content ?? []);
+            const tokens = text.includes('Chunk') ? 6500 : text.includes('omega') ? 2000 : 120;
+            return { seq, tokens };
+          });
+          const totalTokens = nodes.reduce((acc, n) => acc + n.tokens, 0);
+          return { surfaceTokens: totalTokens, totalTokens, nodes };
+        });
+        ctx.llm = {
+          resolveModelInfo: async () => ({ contextWindow: 40000, defaultMaxTokens: 1024 }),
+          async *stream() {
+            calls += 1;
+            if (calls >= 2) {
+              await onSecondStreamCall(calls);
+            }
+            yield { type: 'text-delta', index: 0, text: baseV2Summary };
+            yield { type: 'finish', kind: 'stop', usage: { inputTokens: 80, outputTokens: 40 } };
+          },
+        };
+        const eng = new WeaveCompactionEngine(ctx, resolveConfig({
+          archiveDir: join(root, `arch-cmd-${tag}`),
+          storageDir: join(root, `state-cmd-${tag}`),
+          archiveEnabled: true,
+          continuationEnabled: false,
+          retainRatio: 0.05,
+          language: 'en',
+          preserveRecentMessages: 0,
+          preserveRecentUserTokens: 0,
+          maxSummaryTokens: 512,
+          auditEnabled: false,
+          offloadImages: false,
+          sessionMemoryMode: 'off',
+          summarizationProvider: 'p',
+          summarizationModel: 'm',
+        }).config);
+        eng.historyToolsAvailable = true;
+        eng.archive.attachments = missingOnlyAttachments;
+        return eng;
+      };
+
+      // Host dsh-command-compact equivalent wrapper catching ManualCompactionError & returning plain { kind: 'error', text }
+      const wrapAsHostCompactCmd = (eng) => decorateCompactCommand(
+        {
+          name: 'compact',
+          handler: async (inv) => {
+            try {
+              await eng.compactNow(inv.agent, inv.signal, inv.commandId);
+              return { kind: 'success', text: 'Compacted.' };
+            } catch (err) {
+              // Real DSH 0.3.0-rc.4 dsh-command-compact converts ManualCompactionError -> { kind: 'error', text } stripping custom fields
+              return { kind: 'error', text: `宿主压缩失败：${err?.message ?? String(err)}` };
+            }
+          },
+        },
+        eng,
+      );
+
+      // 12a. ECONNRESET on chunk 2 after chunk 1 committed missing file
+      {
+        const netEngine = makePartialCmdEngine('econnreset', async () => {
+          throw Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+        });
+        const sNet = makeTwoChunkSession('sess-cmd-econnreset');
+        const netCmd = wrapAsHostCompactCmd(netEngine);
+        const netRes = await netCmd.handler({
+          agent: { session: sNet, runMaintenance: async (fn) => fn(new AbortController().signal) },
+          commandId: 'cmd-net-1',
+          rawArgs: '',
+          signal: new AbortController().signal,
+        });
+        assert.equal(netRes.kind, 'error');
+        assert.ok(netRes.text.includes(expectedNotice), `ECONNRESET default /compact must include missing-file notice, got: ${netRes.text}`);
+        assert.equal(netRes.text.indexOf(expectedNotice), netRes.text.lastIndexOf(expectedNotice), 'notice must appear exactly once');
+      }
+
+      // 12b. maintenanceSignal aborted on chunk 2 across direct compactNow, default /compact, /compact -- focus, and /compact --all
+      {
+        const makeMaintRunner = (maintCtrl) => ({
+          session: null,
+          runMaintenance: async (fn) => fn(maintCtrl.signal),
+        });
+        const engDirect = makePartialCmdEngine('maint-direct', async () => {});
+        const sDirect = makeTwoChunkSession('sess-maint-direct');
+        const maintCtrlDirect = new AbortController();
+        let streamCallsDirect = 0;
+        const origStream = engDirect.ctx.llm.stream;
+        engDirect.ctx.llm.stream = async function* (...args) {
+          streamCallsDirect += 1;
+          if (streamCallsDirect >= 2) {
+            maintCtrlDirect.abort(new Error('host maintenance cancelled'));
+            throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+          }
+          yield* origStream.apply(this, args);
+        };
+        let directErr = null;
+        try {
+          await engDirect.compactNow({ session: sDirect, runMaintenance: async (fn) => fn(maintCtrlDirect.signal) }, new AbortController().signal, 'cmd-m-direct');
+        } catch (err) {
+          directErr = err;
+        }
+        assert.equal(directErr?.code, 'cancelled');
+        assert.equal(directErr?.partialCommit, true);
+        assert.equal(directErr?.skippedMissingFilesCount, 1, 'P2-3 cancelled error keeps skippedMissingFilesCount');
+        assert.equal(directErr?.missingFileAttachments?.length, 1, 'P2-3 cancelled error keeps missingFileAttachments');
+
+        const runMaintWrapped = async (modeArgs, cmdId) => {
+          const mc = new AbortController();
+          let c = 0;
+          const eng = makePartialCmdEngine(`maint-${cmdId}`, async () => {
+            c += 1;
+            mc.abort(new Error('maintenance shutdown'));
+            throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+          });
+          const sess = makeTwoChunkSession(`sess-${cmdId}`);
+          const cmd = wrapAsHostCompactCmd(eng);
+          return cmd.handler({
+            agent: { session: sess, runMaintenance: async (fn) => fn(mc.signal) },
+            commandId: cmdId,
+            rawArgs: modeArgs,
+            signal: new AbortController().signal,
+          });
+        };
+
+        for (const [args, cid] of [['', 'm-default'], ['-- keep port 8080', 'm-focus'], ['--all', 'm-all']]) {
+          const res = await runMaintWrapped(args, cid);
+          assert.equal(res.kind, 'error', `${cid} returns error result`);
+          assert.ok(res.text.includes(expectedNotice), `${cid} on maintenanceSignal cancel must report missing files, got: ${res.text}`);
+          assert.equal(res.text.indexOf(expectedNotice), res.text.lastIndexOf(expectedNotice), `${cid} no duplicate notice`);
+        }
+      }
+    }
+
+    // 13. P2-4: fold-adopt migration resets progressTracker reinjectFiles/reinjectBytes to 0 when fitRes.trimmed === true
+    {
+      const wsDirAdopt = join(root, 'ws-adopt-trim');
+      await mkdir(wsDirAdopt, { recursive: true });
+      const activeAdoptFile = join(wsDirAdopt, 'adopt-active.txt');
+      await writeFile(activeAdoptFile, 'active adopt file line\n'.repeat(120), 'utf8');
+
+      const logPath = join(root, 'sess-adopt-trim.jsonl');
+      await writeFile(logPath, JSON.stringify({ id: 'sess-adopt-trim' }) + '\n', 'utf8');
+      const adoptCfg = resolveConfig({
+        archiveDir: join(root, 'arch-adopt-trim'),
+        storageDir: join(root, 'state-adopt-trim'),
+        archiveEnabled: true,
+        continuationEnabled: false,
+        language: 'en',
+        preserveRecentMessages: 0,
+        preserveRecentUserTokens: 0,
+        maxSummaryTokens: 1024,
+        auditEnabled: false,
+        offloadImages: false,
+        postCompactReinjectEnabled: true,
+        sessionMemoryMode: 'off',
+        summarizationProvider: 'p',
+        summarizationModel: 'm',
+      }).config;
+      const makeAdoptCtx = () => {
+        const ctx = makeBaseCtx(baseV2Summary, (s) => {
+          const nodes = s.surface.nodes.map((seq) => ({ seq, tokens: 2000 }));
+          return { surfaceTokens: nodes.length * 2000, totalTokens: nodes.length * 2000, nodes };
+        });
+        ctx.sessions = { flush: async () => {} };
+        return ctx;
+      };
+      const adoptEngine = new WeaveCompactionEngine(makeAdoptCtx(), adoptCfg);
+      adoptEngine.historyToolsAvailable = true;
+      adoptEngine.archive.attachments = missingOnlyAttachments;
+
+      const makeAdoptSess = (sid, bodyPad) => {
+        const events = [];
+        const surface = { nodes: [], replaceGeneration: 0 };
+        const s = {
+          id: sid,
+          header: { id: sid, cwd: wsDirAdopt },
+          location: { kind: 'jsonl', path: logPath },
+          surface,
+          get seq() { return events.length; },
+          requestHeader: () => ({ cwd: wsDirAdopt, config: { provider: 'p', model: 'm' } }),
+          deriveEventMessage(e) {
+            if (!e) return undefined;
+            if (e.type === 'user/message') return e.data;
+            if (e.type === 'assistant/message' || e.type === 'system/message') return e.data?.message;
+            if (e.type === 'tool/result') return e.data?.message;
+            return undefined;
+          },
+          eventAt: (q) => events[q],
+          snapshotEvents: () => [...events],
+          append(type, data, opts = {}) {
+            const ev = { seq: events.length, type, data };
+            events.push(ev);
+            if (opts?.surfaceOp === 'append') surface.nodes.push(ev.seq);
+            else if (opts?.surfaceOp?.op === 'replace') {
+              const i = surface.nodes.indexOf(opts.surfaceOp.startSeq);
+              const j = surface.nodes.indexOf(opts.surfaceOp.endSeq);
+              if (i >= 0 && j >= i) {
+                surface.nodes.splice(i, j - i + 1, ev.seq);
+                surface.replaceGeneration += 1;
+              }
+            }
+            return ev;
+          },
+        };
+        s.append('system/message', { turn: 0, step: 1, message: { role: 'system', content: [{ type: 'text', text: 'System.' }] } }, { surfaceOp: 'append' });
+        s.append('turn/start', { turn: 1 });
+        s.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Fold adopt check.' }, { type: 'file', attachment: missingFileRef }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+        s.append('assistant/message', {
+          turn: 1,
+          step: 1,
+          message: { role: 'assistant', content: [{ type: 'tool-call', id: 'tc-adopt-ws', name: 'write_file', arguments: JSON.stringify({ file_path: activeAdoptFile }) }] },
+          stream: [],
+        }, { surfaceOp: 'append' });
+        s.append('tool/result', {
+          turn: 1,
+          step: 1,
+          message: { role: 'toolResult', toolCallId: 'tc-adopt-ws', content: [{ type: 'text', text: `wrote ${activeAdoptFile}` }], source: { kind: 'tool-result', callId: 'tc-adopt-ws' } },
+        }, { surfaceOp: 'append' });
+        // Unpaired billion-context tool-call AFTER write_file puts write_file inside fold-adopt shadowedSeqs
+        s.append('assistant/message', {
+          turn: 1,
+          step: 2,
+          message: { role: 'assistant', content: [{ type: 'tool-call', id: 'orphan-bili-1', name: 'acp_status', arguments: '{}' }, { type: 'text', text: `[ACP] wrote ${activeAdoptFile}\n` + 'b'.repeat(bodyPad) }] },
+          stream: [],
+        }, { surfaceOp: 'append' });
+        s.append('turn/end', { turn: 1, reason: 'completed' });
+        return s;
+      };
+
+      // Measure untrimmed adopt checkpoint size via migrate on a non-missing session
+      const sNoMissing = makeAdoptSess('sess-adopt-nomiss', 24000);
+      sNoMissing.eventAt(sNoMissing.surface.nodes[1]).data.content = [{ type: 'text', text: 'Fold adopt check.' }];
+      const nomissEngine = new WeaveCompactionEngine(makeAdoptCtx(), resolveConfig({
+        ...adoptCfg,
+        archiveDir: join(root, 'arch-adopt-nomiss'),
+        storageDir: join(root, 'state-adopt-nomiss'),
+      }).config);
+      nomissEngine.historyToolsAvailable = true;
+      await nomissEngine.migrateBiliSession(sNoMissing, {
+        logPath,
+        agent: { session: sNoMissing, runMaintenance: async (fn) => fn(new AbortController().signal) },
+      });
+      const adoptCpEv = sNoMissing.eventAt(sNoMissing.surface.nodes.find((q) => sNoMissing.eventAt(q)?.data?.source?.kind === 'compact-checkpoint'));
+      const fullAdoptText = blocksToText(adoptCpEv.data.content);
+      assert.ok(fullAdoptText.includes('<active-workspace-files'), `baseline fold-adopt includes active-workspace-files; got: ${fullAdoptText}`);
+      const fullAdoptBytes = canonicalMessageBytes([adoptCpEv.data]);
+      const baseWithoutReinject = [{
+        type: 'text',
+        text: fullAdoptText.replace(/\n*<active-workspace-files[\s\S]*?<\/active-workspace-files>\s*/g, '\n').trim(),
+      }];
+      const trimmedWithNoticeBytes = canonicalMessageBytes([{
+        role: 'user',
+        content: appendMissingFileNoticeToCheckpointBlocks(baseWithoutReinject, [missingFileRef], { compact: false }),
+      }]);
+      assert.ok(trimmedWithNoticeBytes < fullAdoptBytes, 'dropping active-workspace-files lowers adopt checkpoint canonical bytes');
+      // Choose span canonical bytes strictly above fullAdoptBytes (so reinject fits pre-notice) yet below fullAdoptBytes + compact missing notice
+      const targetAdoptSpanBytes = fullAdoptBytes + 30;
+      const zeroSess = makeAdoptSess('sess-adopt-zero', 0);
+      const baseSpanBytes = canonicalMessageBytes(zeroSess.surface.nodes.slice(1).map((q) => zeroSess.deriveEventMessage(zeroSess.eventAt(q))));
+      const neededPad = Math.max(200, targetAdoptSpanBytes - baseSpanBytes);
+      const sAdoptTrim = makeAdoptSess('sess-adopt-trim', neededPad);
+      const adoptRes = await adoptEngine.migrateBiliSession(sAdoptTrim, {
+        logPath,
+        agent: { session: sAdoptTrim, runMaintenance: async (fn) => fn(new AbortController().signal) },
+      });
+      assert.equal(adoptRes.skippedMissingFilesCount, 1);
+      const finalAdoptSnap = adoptEngine.progressTracker.snapshot(sAdoptTrim.id);
+      assert.equal(finalAdoptSnap.reinjectFiles, 0, 'P2-4 fold-adopt trimmed checkpoint must report reinjectFiles === 0');
+      assert.equal(finalAdoptSnap.reinjectBytes, 0, 'P2-4 fold-adopt trimmed checkpoint must report reinjectBytes === 0');
+      assert.ok(finalAdoptSnap.effectiveReinjectMaxBytes > 0, 'P2-4 fold-adopt preserves effectiveReinjectMaxBytes');
+      const committedAdoptCp = sAdoptTrim.eventAt(sAdoptTrim.surface.nodes.find((q) => sAdoptTrim.eventAt(q)?.data?.source?.kind === 'compact-checkpoint'));
+      const committedAdoptText = blocksToText(committedAdoptCp.data.content);
+      assert.ok(committedAdoptText.includes('<missing-file-attachments>'));
+      assert.ok(!committedAdoptText.includes('<active-workspace-files'));
     }
   } finally {
     await rm(root, { recursive: true, force: true });

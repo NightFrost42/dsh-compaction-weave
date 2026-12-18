@@ -594,12 +594,38 @@ await test('inactive-resumed-session-retry-never-reads-uninjected-cordis-tools',
   const prevDshHome = process.env.DSH_HOME;
   process.env.DSH_HOME = path.join(workDir, 'dsh-home');
   try {
-    const { mountSessionServices, createDetachedSession } = await loadDshSessionCompat(modules);
-    const { default: LlmRuntime } = await load('@deepseek-ai/dsh-llm/lib/index.js');
+    const { mountSessionServices, createDetachedSession, createPersistedLiveSession } = await loadDshSessionCompat(modules);
+    const { default: LlmRuntime, LlmAdapter } = await load('@deepseek-ai/dsh-llm/lib/index.js');
     const jsonlP = await load('@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js');
     const { SessionProjectionRegistry } = await load('@deepseek-ai/dsh-session-projection/lib/index.js');
     const { TokenMeter } = await load('@deepseek-ai/dsh-token-meter/lib/index.js');
+    const { SystemPrompt } = await load('@deepseek-ai/dsh-system-prompt/lib/index.js');
     const { ToolsService } = await load('@deepseek-ai/dsh-tools/lib/index.js');
+
+    class StubRetryAdapter extends LlmAdapter {
+      async resolveModel(provider, model) {
+        return {
+          provider,
+          id: model,
+          name: model,
+          context: { contextWindow: 40000 },
+          defaultMaxTokens: 2000,
+        };
+      }
+      async *stream() {
+        const text = [
+          '## 1. Active Constraints and Parameters\n- Keep rule P1.',
+          '## 2. Verified State and Artifacts\n- Checked detached session.',
+          '## 3. Decisions, Open Issues and Next\n- Continue work.',
+          '## 4. Verbatim User Anchors\n[filled by engine]',
+        ].join('\n\n');
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield { type: 'text-delta', index: 0, text };
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } };
+        yield { type: 'usage', usage: { inputTokens: 80, outputTokens: 60 } };
+        yield { type: 'finish', reason: 'stop' };
+      }
+    }
 
     for (const mountTools of [true, false]) {
       const tag = mountTools ? 'with-tools' : 'without-tools';
@@ -611,11 +637,26 @@ await test('inactive-resumed-session-retry-never-reads-uninjected-cordis-tools',
       await ctx.plugin(SessionProjectionRegistry).await();
       await ctx.plugin(TokenMeter).await();
       await ctx.plugin(LlmRuntime).await();
+      ctx.llm.registerAdapter(['p'], new StubRetryAdapter());
       if (mountTools) {
+        await ctx.plugin(SystemPrompt).await();
         await ctx.plugin(ToolsService).await();
       }
       await ctx.plugin(gatePlugin, { mode: 'replace', engine: {}, storageDir: path.join(workDir, `weave-state-${tag}`) }).await();
-      await ctx.plugin(enginePlugin, { archiveDir: path.join(workDir, `weave-archive-${tag}`), sessionMemoryMode: 'off' }).await();
+      await ctx.plugin(enginePlugin, {
+        archiveDir: path.join(workDir, `weave-archive-${tag}`),
+        sessionMemoryMode: 'off',
+        continuationEnabled: false,
+        thresholdRatio: 0.05,
+        retainRatio: 0.05,
+        preserveRecentMessages: 0,
+        preserveRecentUserTokens: 0,
+        auditEnabled: false,
+        summarizationProvider: 'p',
+        summarizationModel: 'm',
+      }).await();
+
+      assert.equal(Boolean(ctx.compaction._toolsService), mountTools);
 
       const detached = createDetachedSession({ id: `no-agent-sess-${tag}-${randomUUID()}` });
       // Inactive session (no agent registered in _agentBySession): historyToolsAvailableFor and retryCompactionFor must never throw
@@ -626,6 +667,31 @@ await test('inactive-resumed-session-retry-never-reads-uninjected-cordis-tools',
         () => ctx.compaction.retryCompactionFor(detached),
         (err) => err?.code === 'NOTHING_TO_COMPACT' && !String(err?.message ?? '').includes('without inject'),
       );
+
+      const { session: nonEmpty, detach: detachNonEmpty } = await createPersistedLiveSession(ctx, { id: `nonempty-no-agent-${tag}-${randomUUID()}` });
+      nonEmpty.requestHeader = () => ({ config: { provider: 'p', model: 'm' } });
+      nonEmpty.append('turn/start', { turn: 1 });
+      nonEmpty.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Keep rule P1.' }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+      nonEmpty.append('step/start', { turn: 1, step: 1 });
+      nonEmpty.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Verified output details. '.repeat(600) }], source: { provider: 'p', model: 'm' } }, stream: [] }, { surfaceOp: 'append' });
+      nonEmpty.append('step/end', { turn: 1, step: 1, reason: 'stop' });
+      nonEmpty.append('turn/end', { turn: 1, reason: 'completed' });
+      nonEmpty.append('turn/start', { turn: 2 });
+      nonEmpty.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Tail turn.' }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+      nonEmpty.append('step/start', { turn: 2, step: 1 });
+      nonEmpty.append('assistant/message', { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Tail ack details. '.repeat(600) }], source: { provider: 'p', model: 'm' } }, stream: [] }, { surfaceOp: 'append' });
+      nonEmpty.append('step/end', { turn: 2, step: 1, reason: 'stop' });
+      nonEmpty.append('turn/end', { turn: 2, reason: 'completed' });
+      const retryRes = await ctx.compaction.retryCompactionFor(nonEmpty);
+      assert.ok(
+        retryRes && retryRes.completed === true && (retryRes.result?.compactionId || (Array.isArray(retryRes.result?.compactionIds) && retryRes.result.compactionIds.length > 0)),
+        `retryCompactionFor(${tag}) must commit checkpoint for non-empty detached session, got ${JSON.stringify(retryRes)}`,
+      );
+      assert.ok(
+        nonEmpty.surface.nodes.some((q) => nonEmpty.eventAt(q)?.data?.source?.kind === 'compact-checkpoint'),
+        `retryCompactionFor(${tag}) writes compact-checkpoint onto surface`,
+      );
+      detachNonEmpty?.();
       await ctx.fiber.dispose();
     }
   } finally {
