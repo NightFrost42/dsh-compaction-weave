@@ -579,4 +579,224 @@ if (!supports030Loop) {
   });
 }
 
+const toolRegistryNativePath = path.join(modules, '@deepseek-ai/dsh-tool-registry-native/lib/index.js');
+const attachmentPkgPath = path.join(modules, '@deepseek-ai/dsh-attachment/lib/index.js');
+const toolRegistryNativePrecheck = fs.existsSync(toolRegistryNativePath)
+  ? await import(pathToFileURL(toolRegistryNativePath).href).catch(() => null)
+  : null;
+const supportsNativeAllowlist = Boolean(supports030Loop && toolRegistryNativePrecheck?.Config);
+if (!supportsNativeAllowlist || !fs.existsSync(attachmentPkgPath)) {
+  await test('rc4-tool-allowlist-and-real-attachment-missing-file-skipped-when-unsupported', async () => {
+    assert.equal(supportsNativeAllowlist, false);
+  });
+} else {
+  await test('rc4-preset-chat-allowlist-missing-cwd-and-real-dsh-attachment-missing-file-e2e', async () => {
+    const baseTmp = process.env.WEAVE_TEST_ROOT ?? os.tmpdir();
+    const workDir = fs.mkdtempSync(path.join(baseTmp, 'weave-rc4-e2e-'));
+    const prevDshHome = process.env.DSH_HOME;
+    process.env.DSH_HOME = path.join(workDir, 'dsh-home');
+
+    try {
+      const { createHash } = await import('node:crypto');
+      const { Context } = await load('@deepseek-ai/cordis/lib/index.js');
+      const { default: LlmRuntime, LlmAdapter, createUserMessage } = await load('@deepseek-ai/dsh-llm/lib/index.js');
+      const { SessionStore } = await load('@deepseek-ai/dsh-session-store/lib/index.js');
+      const { PersistedSessionDataService } = await load('@deepseek-ai/dsh-session-data-persisted/lib/index.js');
+      const jsonlP = await load('@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js');
+      const { SessionProjectionRegistry } = await load('@deepseek-ai/dsh-session-projection/lib/index.js');
+      const { TokenMeter } = await load('@deepseek-ai/dsh-token-meter/lib/index.js');
+      const { SystemPrompt } = await load('@deepseek-ai/dsh-system-prompt/lib/index.js');
+      const { ToolsService } = await load('@deepseek-ai/dsh-tools/lib/index.js');
+      const { AgentRegistry } = await load('@deepseek-ai/dsh-agent/lib/index.js');
+      const { AgentLoop } = await load('@deepseek-ai/dsh-agent-loop/lib/index.js');
+      const toolRegistryNative = await import(pathToFileURL(toolRegistryNativePath).href);
+      const { AttachmentStore, AttachmentError } = await import(pathToFileURL(attachmentPkgPath).href);
+      const { default: gatePlugin } = await import('../../lib/bundle-index.mjs');
+      const { default: enginePlugin } = await import('../../lib/bundle-engine.mjs');
+
+      const registerPresetTools = (ctx) => {
+        for (const toolName of ['web_search', 'web_fetch']) {
+          ctx.tools.register({
+            name: toolName,
+            description: `stub ${toolName}`,
+            parameters: { type: 'object', properties: {}, additionalProperties: false },
+            output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v ?? '') }] },
+            execute: async () => 'ok',
+          });
+        }
+      };
+
+      const fileStoreMap = new Map();
+      class TestFileAttachmentStore extends AttachmentStore {
+        async saveFile({ data, mediaType, name }) {
+          const buf = Buffer.from(data);
+          const digest = createHash('sha256').update(buf).digest('hex');
+          const ref = { attachmentId: `sha256:${digest}`, bytes: buf.length, mediaType: mediaType ?? 'text/plain', name: name ?? 'doc.txt' };
+          fileStoreMap.set(ref.attachmentId, buf);
+          return ref;
+        }
+        async *readFileStream(ref, signal) {
+          signal?.throwIfAborted?.();
+          const buf = fileStoreMap.get(ref.attachmentId);
+          if (!buf) throw new AttachmentError('File attachment object missing from storage.', 'ATTACHMENT_NOT_FOUND');
+          yield buf;
+        }
+      }
+
+      const summaryText = [
+        '## 1. Active Constraints and Parameters',
+        '- Keep port=9443.',
+        '## 2. Verified State and Artifacts',
+        '- Processed user turn.',
+        '## 3. Decisions, Open Issues and Next',
+        '- Continue answering without dead tool calls.',
+        '## 4. Verbatim User Anchors',
+        '[filled by engine]',
+      ].join('\n\n');
+
+      async function *emitTextStream(text) {
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield { type: 'text-delta', index: 0, text };
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } };
+        yield { type: 'usage', usage: { inputTokens: 100, outputTokens: 150 } };
+        yield { type: 'finish', reason: 'stop' };
+      }
+
+      const llmCalls = [];
+      class Rc4Adapter extends LlmAdapter {
+        async resolveModel(provider, model) {
+          return { provider, id: model, name: model, context: { contextWindow: 40000 }, defaultMaxTokens: 2000, systemPromptUpdate: 'in-history' };
+        }
+        async *stream(req) {
+          const lastText = JSON.stringify(req.messages?.at(-1)?.content ?? '');
+          if (lastText.includes('Active Constraints and Parameters') || lastText.includes('Verbatim User Anchors')) {
+            yield* emitTextStream(summaryText);
+            return;
+          }
+          llmCalls.push({ messages: req.messages });
+          yield* emitTextStream('Verified rc4 response details. '.repeat(600));
+        }
+      }
+
+      const bootPreset = async (tag, registryConfig, ptcRoot = false) => {
+        const ctx = new Context();
+        const subHome = path.join(workDir, `home-${tag}`);
+        await ctx.plugin(SessionStore).await();
+        await ctx.plugin(PersistedSessionDataService).await();
+        await ctx.plugin(jsonlP, { root: path.join(subHome, 'sessions'), compression: 'none' }).await();
+        await ctx.plugin(SessionProjectionRegistry).await();
+        await ctx.plugin(TokenMeter).await();
+        await ctx.plugin(SystemPrompt).await();
+        await ctx.plugin(ToolsService).await();
+        if (ptcRoot) {
+          const inner = new toolRegistryNative.NativeToolRegistry('ptc-test');
+          const runCodeEntry = {
+            name: 'run_code',
+            description: 'ptc runner',
+            parameters: { type: 'object', properties: {}, additionalProperties: false },
+            output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v ?? '') }] },
+            execute: async () => 'ok',
+          };
+          ctx.tools.setRoot({
+            register: inner.register.bind(inner),
+            include: inner.include.bind(inner),
+            get: (toolName, scope) => (toolName === 'run_code' ? runCodeEntry : undefined),
+            getAll: () => [runCodeEntry],
+          });
+        } else {
+          await ctx.plugin(toolRegistryNative, registryConfig).await();
+        }
+        registerPresetTools(ctx);
+        await ctx.plugin(class extends TestFileAttachmentStore {}).await();
+        await ctx.plugin(AgentRegistry).await();
+        await ctx.plugin(LlmRuntime).await();
+        ctx.llm.registerAdapter(['p'], new Rc4Adapter());
+        await ctx.plugin({
+          name: 'rc4-sys',
+          inject: ['systemPrompt'],
+          apply(h) {
+            h.systemPrompt.section({ name: 'base', order: 10, text: () => 'Assistant base rules.' });
+          },
+        }).await();
+        await ctx.plugin(AgentLoop, {}).await();
+        await ctx.plugin(gatePlugin, { mode: 'replace', engine: {}, storageDir: path.join(subHome, 'weave-state') }).await();
+        await ctx.plugin(enginePlugin, {
+          auto: true,
+          thresholdRatio: 0.55,
+          retainRatio: 0.15,
+          preserveRecentMessages: 1,
+          preserveRecentUserTokens: 600,
+          archiveDir: path.join(subHome, 'weave-archive'),
+          language: 'en',
+          sessionMemoryMode: 'off',
+        }).await();
+        return { ctx, engine: ctx.compaction };
+      };
+
+      const stdRt = await bootPreset('standard', {});
+      const ptcRt = await bootPreset('ptc', undefined, true);
+      const chatRt = await bootPreset('chat', { allow: ['web_search', 'web_fetch'] });
+      try {
+        const stdHandle = await stdRt.ctx.agents.create({ sessionId: 'std-' + randomUUID(), agentOptions: { provider: 'p', model: 'm' } });
+        const ptcHandle = await ptcRt.ctx.agents.create({ sessionId: 'ptc-' + randomUUID(), agentOptions: { provider: 'p', model: 'm' } });
+        const chatHandle = await chatRt.ctx.agents.create({ sessionId: 'chat-' + randomUUID(), agentOptions: { provider: 'p', model: 'm' } });
+
+        assert.equal(stdRt.engine.historyToolsAvailableFor(stdHandle.agent), true, 'preset-standard exposes history tools');
+        assert.equal(ptcRt.engine.historyToolsAvailableFor(ptcHandle.agent), true, 'preset-ptc exposes run_code');
+        assert.equal(chatRt.engine.historyToolsAvailableFor(chatHandle.agent), false, 'preset-chat allowlist hides history tools');
+        const exposedInChat = chatRt.ctx.tools.getAll(chatHandle.agent).map((t) => t.name);
+        assert.deepEqual(exposedInChat.sort(), ['web_fetch', 'web_search']);
+
+        // Admit a real file attachment via TestFileAttachmentStore, attach to chat session, then delete host object before compaction
+        const missingBuf = Buffer.from('user secret attachment payload before deletion');
+        const fileRef = await chatRt.ctx.attachments.saveFile({
+          data: missingBuf,
+          mediaType: 'text/plain',
+          name: path.join(workDir, 'private-dir', 'uploaded-spec.txt'),
+        });
+        fileStoreMap.delete(fileRef.attachmentId);
+
+        const chatAgent = chatHandle.agent;
+        chatAgent.followup(createUserMessage({
+          content: [
+            { type: 'text', text: 'Constraint: keep port=9443. Check uploaded spec. ' + 'detail '.repeat(1200) },
+            { type: 'file', attachment: fileRef },
+          ],
+          source: { kind: 'user' },
+        }));
+        await chatAgent.whenIdle();
+
+        let guard = 0;
+        while (!chatAgent.session.snapshotEvents().some((e) => e.type === 'compaction/summary') && guard < 6) {
+          guard += 1;
+          chatAgent.followup(createUserMessage({ content: [{ type: 'text', text: `Chat follow-up ${guard} ` + 'word '.repeat(2200) }], source: { kind: 'user' } }));
+          await chatAgent.whenIdle();
+        }
+        const sumEv = chatAgent.session.snapshotEvents().find((e) => e.type === 'compaction/summary');
+        assert.ok(sumEv, 'preset-chat compacted cleanly without working-directory-context or history tools');
+
+        const cpSeq = chatAgent.session.surface.nodes.find((seq) => chatAgent.session.eventAt(seq)?.data?.source?.kind === 'compact-checkpoint');
+        assert.ok(cpSeq !== undefined);
+        const cpText = JSON.stringify(chatAgent.session.eventAt(cpSeq).data.content);
+        assert.ok(!cpText.includes('history_read('), 'preset-chat checkpoint must not emit history_read pointers');
+        assert.ok(!cpText.includes('history_search('), 'preset-chat checkpoint must not emit history_search pointers');
+        assert.ok(cpText.includes('<missing-file-attachments>'), 'missing file notice emitted in checkpoint');
+        assert.ok(cpText.includes('uploaded-spec.txt') && !cpText.includes('private-dir'), 'notice strips host directory');
+
+        const readRes = await chatRt.engine.archive.readSpan(chatAgent.session.id, sumEv.data.compactionId);
+        assert.equal(readRes.ok, true);
+        assert.deepEqual(readRes.header.missingFileAttachments, [{ type: 'file', attachmentId: fileRef.attachmentId, bytes: missingBuf.length }]);
+      } finally {
+        await chatRt.ctx.fiber.dispose();
+        await ptcRt.ctx.fiber.dispose();
+        await stdRt.ctx.fiber.dispose();
+      }
+    } finally {
+      if (prevDshHome === undefined) delete process.env.DSH_HOME;
+      else process.env.DSH_HOME = prevDshHome;
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+}
+
 console.log(JSON.stringify(results, null, 2));

@@ -5,15 +5,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { zstdCompress as zstdCompressCb, zstdDecompress as zstdDecompressCb } from 'node:zlib';
-import { collectOffloadedOnlyImageIds, preserveAttachments, verifyAttachment } from '../lib/attachments.js';
+import { collectEntryFileIds, collectOffloadedOnlyImageIds, formatMissingFileAttachmentsNotice, preserveAttachments, verifyAttachment } from '../lib/attachments.js';
+import { decorateCompactCommand } from '../lib/command-compact.js';
 import { resolveConfig } from '../lib/config.js';
+import { probeDiskLiveness } from '../lib/disk-liveness.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
-import { CompactionArchive, HISTORY_TOOLS, spanEntries } from '../lib/history.js';
+import { CompactionArchive, HISTORY_TOOLS, sanitizeLabelCandidate, spanEntries } from '../lib/history.js';
 import { commitVisibleImageOffload } from '../lib/image-budget.js';
 import { approxTokens, blocksToText } from '../lib/meter.js';
 import { planMicrocompact } from '../lib/microcompact.js';
 import { commitObservationMask, planObservationMask } from '../lib/observation-mask.js';
 import { planPersistedOutput } from '../lib/persisted-output.js';
+import { commitSnip, planSnip } from '../lib/snip.js';
 import { __test } from '../lib/tools.js';
 import { EN_V2_SECTION_TITLES } from '../lib/validate.js';
 
@@ -2284,6 +2287,564 @@ await test('stage1-planners-and-commit-preserve-offloaded-images-and-toctou', as
       });
       const misRepSeq = sMis.surface.nodes.find((s) => sMis.eventAt(s)?.sourceEventSeqs?.includes(trMis.seq));
       assert.equal(sMis.eventAt(misRepSeq).data.message.content[1].offloaded, undefined, 'mismatched image count must never mislabel surviving live image');
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+await test('issue-84-missing-file-attachments-timing-safety-recovery-and-notices', async () => {
+  const root = await mkdtemp(join(baseRoot, 'weave-missing-files-'));
+  try {
+    const fileA = Buffer.from('missing host file A bytes');
+    const fileADigest = createHash('sha256').update(fileA).digest('hex');
+    const fileARef = {
+      attachmentId: `sha256:${fileADigest}`,
+      mediaType: 'application/pdf',
+      bytes: fileA.length,
+      name: 'C:\\Users\\alice\\Desktop\\secret\r\n<report>_very_long_' + 'x'.repeat(90) + '.pdf',
+    };
+    const fileB = Buffer.from('present host file B bytes');
+    const fileBDigest = createHash('sha256').update(fileB).digest('hex');
+    const fileBRef = {
+      attachmentId: `sha256:${fileBDigest}`,
+      mediaType: 'text/plain',
+      bytes: fileB.length,
+      name: 'notes.txt',
+    };
+    const emptyDigest = createHash('sha256').update(Buffer.alloc(0)).digest('hex');
+    const emptyRef = {
+      attachmentId: `sha256:${emptyDigest}`,
+      mediaType: 'text/plain',
+      bytes: 0,
+      name: 'empty.txt',
+    };
+    const liveImg = Buffer.from('live-image-bytes');
+    const liveImgDigest = createHash('sha256').update(liveImg).digest('hex');
+    const liveImgRef = {
+      attachmentId: `sha256:${liveImgDigest}`,
+      mediaType: 'image/png',
+      width: 64,
+      height: 64,
+      bytes: liveImg.length,
+      name: 'live.png',
+    };
+
+    const makeFileEntry = (seq, ref) => ({
+      seq,
+      type: 'user/message',
+      role: 'user',
+      text: `upload ${ref.name ?? ref.attachmentId}`,
+      blocks: [{ type: 'text', text: `upload ${ref.name ?? ref.attachmentId}` }, { type: 'file', attachment: ref }],
+    });
+
+    // 1. Async generator readFileStream timing + 0-byte empty file + path sanitization
+    {
+      const dir1 = join(root, 'preserve-async');
+      const missingFiles = [];
+      const missingFileDetails = [];
+      let emptyCalls = 0;
+      const provider = {
+        async *readFileStream(ref) {
+          if (ref.attachmentId === fileARef.attachmentId) {
+            throw Object.assign(new Error('not found in storage'), { code: 'ATTACHMENT_NOT_FOUND' });
+          }
+          if (ref.attachmentId === emptyRef.attachmentId) {
+            emptyCalls += 1;
+            if (emptyCalls === 1) return; // immediate done generator
+            yield Buffer.alloc(0);
+            return;
+          }
+          yield fileB;
+        },
+      };
+      const preserved = await preserveAttachments(
+        dir1,
+        [makeFileEntry(1, fileARef), makeFileEntry(2, fileBRef), makeFileEntry(3, emptyRef)],
+        provider,
+        undefined,
+        { allowMissingFiles: true, missingFiles, missingFileDetails },
+      );
+      assert.equal(preserved.length, 2, 'fileB and 0-byte file preserved');
+      assert.deepEqual(missingFiles, [{ type: 'file', attachmentId: fileARef.attachmentId, bytes: fileA.length }]);
+      assert.equal(missingFileDetails.length, 1);
+      assert.ok(!missingFileDetails[0].name.includes('Users'), 'host prefix stripped from name');
+      assert.ok(!missingFileDetails[0].name.includes('<') && !missingFileDetails[0].name.includes('>'));
+      assert.ok(missingFileDetails[0].name.length <= 80, 'name capped at <= 80 chars');
+      const emptyVerify = await verifyAttachment(dir1, emptyRef);
+      assert.equal(emptyVerify.bytes, 0);
+      assert.equal(collectEntryFileIds(makeFileEntry(1, fileARef)).has(fileARef.attachmentId), true);
+    }
+
+    // 2. ENOENT async generator also exempted; EACCES / EIO / SHA mismatch / AbortError / TimeoutError / !provider / local corrupt .blob / live image NOT exempted
+    {
+      const dir2 = join(root, 'strict-boundaries');
+      const missingEnoent = [];
+      await preserveAttachments(
+        dir2,
+        [makeFileEntry(1, fileARef)],
+        {
+          async *readFileStream() {
+            throw Object.assign(new Error('enoent'), { code: 'ENOENT' });
+          },
+        },
+        undefined,
+        { allowMissingFiles: true, missingFiles: missingEnoent },
+      );
+      assert.equal(missingEnoent.length, 1);
+
+      // !provider must fail
+      await assert.rejects(
+        () => preserveAttachments(dir2, [makeFileEntry(1, fileARef)], null, undefined, { allowMissingFiles: true, missingFiles: [] }),
+        /attachments service is unavailable/,
+      );
+
+      // EACCES / EIO from readFileStream must NOT exempt
+      for (const err of [
+        Object.assign(new Error('eacces'), { code: 'EACCES' }),
+        Object.assign(new Error('eio'), { code: 'EIO' }),
+        Object.assign(new Error('aborted'), { name: 'AbortError' }),
+        Object.assign(new Error('timed out'), { name: 'TimeoutError' }),
+      ]) {
+        await assert.rejects(
+          () =>
+            preserveAttachments(
+              dir2,
+              [makeFileEntry(1, fileARef)],
+              {
+                async *readFileStream() {
+                  throw err;
+                },
+              },
+              undefined,
+              { allowMissingFiles: true, missingFiles: [] },
+            ),
+        );
+      }
+
+      // SHA mismatch must fail
+      await assert.rejects(
+        () =>
+          preserveAttachments(
+            dir2,
+            [makeFileEntry(1, fileBRef)],
+            {
+              async *readFileStream() {
+                yield Buffer.from('corrupt-different-bytes!');
+              },
+            },
+            undefined,
+            { allowMissingFiles: true, missingFiles: [] },
+          ),
+        /SHA-256 mismatch|declared size/,
+      );
+
+      // Live un-offloaded image missing must NEVER exempt
+      await assert.rejects(
+        () =>
+          preserveAttachments(
+            dir2,
+            [{ seq: 1, type: 'user/message', role: 'user', text: 'img', blocks: [{ type: 'image', attachment: liveImgRef }] }],
+            {
+              async readImage() {
+                throw Object.assign(new Error('gone'), { code: 'ATTACHMENT_NOT_FOUND' });
+              },
+            },
+            undefined,
+            { allowMissingFiles: true, missingFiles: [] },
+          ),
+      );
+
+      // Same attachmentId appearing as BOTH live image and file must still throw for image:<id>
+      const dualImgRef = { ...fileARef, width: 10, height: 10 };
+      await assert.rejects(
+        () =>
+          preserveAttachments(
+            dir2,
+            [
+              makeFileEntry(1, fileARef),
+              { seq: 2, type: 'user/message', role: 'user', text: 'dual', blocks: [{ type: 'image', attachment: dualImgRef }] },
+            ],
+            {
+              async *readFileStream() {
+                throw Object.assign(new Error('gone'), { code: 'ATTACHMENT_NOT_FOUND' });
+              },
+              async readImage() {
+                throw Object.assign(new Error('gone'), { code: 'ATTACHMENT_NOT_FOUND' });
+              },
+            },
+            undefined,
+            { allowMissingFiles: true, missingFiles: [] },
+          ),
+      );
+
+      // Existing corrupt local .blob must NOT be exempted even if provider returns ENOENT
+      const dirCorrupt = join(root, 'corrupt-blob');
+      await mkdir(join(dirCorrupt, 'attachments'), { recursive: true });
+      await writeFile(join(dirCorrupt, 'attachments', `${fileADigest}.blob`), Buffer.from('tampered-bytes'));
+      await assert.rejects(
+        () =>
+          preserveAttachments(
+            dirCorrupt,
+            [makeFileEntry(1, fileARef)],
+            {
+              async *readFileStream() {
+                throw Object.assign(new Error('gone'), { code: 'ENOENT' });
+              },
+            },
+            undefined,
+            { allowMissingFiles: true, missingFiles: [] },
+          ),
+        /failed full size\/SHA-256 verification/,
+      );
+
+      // Concurrent writer drops valid .blob during readFileStream -> re-check recovers into preserved
+      const dirRace = join(root, 'concurrent-blob');
+      const raceMissing = [];
+      const racePreserved = await preserveAttachments(
+        dirRace,
+        [makeFileEntry(1, fileARef)],
+        {
+          async *readFileStream() {
+            await writeFile(join(dirRace, 'attachments', `${fileADigest}.blob`), fileA);
+            throw Object.assign(new Error('enoent'), { code: 'ENOENT' });
+          },
+        },
+        undefined,
+        { allowMissingFiles: true, missingFiles: raceMissing },
+      );
+      assert.equal(racePreserved.length, 1);
+      assert.equal(raceMissing.length, 0);
+    }
+
+    // 3. CompactionArchive V3 integrity, tamper detection, byte-identity when 0 missing, and auto-recovery
+    {
+      const archDir = join(root, 'arch-tamper');
+      const archive = new CompactionArchive({ root: archDir });
+      let failFileA = true;
+      archive.attachments = {
+        async *readFileStream(ref) {
+          if (ref.attachmentId === fileARef.attachmentId && failFileA) {
+            throw Object.assign(new Error('gone'), { code: 'ATTACHMENT_NOT_FOUND' });
+          }
+          if (ref.attachmentId === fileARef.attachmentId) {
+            yield fileA;
+            return;
+          }
+          yield fileB;
+        },
+      };
+
+      // Byte-identical V3 when 0 missing files (should NOT include missingFileAttachments / missingFileAttachmentIds)
+      const normalPath = await archive.writeSpan({
+        sessionId: 's-v3',
+        compactionId: 'cmp-normal',
+        entries: [makeFileEntry(1, fileBRef)],
+      });
+      const normalRaw = (await zstdDecompress(await readFile(normalPath))).toString('utf8');
+      const normalHeader = JSON.parse(normalRaw.split('\n')[0]);
+      assert.equal(Object.hasOwn(normalHeader, 'missingFileAttachments'), false);
+      assert.equal(archive.consumeLastWriteMissingFiles('s-v3', 'cmp-normal').length, 0);
+
+      // Missing file writeSpan succeeds, records missingFileAttachments + body missingFileAttachmentIds
+      const missPath = await archive.writeSpan({
+        sessionId: 's-v3',
+        compactionId: 'cmp-miss',
+        entries: [
+          {
+            ...makeFileEntry(1, fileARef),
+            snapshot: { missingFileAttachmentIds: ['sha256:' + 'f'.repeat(64)] }, // caller-spoofed must be stripped
+          },
+          makeFileEntry(2, fileARef),
+          makeFileEntry(3, fileBRef),
+        ],
+      });
+      assert.ok(missPath);
+      const consumed = archive.consumeLastWriteMissingFiles('s-v3', 'cmp-miss');
+      assert.equal(consumed.length, 1);
+      assert.equal(archive.consumeLastWriteMissingFiles('s-v3', 'cmp-miss').length, 0, 'consumed once');
+      const readOk = await archive.readSpan('s-v3', 'cmp-miss');
+      assert.equal(readOk.ok, true);
+      assert.deepEqual(readOk.entries[0].snapshot.missingFileAttachmentIds, [fileARef.attachmentId]);
+      assert.deepEqual(readOk.entries[1].snapshot.missingFileAttachmentIds, [fileARef.attachmentId]);
+      assert.equal(readOk.entries[2].snapshot?.missingFileAttachmentIds, undefined);
+
+      // readAttachmentScoped / inspectAttachmentScoped explain unavailability until valid blob is restored
+      await assert.rejects(
+        () => archive.readAttachmentScoped('s-v3', 'cmp-miss', fileARef.attachmentId, 0, 100),
+        /archived file attachment was already removed from host storage before compaction and is unavailable/,
+      );
+      await assert.rejects(
+        () => archive.inspectAttachmentScoped('s-v3', 'cmp-miss', fileARef.attachmentId),
+        /archived file attachment was already removed from host storage before compaction and is unavailable/,
+      );
+      await writeFile(join(archive.dirFor('s-v3'), 'attachments', `${fileADigest}.blob`), fileA);
+      const recoveredPage = await archive.readAttachmentScoped('s-v3', 'cmp-miss', fileARef.attachmentId, 0, 100);
+      assert.equal(Buffer.from(recoveredPage.base64, 'base64').toString('utf8'), fileA.toString('utf8'));
+      const recoveredMeta = await archive.inspectAttachmentScoped('s-v3', 'cmp-miss', fileARef.attachmentId);
+      assert.equal(recoveredMeta.verified, true);
+
+      // Tamper matrix
+      const rawText = (await zstdDecompress(await readFile(missPath))).toString('utf8').trimEnd();
+      const [hdrStr, ...bodyLines] = rawText.split('\n');
+      const origHdr = JSON.parse(hdrStr);
+      const origBodyEntries = bodyLines.map((l) => JSON.parse(l));
+      const writeTampered = async (name, hdrPatch, nextEntries = origBodyEntries) => {
+        const bodyStr = nextEntries.map((e) => JSON.stringify(e)).join('\n');
+        const nextHdr = {
+          ...origHdr,
+          ...hdrPatch,
+          bytes: Buffer.byteLength(bodyStr, 'utf8'),
+          checksum: createHash('sha256').update(bodyStr).digest('hex').slice(0, 8),
+          entries: nextEntries.length,
+        };
+        const cid = `cmp-${name}`;
+        nextHdr.compactionId = cid;
+        const out = join(archive.dirFor('s-v3'), `${cid}.jsonl.zstd`);
+        await writeFile(out, await zstdCompress(Buffer.from(`${JSON.stringify(nextHdr)}\n${bodyStr}\n`, 'utf8')));
+        return archive.readSpan('s-v3', cid);
+      };
+
+      // T1: forged empty missingFileAttachments: [] on normal span
+      const normalLines = normalRaw.trimEnd().split('\n');
+      const normalHdr = JSON.parse(normalLines[0]);
+      const normalBody = normalLines.slice(1).join('\n');
+      await writeFile(
+        join(archive.dirFor('s-v3'), 'cmp-tamper-empty.jsonl.zstd'),
+        await zstdCompress(Buffer.from(`${JSON.stringify({ ...normalHdr, compactionId: 'cmp-tamper-empty', missingFileAttachments: [] })}\n${normalBody}\n`, 'utf8')),
+      );
+      assert.equal((await archive.readSpan('s-v3', 'cmp-tamper-empty')).ok, false);
+
+      // T2: move fileB from attachments -> missingFileAttachments in header only (body missing declaration absent)
+      const movedRes = await writeTampered('tamper-move', {
+        attachments: [],
+        missingFileAttachments: [...origHdr.missingFileAttachments, { type: 'file', attachmentId: fileBRef.attachmentId, bytes: fileB.length }],
+      });
+      assert.equal(movedRes.ok, false);
+
+      // T3: half-declared entry (strip entry[1].snapshot.missingFileAttachmentIds)
+      const halfEntries = origBodyEntries.map((e, idx) => (idx === 1 ? { ...e, snapshot: undefined } : e));
+      assert.equal((await writeTampered('tamper-half', {}, halfEntries)).ok, false);
+
+      // T4: overlap in both attachments and missingFileAttachments
+      assert.equal(
+        (await writeTampered('tamper-overlap', {
+          attachments: [...origHdr.attachments, { type: 'file', attachmentId: fileARef.attachmentId, bytes: fileA.length }],
+        })).ok,
+        false,
+      );
+
+      // T5: V2 span carrying missingFileAttachments / missingFileAttachmentIds rejected
+      assert.equal((await writeTampered('tamper-v2', { version: 2 })).ok, false);
+
+      // T6: foreignFallback span with missingFileAttachments rejected
+      assert.equal((await writeTampered('tamper-ff', { foreignFallback: true })).ok, false);
+    }
+
+    // 4. End-to-end engine (/compact), disk-liveness/metadataBytes, history_read, observation-mask, snip, & historyToolsAvailableFor
+    {
+      const engineDir = join(root, 'e2e-engine');
+      const archDir = join(engineDir, 'arch');
+      const hostModulesPath = [];
+      let allowList = null;
+      const allFakeTools = [{ name: 'web_search' }, { name: 'web_fetch' }, { name: 'history_read' }, { name: 'history_search' }, { name: 'run_code' }];
+      const fakeCtx = {
+        logger: { info() {}, warn() {}, error() {} },
+        tokenMeter: {
+          measure: (s) => {
+            const nodes = s.surface.nodes;
+            const total = nodes.length * 600;
+            return { surfaceTokens: total, totalTokens: total, nodes: nodes.map((seq) => ({ seq, tokens: 600 })) };
+          },
+        },
+        tools: {
+          getAll: (agent) => (agent?.allow ? allFakeTools.filter((t) => agent.allow.includes(t.name)) : allFakeTools),
+        },
+        llm: {
+          resolveModelInfo: async () => ({ contextWindow: 40000, defaultMaxTokens: 2048 }),
+          async *stream() {
+            yield { type: 'text-delta', index: 0, text: makeOffloadValidV2Summary('User uploaded PDF report; verified workflow.') };
+            yield { type: 'finish', kind: 'stop', usage: { inputTokens: 80, outputTokens: 40 } };
+          },
+        },
+        sessions: { flush: async () => {} },
+        on() {},
+        provide() {},
+      };
+      const cfg = resolveConfig({
+        archiveDir: archDir,
+        archiveEnabled: true,
+        language: 'en',
+        preserveRecentMessages: 1,
+        preserveRecentUserTokens: 10,
+        maxSummaryTokens: 512,
+        headroomTokens: 512,
+        auditEnabled: false,
+        offloadImages: false,
+        observationMaskingEnabled: false,
+        snipEnabled: false,
+        proactiveEnabled: false,
+        continuationEnabled: false,
+        sessionMemoryMode: 'off',
+      }).config;
+      const engine = new WeaveCompactionEngine(fakeCtx, cfg);
+      engine.historyToolsAvailable = true;
+      engine.archive.attachments = {
+        async *readFileStream() {
+          throw Object.assign(new Error('missing in host'), { code: 'ATTACHMENT_NOT_FOUND' });
+        },
+      };
+
+      // historyToolsAvailableFor scopes
+      assert.equal(engine.historyToolsAvailableFor({ ctx: fakeCtx, allow: ['web_search', 'web_fetch'] }), false);
+      assert.equal(engine.historyToolsAvailableFor({ ctx: fakeCtx, allow: ['run_code'] }), true);
+      assert.equal(engine.historyToolsAvailableFor({ ctx: fakeCtx }), true);
+      assert.equal(
+        engine.historyToolsAvailableFor({
+          ctx: { tools: { getAll() { throw new Error('unavailable'); } } },
+        }),
+        true,
+      );
+
+      const { session } = makeOffloadSessionHarness('sess-e2e-missing');
+      session.append('turn/start', { turn: 1 });
+      session.append(
+        'user/message',
+        {
+          id: randomUUID(),
+          role: 'user',
+          content: [{ type: 'text', text: 'Analyze attached secret PDF. ' + 'x '.repeat(200) }, { type: 'file', attachment: fileARef }],
+          source: { kind: 'user' },
+        },
+        { surfaceOp: 'append' },
+      );
+      session.append(
+        'assistant/message',
+        { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Analyzed. ' + 'a '.repeat(200) }] }, stream: [] },
+        { surfaceOp: 'append' },
+      );
+      session.append('turn/end', { turn: 1, reason: 'completed' });
+      session.append('turn/start', { turn: 2 });
+      session.append(
+        'user/message',
+        { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Keep working on next item. ' + 'y '.repeat(200) }], source: { kind: 'user' } },
+        { surfaceOp: 'append' },
+      );
+      session.append(
+        'assistant/message',
+        { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Working.' }] }, stream: [] },
+        { surfaceOp: 'append' },
+      );
+      session.append('turn/end', { turn: 2, reason: 'completed' });
+
+      const agent = { session, runMaintenance: async (fn) => fn(new AbortController().signal) };
+      const wrappedCmd = decorateCompactCommand(
+        {
+          name: 'compact',
+          handler: async (inv) => {
+            await engine.compactNow(inv.agent, inv.signal, inv.commandId);
+            return { kind: 'success', text: 'Compacted.' };
+          },
+        },
+        engine,
+      );
+      const cmdRes = await wrappedCmd.handler({ agent, commandId: 'cmd-84', rawArgs: '', signal: new AbortController().signal });
+      assert.equal(cmdRes.kind, 'success');
+      assert.ok(
+        cmdRes.text.includes('已跳过 1 个宿主存储中已缺失的历史文件附件（已在检查点提醒 AI 原文件丢失）'),
+        `command output should include missing file count notice, got: ${cmdRes.text}`,
+      );
+
+      const cpSeq = session.surface.nodes.find((seq) => session.eventAt(seq)?.data?.source?.kind === 'compact-checkpoint');
+      assert.ok(cpSeq !== undefined);
+      const cpBlocks = session.eventAt(cpSeq).data.content;
+      const noticeBlock = cpBlocks.find((b) => typeof b?.text === 'string' && b.text.includes('<missing-file-attachments>'));
+      assert.ok(noticeBlock, 'checkpoint carries <missing-file-attachments> notice block');
+      assert.ok(!noticeBlock.text.includes('C:\\Users\\alice'), 'notice omits host directory');
+      assert.equal(sanitizeLabelCandidate(noticeBlock.text).includes('missing-file-attachments'), false);
+
+      // Telemetry check: metadataBytes includes notice bytes
+      const tel = engine.telemetryForCommand(session, 'cmd-84');
+      assert.ok(tel?.checkpointBreakdownBytes?.metadataBytes >= Buffer.byteLength(noticeBlock.text, 'utf8'));
+      assert.equal(tel?.skippedMissingFilesCount, 1);
+
+      // disk-liveness check ignores <missing-file-attachments>
+      const liveness = probeDiskLiveness({ session, shadowedSeqs: [], archivedFiles: [], summaryText: noticeBlock.text });
+      assert.equal(liveness.missing.length, 0);
+
+      // history_read marks missing file status & attachmentId read reports unavailability
+      const spanId = session.eventAt(cpSeq).data.source.compactionId;
+      const readResText = await runTool('history_read', engine.archive, { compactionId: spanId, seq: 1 }, { session });
+      assert.ok(
+        readResText.includes('status=missing-before-compaction (original file deleted from host storage; binary unavailable)'),
+        `history_read must mark missing file: ${readResText}`,
+      );
+      const attReadText = await runTool('history_read', engine.archive, { compactionId: spanId, attachmentId: fileARef.attachmentId }, { session });
+      assert.ok(attReadText.includes('archived file attachment was already removed from host storage before compaction and is unavailable'));
+
+      // observation-mask stub warning when missing file in tool/result
+      const { session: sMask } = makeOffloadSessionHarness('sess-mask-missing');
+      sMask.append('turn/start', { turn: 1 });
+      const tcM = sMask.append('tool/call', { callId: 'c-mask', name: 'bash', arguments: '{}' });
+      const trM = sMask.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'c-mask',
+            content: [{ type: 'text', text: 'log line '.repeat(250) }, { type: 'file', attachment: fileARef }],
+            source: { kind: 'tool-result', callId: 'c-mask' },
+          },
+        },
+        { surfaceOp: 'append', sourceEventSeqs: [tcM.seq] },
+      );
+      const maskPlan = {
+        compactionId: 'cmp-mask-84',
+        targets: [{ seq: trM.seq, nextContent: [{ type: 'text', text: '[masked stub]' }, { type: 'file', attachment: fileARef }], savedTokens: 100 }],
+      };
+      const maskOut = await commitObservationMask({ session: sMask, plan: maskPlan, archive: engine.archive });
+      assert.equal(maskOut.skippedMissingFilesCount, 1);
+      const maskRepSeq = sMask.surface.nodes.find((s) => sMask.eventAt(s)?.type === 'tool/result');
+      const maskText = blocksToText(sMask.eventAt(maskRepSeq).data.message.content);
+      assert.ok(maskText.includes('Missing file attachments skipped before archiving'));
+
+      // snip stub warning when missing file in snipped span
+      const { session: sSnip } = makeOffloadSessionHarness('sess-snip-missing');
+      sSnip.append('turn/start', { turn: 1 });
+      sSnip.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Run snip job.' }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+      const aCallS = sSnip.append(
+        'assistant/message',
+        { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c-snip', name: 'bash', arguments: '{}' }] }, stream: [] },
+        { surfaceOp: 'append' },
+      );
+      const trS = sSnip.append(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'c-snip',
+            content: [{ type: 'text', text: 'snip body '.repeat(300) }, { type: 'file', attachment: fileARef }],
+            source: { kind: 'tool-result', callId: 'c-snip' },
+          },
+        },
+        { surfaceOp: 'append' },
+      );
+      sSnip.append('assistant/message', { turn: 1, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }, stream: [] }, { surfaceOp: 'append' });
+      const snipOut = await commitSnip({
+        session: sSnip,
+        plan: {
+          precision: 'heuristic',
+          spans: [{ compactionId: 'cmp-snip-84', startSeq: aCallS.seq, endSeq: trS.seq, seqs: [aCallS.seq, trS.seq], savedTokens: 500 }],
+        },
+        archive: engine.archive,
+      });
+      assert.equal(snipOut.skippedMissingFilesCount, 1);
+      const snipStubSeq = snipOut.stubSeqs[0];
+      assert.ok(blocksToText(sSnip.eventAt(snipStubSeq).data.content).includes('Missing file attachments skipped before archiving'));
     }
   } finally {
     await rm(root, { recursive: true, force: true });
