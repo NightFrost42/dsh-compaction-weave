@@ -1733,6 +1733,44 @@ await test('issue79-disabled-effort-mapping-and-no-default-escalation', async ()
       `must dispatch only 'low' on 1st call and 0 dispatches on 2nd call without escalating to medium/omitted (${combo.policy})`,
     );
   }
+
+  // 14) Consecutive ordinary EMPTY_SUMMARY retries step cleanly past rejected efforts ('high' -> 'low'[rejected] -> 'minimal'[empty] -> 'off'[ok])
+  const emptyLadderCalls = [];
+  const fEmptyLadder = makeChainArgs({
+    resolveModelInfo: async () => ({
+      id: 'm-empty-ladder',
+      provider: 'p',
+      reasoning: { efforts: ['off', 'minimal', 'low', 'medium', 'high'], defaultEffort: 'high' },
+    }),
+    extraOptions: {
+      summaryReasoningEffort: 'high',
+      reasoningEffortPolicy: 'high',
+      retryCount: 2,
+      primary: { provider: 'p', model: 'm-empty-ladder', reasoningEffort: 'high' },
+    },
+    async *stream(req) {
+      emptyLadderCalls.push(req.reasoningEffort ?? '(omitted)');
+      if (req.reasoningEffort === 'low') {
+        throw Object.assign(new Error('unsupported reasoning effort: low'), { code: 'UNSUPPORTED_REASONING_EFFORT' });
+      }
+      if (req.reasoningEffort === 'high' || req.reasoningEffort === 'minimal') {
+        yield { type: 'text-delta', index: 0, text: '   ' };
+        yield { type: 'usage', usage: { outputTokens: 0 } };
+        yield { type: 'finish', kind: 'stop' };
+        return;
+      }
+      if (req.reasoningEffort === 'off') {
+        yield { type: 'text-delta', index: 0, text: 'clean summary at off' };
+        yield { type: 'finish', kind: 'stop' };
+        return;
+      }
+      throw new Error(`unexpected effort ${req.reasoningEffort}`);
+    },
+  });
+  fEmptyLadder.args.chain = { targets: [{ provider: 'p', model: 'm-empty-ladder' }], source: 'config' };
+  const emptyLadderRes = await summarizeWithChain(fEmptyLadder.args);
+  assert.equal(emptyLadderRes.rawText, 'clean summary at off');
+  assert.deepEqual(emptyLadderCalls, ['high', 'low', 'minimal', 'off']);
 });
 
 let passed = 0;
