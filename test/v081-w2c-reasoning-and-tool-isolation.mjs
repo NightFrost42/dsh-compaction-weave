@@ -1160,28 +1160,49 @@ await test('issue79-disabled-effort-mapping-and-no-default-escalation', async ()
     assert.equal(hint?.preferEffortNone, true);
 
     // Subsequent call honors cached route hint by sending 'off' (not omitting into defaultEffort='max')
-    const cachedCalls = [];
-    await summarizeWithTarget({
-      ctx: { llm: fRescue.llm },
-      agent: fRescue.args.agent,
-      input: fRescue.args.input,
-      target: { provider: 'deepseek', model: 'deepseek-reasoner' },
-      options: { maxTokens: 8192, timeoutMs: 120000, language: 'en', summaryReasoningEffort: 'auto', reasoningEffortPolicy: 'auto' },
-      signal: new AbortController().signal,
-    });
+    const thirdDiagMeta = [];
+    await diag.run(fRescue.args.agent.session, { trigger: 'manual' }, () =>
+      summarizeWithTarget({
+        ctx: { llm: fRescue.llm },
+        agent: fRescue.args.agent,
+        input: fRescue.args.input,
+        target: { provider: 'deepseek', model: 'deepseek-reasoner' },
+        options: {
+          maxTokens: 8192,
+          timeoutMs: 120000,
+          language: 'en',
+          summaryReasoningEffort: 'auto',
+          reasoningEffortPolicy: 'auto',
+          afterRequest: (meta) => {
+            thirdDiagMeta.push({
+              effort: meta.effort,
+              appliedEffort: meta.appliedEffort,
+              effortReason: meta.effortReason,
+            });
+          },
+        },
+        signal: new AbortController().signal,
+      }),
+    );
+    assert.deepEqual(rescueCalls, ['high', 'off', 'off']);
+    assert.equal(thirdDiagMeta[0]?.effortReason, 'route-hint');
+    assert.equal(thirdDiagMeta[0]?.appliedEffort, 'off');
     // Also verify FailureDiagnostics kept 'off' without washing to null and recorded pure metadata fields
-    const diagFiles = await readdir(diag.root);
-    assert.equal(diagFiles.length, 1);
-    const report = JSON.parse(await readFile(join(diag.root, diagFiles[0]), 'utf8'));
-    assert.equal(report.attempts[0].effort, 'high');
-    assert.equal(report.attempts[0].effortPolicy, 'high');
-    assert.equal(report.attempts[0].appliedEffort, 'high');
-    assert.equal(report.attempts[0].effortReason, 'policy');
-    assert.equal(report.attempts[1].effort, 'off');
-    assert.equal(report.attempts[1].effortPolicy, 'high');
-    assert.equal(report.attempts[1].appliedEffort, 'off');
-    assert.equal(report.attempts[1].effortReason, 'reasoning-rescue');
-    void cachedCalls;
+    const diagFiles = (await readdir(diag.root)).sort();
+    assert.ok(diagFiles.length >= 1);
+    const reports = await Promise.all(
+      diagFiles.map((fn) => readFile(join(diag.root, fn), 'utf8').then((s) => JSON.parse(s))),
+    );
+    const rescueReport = reports.find((r) => r.attempts.length === 2);
+    assert.ok(rescueReport);
+    assert.equal(rescueReport.attempts[0].effort, 'high');
+    assert.equal(rescueReport.attempts[0].effortPolicy, 'high');
+    assert.equal(rescueReport.attempts[0].appliedEffort, 'high');
+    assert.equal(rescueReport.attempts[0].effortReason, 'policy');
+    assert.equal(rescueReport.attempts[1].effort, 'off');
+    assert.equal(rescueReport.attempts[1].effortPolicy, 'high');
+    assert.equal(rescueReport.attempts[1].appliedEffort, 'off');
+    assert.equal(rescueReport.attempts[1].effortReason, 'reasoning-rescue');
   } finally {
     await rm(diagRoot, { recursive: true, force: true });
   }
@@ -1388,6 +1409,168 @@ await test('issue79-disabled-effort-mapping-and-no-default-escalation', async ()
     assert.equal(report.attempts[0].effortReason, 'no-reasoning-capability');
   } finally {
     await rm(omitDiagRoot, { recursive: true, force: true });
+  }
+
+  // 7) policy='minimal' on ['low','high','max'] (defaultEffort='max') picks 'low', and rejecting all safe tiers throws instead of omitting->max
+  const minCalls = [];
+  const fMin = makeChainArgs({
+    resolveModelInfo: noDisableModelInfo,
+    extraOptions: { summaryReasoningEffort: 'minimal', reasoningEffortPolicy: 'minimal', retryCount: 0 },
+    async *stream(req) {
+      minCalls.push({
+        requested: req.reasoningEffort,
+        effective: req.reasoningEffort ?? 'max',
+      });
+      yield { type: 'text-delta', index: 0, text: 'ok' };
+      yield { type: 'finish', kind: 'stop' };
+    },
+  });
+  fMin.args.chain = { targets: [{ provider: 'p', model: 'thinking-only' }], source: 'config' };
+  await summarizeWithChain(fMin.args);
+  assert.deepEqual(minCalls, [{ requested: 'low', effective: 'low' }]);
+
+  const blockedEscalationCalls = [];
+  const fAllSafeRejected = makeChainArgs({
+    resolveModelInfo: async () => ({
+      id: 'low-or-max',
+      provider: 'p',
+      reasoning: { efforts: ['low', 'max'], defaultEffort: 'max' },
+    }),
+    extraOptions: { summaryReasoningEffort: 'none', reasoningEffortPolicy: 'none', retryCount: 0 },
+    async *stream(req) {
+      blockedEscalationCalls.push({
+        requested: req.reasoningEffort ?? null,
+        effective: req.reasoningEffort ?? 'max',
+      });
+      throw Object.assign(new Error('unsupported reasoning effort'), { code: 'UNSUPPORTED_REASONING_EFFORT' });
+    },
+  });
+  fAllSafeRejected.args.chain = { targets: [{ provider: 'p', model: 'low-or-max' }], source: 'config' };
+  const isUnsupportedErr = (e) =>
+    e?.code === 'UNSUPPORTED_REASONING_EFFORT' ||
+    e?.cause?.code === 'UNSUPPORTED_REASONING_EFFORT' ||
+    /UNSUPPORTED_REASONING_EFFORT/.test(e?.message ?? '');
+  await assert.rejects(() => summarizeWithChain(fAllSafeRejected.args), isUnsupportedErr);
+  await assert.rejects(() => summarizeWithChain(fAllSafeRejected.args), isUnsupportedErr);
+  assert.deepEqual(
+    blockedEscalationCalls,
+    [{ requested: 'low', effective: 'low' }],
+    'must throw UNSUPPORTED_REASONING_EFFORT instead of silently omitting into defaultEffort=max',
+  );
+
+  // 8) Mixed consecutive retries: truncation/emptyStarved followed by ECONNRESET preserves downgraded effort and maxTokens
+  const truncNetCalls = [];
+  const fTruncNet = makeChainArgs({
+    resolveModelInfo: deepseekModelInfo,
+    extraOptions: { summaryReasoningEffort: 'high', reasoningEffortPolicy: 'high', retryCount: 3 },
+    async *stream(req, n) {
+      truncNetCalls.push({ effort: req.reasoningEffort, maxTokens: req.maxTokens });
+      if (n === 1) {
+        yield { type: 'reasoning-delta', index: 0, text: 'short thinking' };
+        yield { type: 'finish', kind: 'length' };
+        return;
+      }
+      if (n === 2) {
+        throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+      }
+      yield { type: 'text-delta', index: 0, text: 'ok after econnreset' };
+      yield { type: 'finish', kind: 'stop' };
+    },
+  });
+  await summarizeWithChain(fTruncNet.args);
+  assert.deepEqual(truncNetCalls, [
+    { effort: 'high', maxTokens: 8192 },
+    { effort: 'off', maxTokens: 16384 },
+    { effort: 'off', maxTokens: 16384 },
+  ]);
+
+  const starvedNetCalls = [];
+  const fStarvedNet = makeChainArgs({
+    resolveModelInfo: deepseekModelInfo,
+    extraOptions: { summaryReasoningEffort: 'high', reasoningEffortPolicy: 'high', retryCount: 3 },
+    async *stream(req, n) {
+      starvedNetCalls.push({ effort: req.reasoningEffort, maxTokens: req.maxTokens });
+      if (n === 1) {
+        yield { type: 'reasoning-delta', index: 0, text: 'short' };
+        yield { type: 'usage', usage: { outputTokens: 100, reasoningTokens: 100 } };
+        yield { type: 'finish', kind: 'stop' };
+        return;
+      }
+      if (n === 2) {
+        throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+      }
+      yield { type: 'text-delta', index: 0, text: 'ok' };
+      yield { type: 'finish', kind: 'stop' };
+    },
+  });
+  await summarizeWithChain(fStarvedNet.args);
+  assert.deepEqual(starvedNetCalls, [
+    { effort: 'high', maxTokens: 8192 },
+    { effort: 'off', maxTokens: 8192 },
+    { effort: 'off', maxTokens: 8192 },
+  ]);
+
+  // 9) applyEmptySummaryEffortDowngrade(undefined, 1) without supportedEfforts remains undefined
+  assert.equal(applyEmptySummaryEffortDowngrade(undefined, 1), undefined);
+
+  // 10) Negative allowlist diagnostics checks: no secrets/prose, custom effort -> 'custom', step fallback clears stale row.effort
+  const negDiagRoot = await mkdtemp(join(testBaseRoot, 'weave-i79-neg-'));
+  try {
+    const diagNeg = new FailureDiagnostics(negDiagRoot);
+    const secretMarker = ['sk', 'secret1234567890abcdef123456'].join('-');
+    const customEffortSecret = 'custom-secret-effort-xyz';
+    const fCustomFail = makeChainArgs({
+      extraInput: {
+        messages: [{ role: 'user', content: [{ type: 'text', text: `PRIVATE_PROSE_${secretMarker}` }] }],
+      },
+      extraOptions: {
+        summaryReasoningEffort: 'inherit',
+        reasoningEffortPolicy: 'inherit',
+        primary: { provider: 'p', model: 'm', reasoningEffort: customEffortSecret },
+        retryCount: 0,
+      },
+      async *stream() {
+        yield { type: 'reasoning-delta', index: 0, text: `REASONING_SECRET_${secretMarker}` };
+        throw Object.assign(new Error('transport failed'), { code: 'STREAM_ERROR' });
+      },
+    });
+    await assert.rejects(() => diagNeg.run(fCustomFail.args.agent.session, { trigger: 'manual' }, () => summarizeWithChain(fCustomFail.args)));
+
+    // Same outer attempt inner fallback: step 1 'low' -> step 2 omitted (should clear row.effort, appliedEffort='omitted')
+    const fInnerOmit = makeChainArgs({
+      resolveModelInfo: async () => ({ id: 'm', provider: 'p', reasoning: { efforts: ['low'] } }),
+      extraOptions: { summaryReasoningEffort: 'low', reasoningEffortPolicy: 'low', retryCount: 0 },
+      async *stream(req) {
+        if (req.reasoningEffort === 'low') {
+          throw Object.assign(new Error('unsupported reasoning effort'), { code: 'UNSUPPORTED_REASONING_EFFORT' });
+        }
+        throw Object.assign(new Error('failed after omit'), { code: 'STREAM_ERROR' });
+      },
+    });
+    await assert.rejects(() => diagNeg.run(fInnerOmit.args.agent.session, { trigger: 'manual' }, () => summarizeWithChain(fInnerOmit.args)));
+
+    const files = (await readdir(diagNeg.root)).sort();
+    assert.equal(files.length, 2);
+    const rawAll = await Promise.all(files.map((fn) => readFile(join(diagNeg.root, fn), 'utf8')));
+    for (const raw of rawAll) {
+      assert.equal(raw.includes(secretMarker), false, 'diagnostics must never contain prose/reasoning/secrets');
+      assert.equal(raw.includes('PRIVATE_PROSE'), false);
+      assert.equal(raw.includes('REASONING_SECRET'), false);
+      assert.equal(raw.includes(customEffortSecret), false, 'custom effort must never leak raw string');
+    }
+    const parsedAll = rawAll.map((s) => JSON.parse(s));
+    const customRep = parsedAll.find((r) => r.attempts[0]?.effortPolicy === 'inherit');
+    assert.ok(customRep);
+    assert.equal(customRep.attempts[0].appliedEffort, 'custom');
+    assert.equal('effort' in customRep.attempts[0], false);
+
+    const innerOmitRep = parsedAll.find((r) => r.attempts[0]?.effortPolicy === 'low');
+    assert.ok(innerOmitRep);
+    assert.equal(innerOmitRep.attempts[0].appliedEffort, 'omitted');
+    assert.equal(innerOmitRep.attempts[0].effortReason, 'unsupported-fallback');
+    assert.equal('effort' in innerOmitRep.attempts[0], false, 'row.effort must not contradict appliedEffort=omitted');
+  } finally {
+    await rm(negDiagRoot, { recursive: true, force: true });
   }
 });
 
