@@ -1,5 +1,20 @@
 # 更新记录
 
+## [0.8.24] - 2026-12-18
+
+### 修复与改进
+
+- **修复独立摘要模型推理档位 `none`/`off`/`disabled` 匹配与省略反升档问题（[#79](https://github.com/NightFrost42/dsh-compaction-weave/issues/79)）**：
+  - 按目标模型 `resolveModelInfo` 声明的 `efforts` 自动匹配真实关闭档位（`none` / `off` / `disabled` 择一并保留适配器原大小写）；当模型无关闭档且 `defaultEffort` 本身已是最低合法档时显式下发该最低档而非误报预检失败，存在更低合法档时绝不因省略 `reasoningEffort` 回落并升入更高的 `defaultEffort`（仅无思考能力元数据或省略不会升档时省略参数）；`LOW_OR_LOWER_EFFORTS` 同步纳入 `off` 与 `disabled`，主会话关闭思考时在 `auto` / `low` 同路由与跨路由均保持关闭。
+  - `resolveCandidateEfforts` 将“按模型能力选档”与“按拒绝缓存过滤 + 防升档拦截”分离为两阶段，修复路由提示缓存（`routeReasoningHint.preferEffortNone`）受拒绝缓存影响删除字段绕过防升档、以及拒绝缓存复用把合法 `low` 抬升到 `medium` 的问题；所有安全非升档候选均被拒时直接抛出 `UNSUPPORTED_REASONING_EFFORT`（不再静默省略升档）。
+  - 统一保留阶段一自愈（截断、`emptyStarved`、大思考耗尽）后遇网络瞬断重试时的 `reasoningEffortOverride` 与 `maxTokensOverride`；普通 `EMPTY_SUMMARY` 连续重试改为记录并透传上次实际触发空摘要的 `emptySummaryLastEffort`，跳过已拒档位继续向下降级（非 `EMPTY_SUMMARY` 网络瞬断保持该字段不变）。
+- **诊断白名单与配置文档同步**：`lib/failure-diagnostics.js` 将 `'off'` / `'disabled'` 纳入 `SAFE_REASONING_EFFORTS`，增记纯元数据字段 `effortPolicy`、`appliedEffort`（区分 `'omitted'` 与非白名单 `'custom'`）与 `effortReason`，且同尝试后续步骤省略参数时同步清除过期 `row.effort`；修正中英文 [`configuration.md`](docs/configuration.md) 对 `auto` / `low` / `none` 的行为说明。
+
+### 验证
+
+- `npm test`：136 个离线测试集全部通过（`2,087` 项检查，`0` 失败）。
+- 5 套本地 DSH 宿主回归全部通过：`0.2.2-rc.5`（`2,231` 项）、`0.2.3-alpha.4`（`2,231` 项）、`0.3.0-alpha.1`（`2,232` 项）、`0.3.0-rc.1`（`2,232` 项）、`0.3.0-rc.2`（`2,232` 项），均为 `0` 失败。
+
 ## [0.8.23] - 2026-12-18
 
 ### 修复与改进
