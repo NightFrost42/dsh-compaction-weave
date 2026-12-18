@@ -581,27 +581,12 @@ if (!supports030Loop) {
 
 const toolRegistryNativePath = path.join(modules, '@deepseek-ai/dsh-tool-registry-native/lib/index.js');
 const attachmentPkgPath = path.join(modules, '@deepseek-ai/dsh-attachment/lib/index.js');
-let toolRegistryNativePrecheck = null;
-if (fs.existsSync(toolRegistryNativePath)) {
-  try {
-    toolRegistryNativePrecheck = await import(pathToFileURL(toolRegistryNativePath).href);
-  } catch (err) {
-    if (err?.code === 'ERR_MODULE_NOT_FOUND' || err?.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED') {
-      console.error(`skip native allowlist check: ${err.code} (${err.message})`);
-      toolRegistryNativePrecheck = null;
-    } else {
-      throw err;
-    }
-  }
-}
+const toolRegistryNativePrecheck = fs.existsSync(toolRegistryNativePath)
+  ? await import(pathToFileURL(toolRegistryNativePath).href)
+  : null;
 const supportsNativeAllowlist = Boolean(supports030Loop && toolRegistryNativePrecheck?.Config);
 
-if (!supports030Loop) {
-  await test('inactive-resumed-session-retry-skipped-on-pre-030-host', async () => {
-    assert.equal(supports030Loop, false);
-  });
-} else {
-  await test('inactive-resumed-session-retry-never-reads-uninjected-cordis-tools', async () => {
+await test('inactive-resumed-session-retry-never-reads-uninjected-cordis-tools', async () => {
   const { Context } = await load('@deepseek-ai/cordis/lib/index.js');
   const { default: gatePlugin } = await import('../../lib/bundle-index.mjs');
   const { default: enginePlugin } = await import('../../lib/bundle-engine.mjs');
@@ -609,46 +594,46 @@ if (!supports030Loop) {
   const prevDshHome = process.env.DSH_HOME;
   process.env.DSH_HOME = path.join(workDir, 'dsh-home');
   try {
-    const { createDetachedSession } = await loadDshSessionCompat(modules);
+    const { mountSessionServices, createDetachedSession } = await loadDshSessionCompat(modules);
     const { default: LlmRuntime } = await load('@deepseek-ai/dsh-llm/lib/index.js');
     const jsonlP = await load('@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js');
     const { SessionProjectionRegistry } = await load('@deepseek-ai/dsh-session-projection/lib/index.js');
     const { TokenMeter } = await load('@deepseek-ai/dsh-token-meter/lib/index.js');
-    const { SessionStore } = await load('@deepseek-ai/dsh-session-store/lib/index.js');
-    const { PersistedSessionDataService } = await load('@deepseek-ai/dsh-session-data-persisted/lib/index.js');
     const { ToolsService } = await load('@deepseek-ai/dsh-tools/lib/index.js');
-    const { SystemPrompt } = await load('@deepseek-ai/dsh-system-prompt/lib/index.js');
-    const { AgentRegistry } = await load('@deepseek-ai/dsh-agent/lib/index.js');
-    const ctx = new Context();
-    await ctx.plugin(SessionStore).await();
-    await ctx.plugin(PersistedSessionDataService).await();
-    await ctx.plugin(jsonlP, { root: path.join(workDir, 'sessions'), compression: 'none' }).await();
-    await ctx.plugin(SessionProjectionRegistry).await();
-    await ctx.plugin(TokenMeter).await();
-    await ctx.plugin(SystemPrompt).await();
-    await ctx.plugin(ToolsService).await();
-    await ctx.plugin(AgentRegistry).await();
-    await ctx.plugin(LlmRuntime).await();
-    await ctx.plugin(gatePlugin, { mode: 'replace', engine: {}, storageDir: path.join(workDir, 'weave-state') }).await();
-    await ctx.plugin(enginePlugin, { archiveDir: path.join(workDir, 'weave-archive'), sessionMemoryMode: 'off' }).await();
 
-    const detached = createDetachedSession({ id: 'no-agent-sess-' + randomUUID() });
-    // Inactive session (no agent registered in _agentBySession): historyToolsAvailableFor and retryCompactionFor must never throw
-    // Cordis `cannot get property "tools" without inject`
-    assert.equal(typeof ctx.compaction.historyToolsAvailableFor(detached), 'boolean');
-    assert.equal(typeof ctx.compaction.historyToolsAvailableFor({ session: detached, options: {} }), 'boolean');
-    await assert.rejects(
-      () => ctx.compaction.retryCompactionFor(detached),
-      (err) => err?.code === 'NOTHING_TO_COMPACT' && !String(err?.message ?? '').includes('without inject'),
-    );
-    await ctx.fiber.dispose();
+    for (const mountTools of [true, false]) {
+      const tag = mountTools ? 'with-tools' : 'without-tools';
+      const ctx = new Context();
+      await mountSessionServices(ctx, {
+        persistencePlugin: jsonlP,
+        persistenceConfig: { root: path.join(workDir, `sessions-${tag}`), compression: 'none' },
+      });
+      await ctx.plugin(SessionProjectionRegistry).await();
+      await ctx.plugin(TokenMeter).await();
+      await ctx.plugin(LlmRuntime).await();
+      if (mountTools) {
+        await ctx.plugin(ToolsService).await();
+      }
+      await ctx.plugin(gatePlugin, { mode: 'replace', engine: {}, storageDir: path.join(workDir, `weave-state-${tag}`) }).await();
+      await ctx.plugin(enginePlugin, { archiveDir: path.join(workDir, `weave-archive-${tag}`), sessionMemoryMode: 'off' }).await();
+
+      const detached = createDetachedSession({ id: `no-agent-sess-${tag}-${randomUUID()}` });
+      // Inactive session (no agent registered in _agentBySession): historyToolsAvailableFor and retryCompactionFor must never throw
+      // Cordis `cannot get property "tools" without inject` (with or without ToolsService mounted).
+      assert.equal(typeof ctx.compaction.historyToolsAvailableFor(detached), 'boolean');
+      assert.equal(typeof ctx.compaction.historyToolsAvailableFor({ session: detached, options: {} }), 'boolean');
+      await assert.rejects(
+        () => ctx.compaction.retryCompactionFor(detached),
+        (err) => err?.code === 'NOTHING_TO_COMPACT' && !String(err?.message ?? '').includes('without inject'),
+      );
+      await ctx.fiber.dispose();
+    }
   } finally {
     if (prevDshHome === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = prevDshHome;
     fs.rmSync(workDir, { recursive: true, force: true });
   }
-  });
-}
+});
 
 if (!supportsNativeAllowlist || !fs.existsSync(attachmentPkgPath)) {
   await test('rc4-tool-allowlist-and-real-attachment-missing-file-skipped-when-unsupported', async () => {
@@ -656,7 +641,7 @@ if (!supportsNativeAllowlist || !fs.existsSync(attachmentPkgPath)) {
     assert.equal(supportsNativeAllowlist, false);
   });
 } else {
-  await test('rc4-preset-chat-allowlist-missing-cwd-and-real-dsh-attachment-missing-file-e2e', async () => {
+  await test('rc4-real-allowlist-missing-cwd-real-disk-attachment-e2e-and-ptc-contract', async () => {
     const baseTmp = process.env.WEAVE_TEST_ROOT ?? os.tmpdir();
     const workDir = fs.mkdtempSync(path.join(baseTmp, 'weave-rc4-e2e-'));
     const prevDshHome = process.env.DSH_HOME;
@@ -692,20 +677,27 @@ if (!supportsNativeAllowlist || !fs.existsSync(attachmentPkgPath)) {
         }
       };
 
-      const fileStoreMap = new Map();
-      class TestFileAttachmentStore extends AttachmentStore {
+      const attachmentDiskRoot = path.join(workDir, 'host-attachments');
+      fs.mkdirSync(attachmentDiskRoot, { recursive: true });
+      class DiskFileAttachmentStore extends AttachmentStore {
+        fileHostPath(ref) {
+          const hex = String(ref?.attachmentId ?? '').replace(/^sha256:/, '');
+          return hex ? path.join(attachmentDiskRoot, hex) : undefined;
+        }
         async saveFile({ data, mediaType, name }) {
           const buf = Buffer.from(data);
           const digest = createHash('sha256').update(buf).digest('hex');
           const ref = { attachmentId: `sha256:${digest}`, bytes: buf.length, mediaType: mediaType ?? 'text/plain', name: name ?? 'doc.txt' };
-          fileStoreMap.set(ref.attachmentId, buf);
+          fs.writeFileSync(path.join(attachmentDiskRoot, digest), buf);
           return ref;
         }
         async *readFileStream(ref, signal) {
           signal?.throwIfAborted?.();
-          const buf = fileStoreMap.get(ref.attachmentId);
-          if (!buf) throw new AttachmentError('File attachment object missing from storage.', 'ATTACHMENT_NOT_FOUND');
-          yield buf;
+          const diskPath = this.fileHostPath(ref);
+          if (!diskPath || !fs.existsSync(diskPath)) {
+            throw new AttachmentError('File attachment object missing from host disk storage.', 'ATTACHMENT_NOT_FOUND');
+          }
+          yield fs.readFileSync(diskPath);
         }
       }
 
@@ -755,10 +747,11 @@ if (!supportsNativeAllowlist || !fs.existsSync(attachmentPkgPath)) {
         await ctx.plugin(SystemPrompt).await();
         await ctx.plugin(ToolsService).await();
         if (ptcRoot) {
-          const inner = new toolRegistryNative.NativeToolRegistry('ptc-test');
+          // Contract check with simulated PTC run_code root (host @deepseek-ai/dsh-tools/ptc is not mounted standalone)
+          const inner = new toolRegistryNative.NativeToolRegistry('ptc-contract');
           const runCodeEntry = {
             name: 'run_code',
-            description: 'ptc runner',
+            description: 'simulated ptc runner contract',
             parameters: { type: 'object', properties: {}, additionalProperties: false },
             output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v ?? '') }] },
             execute: async () => 'ok',
@@ -773,7 +766,7 @@ if (!supportsNativeAllowlist || !fs.existsSync(attachmentPkgPath)) {
           await ctx.plugin(toolRegistryNative, registryConfig).await();
         }
         registerPresetTools(ctx);
-        await ctx.plugin(class extends TestFileAttachmentStore {}).await();
+        await ctx.plugin(class extends DiskFileAttachmentStore {}).await();
         await ctx.plugin(AgentRegistry).await();
         await ctx.plugin(LlmRuntime).await();
         ctx.llm.registerAdapter(['p'], new Rc4Adapter());
@@ -811,11 +804,13 @@ if (!supportsNativeAllowlist || !fs.existsSync(attachmentPkgPath)) {
         const partialReadHandle = await partialReadRt.ctx.agents.create({ sessionId: 'pr-' + randomUUID(), agentOptions: { provider: 'p', model: 'm' } });
         const partialSearchHandle = await partialSearchRt.ctx.agents.create({ sessionId: 'ps-' + randomUUID(), agentOptions: { provider: 'p', model: 'm' } });
 
-        assert.equal(stdRt.engine.historyToolsAvailableFor(stdHandle.agent), true, 'preset-standard exposes all 3 history tools');
-        assert.equal(ptcRt.engine.historyToolsAvailableFor(ptcHandle.agent), true, 'preset-ptc exposes run_code');
-        assert.equal(chatRt.engine.historyToolsAvailableFor(chatHandle.agent), false, 'preset-chat allowlist hides history tools');
-        assert.equal(partialReadRt.engine.historyToolsAvailableFor(partialReadHandle.agent), false, 'partial allowlist with only history_read -> false');
-        assert.equal(partialSearchRt.engine.historyToolsAvailableFor(partialSearchHandle.agent), false, 'partial allowlist with only history_search -> false');
+        // Real integration checks with @deepseek-ai/dsh-tool-registry-native & disk-backed AttachmentStore
+        assert.equal(stdRt.engine.historyToolsAvailableFor(stdHandle.agent), true, 'real preset-standard exposes all 3 history tools');
+        assert.equal(chatRt.engine.historyToolsAvailableFor(chatHandle.agent), false, 'real preset-chat allowlist hides history tools');
+        assert.equal(partialReadRt.engine.historyToolsAvailableFor(partialReadHandle.agent), false, 'real partial allowlist with only history_read -> false');
+        assert.equal(partialSearchRt.engine.historyToolsAvailableFor(partialSearchHandle.agent), false, 'real partial allowlist with only history_search -> false');
+        // Simulated contract check for PTC run_code exposure
+        assert.equal(ptcRt.engine.historyToolsAvailableFor(ptcHandle.agent), true, 'simulated PTC run_code contract grants history tools access');
         const exposedInChat = chatRt.ctx.tools.getAll(chatHandle.agent).map((t) => t.name);
         assert.deepEqual(exposedInChat.sort(), ['web_fetch', 'web_search']);
 
@@ -831,14 +826,17 @@ if (!supportsNativeAllowlist || !fs.existsSync(attachmentPkgPath)) {
         const stdCpSeq = stdAgent.session.surface.nodes.find((seq) => stdAgent.session.eventAt(seq)?.data?.source?.kind === 'compact-checkpoint');
         assert.ok(JSON.stringify(stdAgent.session.eventAt(stdCpSeq).data.content).includes('history_read('), 'preset-standard checkpoint retains history_read hint');
 
-        // Admit a real file attachment via TestFileAttachmentStore, attach to chat session, then delete host object before compaction
-        const missingBuf = Buffer.from('user secret attachment payload before deletion');
+        // Admit a real file attachment to disk via DiskFileAttachmentStore, verify disk presence, then unlink from host disk before compaction
+        const missingBuf = Buffer.from('user secret attachment payload before disk deletion');
         const fileRef = await chatRt.ctx.attachments.saveFile({
           data: missingBuf,
           mediaType: 'text/plain',
           name: path.join(workDir, 'private-dir', 'uploaded-spec.txt'),
         });
-        fileStoreMap.delete(fileRef.attachmentId);
+        const hostDiskPath = chatRt.ctx.attachments.fileHostPath(fileRef);
+        assert.ok(hostDiskPath && fs.existsSync(hostDiskPath), 'saved host attachment exists on disk before deletion');
+        fs.unlinkSync(hostDiskPath);
+        assert.equal(fs.existsSync(hostDiskPath), false, 'host attachment removed from disk');
 
         const chatAgent = chatHandle.agent;
         chatAgent.followup(createUserMessage({

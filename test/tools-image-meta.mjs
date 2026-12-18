@@ -10,7 +10,9 @@ import { decorateCompactCommand } from '../lib/command-compact.js';
 import { resolveConfig } from '../lib/config.js';
 import { probeDiskLiveness } from '../lib/disk-liveness.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
+import { buildSpanCheckpointWithMetadata } from '../lib/engine/parallel-fold.js';
 import { appendMissingFileNoticeToCheckpointBlocks, combineBatchResults } from '../lib/engine/shared.js';
+import { buildBiliMigrationPlan, detectBiliSession } from '../lib/foreign-fold.js';
 import { CompactionArchive, HISTORY_TOOLS, sanitizeLabelCandidate, spanEntries } from '../lib/history.js';
 import { commitVisibleImageOffload } from '../lib/image-budget.js';
 import { approxTokens, blocksToText, estimateHostHeuristicMessage } from '../lib/meter.js';
@@ -3054,58 +3056,140 @@ await test('issue-84-missing-file-attachments-timing-safety-recovery-and-notices
       assert.equal((await tightTokenEngine.archive.listSpans(sTight.id)).length, 0, 'budget rollback must clean up uncommitted archive');
       assert.ok(sTight.surface.nodes.includes(tightU.seq), 'original session surface untouched after budget rollback');
 
-      // Case C: continuation continuationMaxBytes overflow from missing-file notice throws CONTINUATION_TOO_LARGE & rolls back archive
+      // Case C: continuation continuationMaxBytes overflow from missing-file notice after archive.writeSpan throws CONTINUATION_TOO_LARGE & rolls back archive
       const makeContNotes = (padLen) =>
         `## Goal\nContinue diagnostics.\n\n## State\nVerified evidence remains archived. ${'b'.repeat(padLen)}\n\n## Next\nReview pending results.\n\n## Uncertain\nRuntime verification remains pending.`;
-      const { session: sContCal, u: contCalU, a: contCalA } = makeTightSession('sess-tight-cont-cal', null, 1800);
-      const contCalEngine = makeExactTokenEngine(
-        contCalU.seq,
-        contCalA.seq,
-        6000,
-        {
-          archiveDir: join(root, 'e2e-cont-cal-arch'),
-          continuationEnabled: true,
-          continuationMaxBytes: 16384,
-          continuationMemoryBytes: 4096,
-          maxSummaryTokens: 2048,
-        },
-        makeContNotes(50),
-      );
-      const contCalRes = await contCalEngine._compactRegionCore(
-        contCalU.seq,
-        contCalA.seq,
-        { session: sContCal, runMaintenance: async (fn) => fn(new AbortController().signal) },
-        new AbortController().signal,
-        { manual: true, policy: contCalEngine.config, continuation: true, continuationBudgetTokens: 4096 },
-      );
-      const calContMsgBytes = Buffer.byteLength(JSON.stringify({ role: 'user', content: contCalRes.summary }), 'utf8');
-      const padNeeded = Math.max(50, 50 + (4096 - 80 - calContMsgBytes));
+      const makeContUserSession = (sid, fileRefOrNull) => {
+        const { session: s } = makeOffloadSessionHarness(sid);
+        s.append('turn/start', { turn: 1 });
+        const u1 = s.append(
+          'user/message',
+          {
+            id: randomUUID(),
+            role: 'user',
+            content: [
+              { type: 'text', text: 'Constraint 1: must keep port_7777.' },
+              ...(fileRefOrNull ? [{ type: 'file', attachment: fileRefOrNull }] : []),
+            ],
+            source: { kind: 'user' },
+          },
+          { surfaceOp: 'append' },
+        );
+        s.append(
+          'user/message',
+          {
+            id: randomUUID(),
+            role: 'user',
+            content: [{ type: 'text', text: 'Prior compacted span summary.' }],
+            source: {
+              kind: 'compact-checkpoint',
+              compactionId: 'weave-parent-00',
+              preserved: [],
+              memorySources: [],
+              memoryDecisions: [],
+              childIds: Array.from({ length: 8 }, (_, idx) => `weave-child-${String(idx).padStart(2, '0')}-${'c'.repeat(128)}`),
+            },
+          },
+          { surfaceOp: 'append' },
+        );
+        const a = s.append(
+          'assistant/message',
+          { turn: 1, step: 10, message: { role: 'assistant', content: [{ type: 'text', text: 'Tight payload. ' + 'word '.repeat(3500) }] }, stream: [] },
+          { surfaceOp: 'append' },
+        );
+        s.append('turn/end', { turn: 1, reason: 'completed' });
+        s.append('turn/start', { turn: 2 });
+        s.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Tail.' }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+        s.append('assistant/message', { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] }, stream: [] }, { surfaceOp: 'append' });
+        s.append('turn/end', { turn: 2, reason: 'completed' });
+        return { session: s, u: u1, a };
+      };
 
-      const { session: sCont, u: contU, a: contA } = makeTightSession('sess-tight-cont-bytes', fileARef, 1800);
+      let chosenNotePad = 4200;
+      let calContBytes = 0;
+      let lastCalErr = '';
+      for (let nPad = 4800; nPad <= 6800; nPad += 100) {
+        const { session: sContCal, u: contCalU, a: contCalA } = makeContUserSession(`sess-tight-cont-cal-${nPad}`, null);
+        const contCalEngine = makeExactTokenEngine(
+          contCalU.seq,
+          contCalA.seq,
+          9000,
+          {
+            archiveDir: join(root, `e2e-cont-cal-arch-${nPad}`),
+            continuationEnabled: true,
+            continuationMaxBytes: 8192,
+            continuationMemoryBytes: 8192,
+            maxSummaryTokens: 4096,
+          },
+          makeContNotes(nPad),
+        );
+        try {
+          const contCalRes = await contCalEngine._compactRegionCore(
+            contCalU.seq,
+            contCalA.seq,
+            { session: sContCal, runMaintenance: async (fn) => fn(new AbortController().signal) },
+            new AbortController().signal,
+            { manual: true, policy: contCalEngine.config, continuation: true, continuationBudgetTokens: 8192 },
+          );
+          const b = contCalRes.continuation?.checkpointBytes ?? Buffer.byteLength(blocksToText(contCalRes.summary), 'utf8');
+          if (b >= 8060 && b <= 8160) {
+            chosenNotePad = nPad;
+            calContBytes = b;
+            break;
+          }
+          if (b > calContBytes && b <= 8160) {
+            chosenNotePad = nPad;
+            calContBytes = b;
+          }
+        } catch (err) {
+          lastCalErr = err?.message ?? String(err);
+          break;
+        }
+      }
+      assert.ok(calContBytes >= 8060 && calContBytes <= 8160, `calibrated continuation bytes ${calContBytes} (err=${lastCalErr}) should sit in 8060..8160`);
+
+      const { session: sCont, u: contU, a: contA } = makeContUserSession('sess-tight-cont-bytes', fileARef);
       const contEngine = makeExactTokenEngine(
         contU.seq,
         contA.seq,
-        6000,
+        9000,
         {
           archiveDir: join(root, 'e2e-cont-rollback-arch'),
           continuationEnabled: true,
-          continuationMaxBytes: 4096,
-          continuationMemoryBytes: 4096,
-          maxSummaryTokens: 2048,
+          continuationMaxBytes: 8192,
+          continuationMemoryBytes: 8192,
+          maxSummaryTokens: 4096,
         },
-        makeContNotes(padNeeded),
+        makeContNotes(chosenNotePad),
       );
       const contAgent = { session: sCont, runMaintenance: async (fn) => fn(new AbortController().signal) };
-      await assert.rejects(
-        () => contEngine._compactRegionCore(
+      let contWriteCalls = 0;
+      const origContWriteSpan = contEngine.archive.writeSpan.bind(contEngine.archive);
+      contEngine.archive.writeSpan = async (...args) => {
+        contWriteCalls += 1;
+        return origContWriteSpan(...args);
+      };
+      const contSurfaceBefore = [...sCont.surface.nodes];
+      let contErr = null;
+      let contOkRes = null;
+      try {
+        contOkRes = await contEngine._compactRegionCore(
           contU.seq,
           contA.seq,
           contAgent,
           new AbortController().signal,
-          { manual: true, policy: contEngine.config, continuation: true, continuationBudgetTokens: 4096 },
-        ),
-        (err) => err?.code === 'CONTINUATION_TOO_LARGE',
+          { manual: true, policy: contEngine.config, continuation: true, continuationBudgetTokens: 8192 },
+        );
+      } catch (e) {
+        contErr = e;
+      }
+      assert.equal(
+        contErr?.code,
+        'CONTINUATION_TOO_LARGE',
+        `expected CONTINUATION_TOO_LARGE (calContBytes=${calContBytes}, okBytes=${contOkRes?.continuation?.checkpointBytes}), got ${contErr?.stack ?? contErr}`,
       );
+      assert.ok(contWriteCalls >= 1, `Case C must reach archive.writeSpan before final continuation budget check rejects (err=${contErr?.message})`);
+      assert.deepEqual(sCont.surface.nodes, contSurfaceBefore, 'Case C rollback must leave session surface untouched');
       assert.equal((await contEngine.archive.listSpans(sCont.id)).length, 0, 'continuation maxBytes rollback must clean up uncommitted archive');
 
       // Case D: fixed-clock V3 byte-identity determinism with 0 missing files & strict header schema
@@ -3217,7 +3301,10 @@ await test('issue-84-missing-file-attachments-timing-safety-recovery-and-notices
       assert.equal(maskOut.skippedMissingFilesCount, 1);
       const maskRepSeq = sMask.surface.nodes.find((s) => sMask.eventAt(s)?.type === 'tool/result');
       const maskText = blocksToText(sMask.eventAt(maskRepSeq).data.message.content);
-      assert.ok(maskText.includes('Missing file attachments skipped before archiving'));
+      assert.ok(
+        maskText.includes('Missing file attachments skipped before archiving') ||
+          maskText.includes('[Note: 1 file attachment(s) missing before archiving]'),
+      );
 
       // snip stub warning when missing file in snipped span
       const { session: sSnip } = makeOffloadSessionHarness('sess-snip-missing');
@@ -3321,6 +3408,888 @@ await test('issue-84-missing-file-attachments-timing-safety-recovery-and-notices
       });
       assert.equal(tinyMaskOut, null, 'observation-mask returns null when notice makes masked output larger');
       assert.equal((await tinyArch.listSpans(sMaskTiny.id)).length, 0, 'aborted mask batch cleans up uncommitted archive');
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+await test('issue-84-round3-p1-p2-regressions', async () => {
+  const root = await mkdtemp(join(baseRoot, 'weave-round3-reg-'));
+  try {
+    const fileBytes = Buffer.from('round3 missing host payload content');
+    const fileDigest = createHash('sha256').update(fileBytes).digest('hex');
+    const missingFileRef = {
+      attachmentId: `sha256:${fileDigest}`,
+      mediaType: 'application/pdf',
+      bytes: fileBytes.length,
+      name: 'C:\\Users\\bob\\Desktop\\confidential-spec.pdf',
+    };
+    const missingOnlyAttachments = {
+      async *readFileStream() {
+        throw Object.assign(new Error('missing in host'), { code: 'ATTACHMENT_NOT_FOUND' });
+      },
+    };
+
+    const makeSession = (sid, { cwd, assistantRepeat = 1800, withFile = true, withOpenTurn = true, closeTurn = withOpenTurn } = {}) => {
+      const events = [];
+      const surface = { nodes: [], replaceGeneration: 0 };
+      const session = {
+        id: sid,
+        header: cwd ? { id: sid, cwd } : { id: sid },
+        surface,
+        get seq() { return events.length; },
+        requestHeader: () => (cwd ? { cwd, config: { provider: 'p', model: 'm' } } : { config: { provider: 'p', model: 'm' } }),
+        deriveEventMessage(e) {
+          if (!e) return undefined;
+          if (e.type === 'user/message') return e.data;
+          if (e.type === 'tool/result') return e.data?.message;
+          if (e.type === 'assistant/message' || e.type === 'system/message') return e.data?.message;
+          return undefined;
+        },
+        eventAt: (q) => events[q],
+        snapshotEvents: () => [...events],
+        append(type, data, opts = {}) {
+          const ev = { seq: events.length, type, data };
+          events.push(ev);
+          if (opts?.surfaceOp === 'append') {
+            surface.nodes.push(ev.seq);
+          } else if (opts?.surfaceOp?.op === 'replace') {
+            const i = surface.nodes.indexOf(opts.surfaceOp.startSeq);
+            const j = surface.nodes.indexOf(opts.surfaceOp.endSeq);
+            if (i >= 0 && j >= i) {
+              surface.nodes.splice(i, j - i + 1, ev.seq);
+              surface.replaceGeneration += 1;
+            }
+          }
+          return ev;
+        },
+      };
+      if (withOpenTurn) session.append('turn/start', { turn: 1 });
+      const u = session.append(
+        'user/message',
+        {
+          id: randomUUID(),
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Keep rule R84.' },
+            ...(withFile ? [{ type: 'file', attachment: missingFileRef }] : []),
+          ],
+          source: { kind: 'user' },
+        },
+        { surfaceOp: 'append' },
+      );
+      const a = session.append(
+        'assistant/message',
+        {
+          turn: 1,
+          step: 1,
+          message: { role: 'assistant', content: [{ type: 'text', text: 'Processed. ' + 'detail '.repeat(assistantRepeat) }] },
+          stream: [],
+        },
+        { surfaceOp: 'append' },
+      );
+      if (closeTurn) session.append('turn/end', { turn: 1, reason: 'completed' });
+      return { session, u, a };
+    };
+
+    const makeBaseCtx = (summaryBody, measureFn) => ({
+      logger: { info() {}, warn() {}, error() {} },
+      tokenMeter: {
+        measure: measureFn ?? ((s) => {
+          const nodes = s.surface.nodes.map((seq) => ({ seq, tokens: 600 }));
+          return { surfaceTokens: nodes.length * 600, totalTokens: nodes.length * 600, nodes };
+        }),
+      },
+      llm: {
+        resolveModelInfo: async () => ({ contextWindow: 40000, defaultMaxTokens: 2048 }),
+        async *stream() {
+          yield { type: 'text-delta', index: 0, text: summaryBody };
+          yield { type: 'finish', kind: 'stop', usage: { inputTokens: 80, outputTokens: 40 } };
+        },
+      },
+      sessions: { flush: async () => {} },
+      on() {},
+      provide() {},
+    });
+
+    const baseContSummary = '## Goal\nContinue task.\n\n## State\nSnipped or masked prior steps are archived.\n\n## Next\nContinue execution.\n\n## Uncertain\nNone.';
+    const baseV2Summary = EN_V2_SECTION_TITLES.map(
+      (t, i) => `## ${i + 1}. ${t}\n${i === 3 ? '[filled by engine]' : i === 2 ? 'Handled confidential-spec.pdf.' : 'Keep rule R84.'}`,
+    ).join('\n\n');
+
+    // 1. P1-1: session-memory reuse propagates applyLocalBudget to _compactSpan / fitCheckpointWithMissingFiles
+    {
+      const { session, u, a } = makeSession('sess-sm-local-budget');
+      session.append('turn/start', { turn: 2 });
+      session.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Tail turn.' }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+      session.append('assistant/message', { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] }, stream: [] }, { surfaceOp: 'append' });
+      session.append('turn/end', { turn: 2, reason: 'completed' });
+      session.append('turn/start', { turn: 3 });
+
+      const smCfg = resolveConfig({
+        archiveDir: join(root, 'arch-sm'),
+        storageDir: join(root, 'state-sm'),
+        archiveEnabled: true,
+        language: 'en',
+        preserveRecentMessages: 0,
+        preserveRecentUserTokens: 0,
+        maxSummaryTokens: 2048,
+        headroomTokens: 512,
+        auditEnabled: false,
+        offloadImages: false,
+        observationMaskingEnabled: false,
+        snipEnabled: false,
+        proactiveEnabled: false,
+        continuationEnabled: false,
+        sessionMemoryMode: 'jit',
+        summarizationProvider: 'p',
+        summarizationModel: 'm',
+      }).config;
+      const smEngine = new WeaveCompactionEngine(makeBaseCtx(baseV2Summary), smCfg);
+      smEngine.historyToolsAvailable = false;
+      smEngine.archive.attachments = missingOnlyAttachments;
+
+      const longBody = EN_V2_SECTION_TITLES.map(
+        (t, i) => `## ${i + 1}. ${t}\n${i === 3 ? '[filled by engine]' : i === 2 ? 'Summary item ' + 'w '.repeat(350) : 'Keep rule R84.'}`,
+      ).join('\n\n');
+      const rawBlocks = [{ type: 'text', text: longBody }];
+      const baseBlocks = buildSpanCheckpointWithMetadata(smEngine, {
+        session,
+        shadowedSeqs: [u.seq, a.seq],
+        policy: smCfg,
+        compactionId: 'cmp-sm-probe',
+        summaryBlocks: rawBlocks,
+        summaryText: longBody,
+        preserved: [{ seq: u.seq, role: 'user', text: 'Keep rule R84.' }],
+        workReport: null,
+        progress: { facts: [], scope: 'span' },
+        shadowedTokenCount: 2000,
+        shadowedCanonicalBytes: 999999,
+      });
+      const baseTokens = smEngine._estimateCheckpointTokens(baseBlocks);
+      const fullTokens = smEngine._estimateCheckpointTokens(appendMissingFileNoticeToCheckpointBlocks(baseBlocks, [missingFileRef], { compact: false }));
+      const compactTokens = smEngine._estimateCheckpointTokens(appendMissingFileNoticeToCheckpointBlocks(baseBlocks, [missingFileRef], { compact: true }));
+      assert.ok(fullTokens > compactTokens && baseTokens <= compactTokens);
+      const tightLocalBudget = Math.floor((compactTokens + fullTokens) / 2);
+      assert.ok(compactTokens <= tightLocalBudget && fullTokens > tightLocalBudget);
+
+      smEngine.sessionMemory = {
+        cancel() {},
+        matchForSpan: () => ({
+          mode: 'exact',
+          coveredSeqs: [u.seq, a.seq],
+          coveredThroughSeq: a.seq,
+          memory: {
+            rawText: longBody,
+            language: 'en',
+          },
+        }),
+      };
+      smEngine._awaitOrCancelSessionMemory = async () => {};
+      const smAgent = { session, runMaintenance: async (fn) => fn(new AbortController().signal) };
+      const smRes = await smEngine._compactRegionCore(u.seq, a.seq, smAgent, new AbortController().signal, {
+        manual: false,
+        policy: smCfg,
+        singleSpanAutoBudget: {
+          expectedStart: u.seq,
+          expectedEnd: a.seq,
+          localCheckpointBudgetTokens: tightLocalBudget,
+        },
+      });
+      const smCpText = blocksToText(smRes.summary);
+      assert.ok(
+        smCpText.includes('1 historical file attachment(s) were missing from host storage before compaction and could not be archived.'),
+        'session-memory reuse must degrade to compact missing notice within localCheckpointBudgetTokens',
+      );
+      assert.ok(smEngine._estimateCheckpointTokens(smRes.summary) <= tightLocalBudget);
+    }
+
+    // 2. P1-2 & P2-6: adoptBiliFoldSpan enforces token ceiling + chat omits bare history_search/history_read
+    {
+      const makeFoldSession = (sid) => {
+        let seq = 0;
+        const events = [];
+        const surface = { nodes: [], replaceGeneration: 0 };
+        const session = {
+          id: sid,
+          header: { id: sid },
+          surface,
+          get seq() { return events.length; },
+          eventAt: (q) => events[q - 1],
+          snapshotEvents: () => [...events],
+          deriveEventMessage(e) {
+            if (!e) return undefined;
+            if (e.type === 'user/message') return e.data;
+            if (e.type === 'assistant/message') return e.data?.message;
+            if (e.type === 'custom/context_fold') return { role: 'user', content: [{ type: 'text', text: e.data?.summary ?? '' }], source: { kind: 'custom', customType: 'context_fold' } };
+            return undefined;
+          },
+          append(type, data, opts = {}) {
+            const ev = { seq: ++seq, type, data };
+            events.push(ev);
+            if (opts?.surfaceOp === 'append') surface.nodes.push(ev.seq);
+            else if (opts?.surfaceOp?.op === 'replace') {
+              const i = surface.nodes.indexOf(opts.surfaceOp.startSeq);
+              const j = surface.nodes.indexOf(opts.surfaceOp.endSeq);
+              if (i >= 0 && j >= i) {
+                surface.nodes.splice(i, j - i + 1, ev.seq);
+                surface.replaceGeneration += 1;
+              }
+            }
+            return ev;
+          },
+        };
+        const f = session.append(
+          'user/message',
+          {
+            id: randomUUID(),
+            role: 'user',
+            content: [
+              { type: 'text', text: 'Preamble\n\n<compacted-summary>' },
+              { type: 'text', text: '<bili-snapshot v1 conv="conv-abc" seq="1" blocks="b1+b2" />\n\nExternal fold notes preserving port=8080.' },
+              { type: 'text', text: '</compacted-summary>' },
+            ],
+            source: { kind: 'compact-checkpoint', compactionId: 'bili-1' },
+          },
+          { surfaceOp: 'append' },
+        );
+        const u = session.append(
+          'user/message',
+          { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Follow up after fold.' }, { type: 'file', attachment: missingFileRef }], source: { kind: 'user' } },
+          { surfaceOp: 'append' },
+        );
+        const a = session.append(
+          'assistant/message',
+          { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Acknowledged. ' + 'detail '.repeat(1400) }] }, stream: [] },
+          { surfaceOp: 'append' },
+        );
+        return { session, f, u, a };
+      };
+
+      const { session: sChatFold } = makeFoldSession('sess-fold-chat');
+      const detChat = detectBiliSession(sChatFold);
+      const chatPlan = buildBiliMigrationPlan(sChatFold, detChat, { historyToolsAvailable: false });
+      assert.ok(!chatPlan.normalizedSummaryText.includes('history_search'));
+      assert.ok(!chatPlan.normalizedSummaryText.includes('history_read'));
+      assert.ok(chatPlan.normalizedSummaryText.includes('External fold notes preserving port=8080.'));
+
+      const adoptCfg = resolveConfig({ archiveDir: join(root, 'arch-adopt'), storageDir: join(root, 'state-adopt'), archiveEnabled: false, language: 'en', sessionMemoryMode: 'off' }).config;
+      const makeAdoptEngine = (tokenTotal) => {
+        const eng = new WeaveCompactionEngine(
+          makeBaseCtx(baseV2Summary, (s) => ({
+            surfaceTokens: tokenTotal,
+            totalTokens: tokenTotal,
+            nodes: s.surface.nodes.map((seq, i) => ({ seq, tokens: i === 0 ? Math.max(1, tokenTotal - (s.surface.nodes.length - 1)) : 1 })),
+          })),
+          adoptCfg,
+        );
+        eng.historyToolsAvailable = false;
+        return eng;
+      };
+      const backupStub = { backupId: 'bk-1', backupPath: join(root, 'bk') };
+
+      const { session: sAdoptCal } = makeFoldSession('sess-fold-cal');
+      const calAdoptPlan = buildBiliMigrationPlan(sAdoptCal, detectBiliSession(sAdoptCal), { historyToolsAvailable: false });
+      calAdoptPlan.surfaceRangeSeqs = [...sAdoptCal.surface.nodes];
+      calAdoptPlan.startSeq = calAdoptPlan.surfaceRangeSeqs[0];
+      calAdoptPlan.endSeq = calAdoptPlan.surfaceRangeSeqs.at(-1);
+      const calAdoptEngine = makeAdoptEngine(5000);
+      await calAdoptEngine._measure(sAdoptCal);
+      const calAdoptRes = await calAdoptEngine._adoptBiliFoldSpan(sAdoptCal, { session: sAdoptCal }, calAdoptPlan, backupStub, new AbortController().signal, {
+        missingFileAttachments: [],
+      });
+      const calAdoptCpTokens = calAdoptEngine._estimateCheckpointTokens(sAdoptCal.eventAt(calAdoptRes.replacementSeq).data.content);
+      const longFoldMissingRef = {
+        ...missingFileRef,
+        name: `C:\\Users\\bob\\Desktop\\${'very-long-confidential-fold-spec-'.repeat(3)}.pdf`,
+      };
+
+      const longFoldMissingRef2 = {
+        ...missingFileRef,
+        attachmentId: `sha256:${'e'.repeat(64)}`,
+        name: `C:\\Users\\bob\\Desktop\\${'second-confidential-fold-spec-'.repeat(3)}.pdf`,
+      };
+
+      const { session: sAdoptFit } = makeFoldSession('sess-fold-fit');
+      const fitDet = detectBiliSession(sAdoptFit);
+      const fitPlan = buildBiliMigrationPlan(sAdoptFit, fitDet, { historyToolsAvailable: false });
+      fitPlan.surfaceRangeSeqs = [...sAdoptFit.surface.nodes];
+      fitPlan.startSeq = fitPlan.surfaceRangeSeqs[0];
+      fitPlan.endSeq = fitPlan.surfaceRangeSeqs.at(-1);
+      const fitAdoptEngine = makeAdoptEngine(calAdoptCpTokens + 55);
+      await fitAdoptEngine._measure(sAdoptFit);
+      const fitRes = await fitAdoptEngine._adoptBiliFoldSpan(sAdoptFit, { session: sAdoptFit }, fitPlan, backupStub, new AbortController().signal, {
+        missingFileAttachments: [longFoldMissingRef, longFoldMissingRef2],
+      });
+      assert.ok(fitRes.shadowedTokenCount > 0);
+      const adoptedEv = sAdoptFit.eventAt(fitRes.replacementSeq);
+      const adoptedText = blocksToText(adoptedEv.data.content);
+      assert.ok(!adoptedText.includes('history_read'), 'adopt checkpoint with historyToolsAvailable=false must omit history_read');
+      assert.ok(!adoptedText.includes('history_search'), 'adopt checkpoint with historyToolsAvailable=false must omit history_search');
+      assert.ok(adoptedText.includes('2 historical file attachment(s) were missing'), `tight token ceiling degrades adopt missing notice to compact form, got: ${adoptedText}`);
+
+      const { session: sAdoptFail } = makeFoldSession('sess-fold-fail');
+      const failDet = detectBiliSession(sAdoptFail);
+      const failPlan = buildBiliMigrationPlan(sAdoptFail, failDet, { historyToolsAvailable: false });
+      failPlan.surfaceRangeSeqs = [...sAdoptFail.surface.nodes];
+      failPlan.startSeq = failPlan.surfaceRangeSeqs[0];
+      failPlan.endSeq = failPlan.surfaceRangeSeqs.at(-1);
+      const failAdoptEngine = makeAdoptEngine(calAdoptCpTokens + 15);
+      await failAdoptEngine._measure(sAdoptFail);
+      await assert.rejects(
+        () => failAdoptEngine._adoptBiliFoldSpan(sAdoptFail, { session: sAdoptFail }, failPlan, backupStub, new AbortController().signal, {
+          missingFileAttachments: [missingFileRef],
+        }),
+        (err) => err?.code === 'SUMMARY_NOT_SMALLER',
+      );
+    }
+
+    // 3. P2-3: buildSpanCheckpoint skipReinject/skipDiskLiveness saves tight span & continuation trims active-workspace-files tail
+    {
+      const wsDir = join(root, 'ws-reinject');
+      await mkdir(wsDir, { recursive: true });
+      const activeFile = join(wsDir, 'notes.txt');
+      await writeFile(activeFile, 'workspace active line\n'.repeat(60), 'utf8');
+
+      const reinjectSummary = EN_V2_SECTION_TITLES.map(
+        (t, i) => `## ${i + 1}. ${t}\n${i === 3 ? '[filled by engine]' : i === 2 ? `Edited ${activeFile} cleanly.` : 'Keep rule R84.'}`,
+      ).join('\n\n');
+      const { session: sTrim, u: tU, a: tA } = makeSession('sess-trim-reinject', { cwd: wsDir, assistantRepeat: 2000, withOpenTurn: true, closeTurn: false });
+      sTrim.append('assistant/message', {
+        turn: 1,
+        step: 2,
+        message: { role: 'assistant', content: [{ type: 'tool-call', id: 'tc-ws-trim', name: 'write_file', arguments: JSON.stringify({ file_path: activeFile }) }] },
+        stream: [],
+      }, { surfaceOp: 'append' });
+      sTrim.append('tool/result', {
+        turn: 1,
+        step: 2,
+        message: { role: 'toolResult', toolCallId: 'tc-ws-trim', content: [{ type: 'text', text: `wrote ${activeFile}` }], source: { kind: 'tool-result', callId: 'tc-ws-trim' } },
+      }, { surfaceOp: 'append' });
+      sTrim.append('turn/end', { turn: 1, reason: 'completed' });
+      sTrim.append('turn/start', { turn: 2 });
+      sTrim.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Tail.' }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+      sTrim.append('assistant/message', { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] }, stream: [] }, { surfaceOp: 'append' });
+      sTrim.append('turn/end', { turn: 2, reason: 'completed' });
+
+      const trimCfg = resolveConfig({
+        archiveDir: join(root, 'arch-trim'),
+        storageDir: join(root, 'state-trim'),
+        archiveEnabled: true,
+        language: 'en',
+        preserveRecentMessages: 0,
+        preserveRecentUserTokens: 0,
+        maxSummaryTokens: 1024,
+        headroomTokens: 512,
+        auditEnabled: false,
+        offloadImages: false,
+        observationMaskingEnabled: false,
+        snipEnabled: false,
+        proactiveEnabled: false,
+        continuationEnabled: false,
+        postCompactReinjectEnabled: true,
+        sessionMemoryMode: 'off',
+        summarizationProvider: 'p',
+        summarizationModel: 'm',
+      }).config;
+
+      const probeEngine = new WeaveCompactionEngine(makeBaseCtx(reinjectSummary), trimCfg);
+      probeEngine.historyToolsAvailable = false;
+      const withReinjectBlocks = buildSpanCheckpointWithMetadata(probeEngine, {
+        session: sTrim,
+        shadowedSeqs: [tU.seq, tA.seq],
+        policy: trimCfg,
+        compactionId: 'cmp-reinject-1',
+        summaryBlocks: [{ type: 'text', text: reinjectSummary }],
+        summaryText: reinjectSummary,
+        preserved: [{ seq: tU.seq, role: 'user', text: 'Keep rule R84.' }],
+        workReport: null,
+        progress: { facts: [], scope: 'span' },
+        archivedFiles: [activeFile],
+        shadowedTokenCount: 5000,
+        shadowedCanonicalBytes: 999999,
+      });
+      const withoutReinjectBlocks = buildSpanCheckpointWithMetadata(probeEngine, {
+        session: sTrim,
+        shadowedSeqs: [tU.seq, tA.seq],
+        policy: trimCfg,
+        compactionId: 'cmp-reinject-2',
+        summaryBlocks: [{ type: 'text', text: reinjectSummary }],
+        summaryText: reinjectSummary,
+        preserved: [{ seq: tU.seq, role: 'user', text: 'Keep rule R84.' }],
+        workReport: null,
+        progress: { facts: [], scope: 'span' },
+        archivedFiles: [activeFile],
+        shadowedTokenCount: 5000,
+        shadowedCanonicalBytes: 999999,
+        skipReinject: true,
+        skipDiskLiveness: true,
+      });
+      const withReinjectWithCompact = probeEngine._estimateCheckpointTokens(
+        appendMissingFileNoticeToCheckpointBlocks(withReinjectBlocks, [missingFileRef], { compact: true }),
+      );
+      const withoutReinjectWithFull = probeEngine._estimateCheckpointTokens(
+        appendMissingFileNoticeToCheckpointBlocks(withoutReinjectBlocks, [missingFileRef], { compact: false }),
+      );
+      assert.ok(withReinjectWithCompact > withoutReinjectWithFull, 'dropping optional reinject tail saves tokens');
+      const targetMidTokens = Math.floor((withoutReinjectWithFull + withReinjectWithCompact) / 2);
+
+      const trimEngine = new WeaveCompactionEngine(
+        makeBaseCtx(reinjectSummary, (s) => ({
+          surfaceTokens: s.surface.nodes.length * 600,
+          totalTokens: s.surface.nodes.length * 600,
+          nodes: s.surface.nodes.map((seq, idx) => ({
+            seq,
+            tokens: idx === s.surface.nodes.length - 1 ? 600 : seq === tU.seq ? 10 : seq === tA.seq ? Math.max(10, targetMidTokens - 25) : 5,
+          })),
+        })),
+        trimCfg,
+      );
+      trimEngine.historyToolsAvailable = false;
+      trimEngine.archive.attachments = missingOnlyAttachments;
+      const trimRes = await trimEngine.compactNow({ session: sTrim, runMaintenance: async (fn) => fn(new AbortController().signal) }, new AbortController().signal, 'cmd-trim');
+      const trimmedText = blocksToText(trimRes.summary);
+      assert.ok(trimmedText.includes('<missing-file-attachments>'), 'trimmed span keeps missing file notice');
+      assert.ok(!trimmedText.includes('<active-workspace-files'), 'buildSpanCheckpoint drops active-workspace-files via skipReinject to save span');
+
+      const makeContReinjectSess = (sid, withMissingFile) => {
+        const { session: s, u } = makeSession(sid, { cwd: wsDir, assistantRepeat: 2500, withFile: withMissingFile, withOpenTurn: true, closeTurn: false });
+        s.append('assistant/message', {
+          turn: 1,
+          step: 2,
+          message: { role: 'assistant', content: [{ type: 'tool-call', id: 'tc-ws-cont', name: 'write_file', arguments: JSON.stringify({ file_path: activeFile }) }] },
+          stream: [],
+        }, { surfaceOp: 'append' });
+        s.append('tool/result', {
+          turn: 1,
+          step: 2,
+          message: { role: 'toolResult', toolCallId: 'tc-ws-cont', content: [{ type: 'text', text: `wrote ${activeFile}` }], source: { kind: 'tool-result', callId: 'tc-ws-cont' } },
+        }, { surfaceOp: 'append' });
+        const aEnd = s.append('assistant/message', { turn: 1, step: 3, message: { role: 'assistant', content: [{ type: 'text', text: 'Done phase 1.' }] }, stream: [] }, { surfaceOp: 'append' });
+        s.append('turn/end', { turn: 1, reason: 'completed' });
+        s.append('turn/start', { turn: 2 });
+        s.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Tail.' }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+        s.append('assistant/message', { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] }, stream: [] }, { surfaceOp: 'append' });
+        s.append('turn/end', { turn: 2, reason: 'completed' });
+        return { session: s, u, aEnd };
+      };
+      const makeContCalBody = (padLen) =>
+        `## Goal\nEdit ${activeFile}.\n\n## State\nKept verified note in ${activeFile}. ${'k'.repeat(padLen)}\n\n## Next\nContinue.\n\n## Uncertain\nNone.`;
+      let ctChosenPad = 5600;
+      let ctCalBytes = 0;
+      for (let nPad = 4000; nPad <= 5600; nPad += 100) {
+        const contTrimCalEngine = new WeaveCompactionEngine(makeBaseCtx(makeContCalBody(nPad)), resolveConfig({
+          ...trimCfg,
+          archiveDir: join(root, `arch-cont-trim-cal-${nPad}`),
+          storageDir: join(root, `state-cont-trim-cal-${nPad}`),
+          continuationEnabled: true,
+          continuationMaxBytes: 8192,
+          continuationMemoryBytes: 8192,
+          maxSummaryTokens: 4096,
+        }).config);
+        contTrimCalEngine.historyToolsAvailable = true;
+        const { session: sCtCal, u: ctu0, aEnd: cta0 } = makeContReinjectSess(`sess-cont-trim-cal-${nPad}`, false);
+        try {
+          const ctCalRes = await contTrimCalEngine._compactRegionCore(
+            ctu0.seq,
+            cta0.seq,
+            { session: sCtCal, runMaintenance: async (fn) => fn(new AbortController().signal) },
+            new AbortController().signal,
+            { manual: true, policy: contTrimCalEngine.config, continuation: true, continuationBudgetTokens: 8192 },
+          );
+          const b = ctCalRes.continuation?.checkpointBytes ?? Buffer.byteLength(blocksToText(ctCalRes.summary), 'utf8');
+          if (blocksToText(ctCalRes.summary).includes('<active-workspace-files') && b >= 8060 && b <= 8160) {
+            ctChosenPad = nPad;
+            ctCalBytes = b;
+            break;
+          }
+          if (blocksToText(ctCalRes.summary).includes('<active-workspace-files') && b > ctCalBytes && b <= 8160) {
+            ctChosenPad = nPad;
+            ctCalBytes = b;
+          }
+        } catch {
+          break;
+        }
+      }
+      assert.ok(ctCalBytes >= 8060 && ctCalBytes <= 8160, `calibrated reinject continuation bytes ${ctCalBytes} should sit in 8060..8160`);
+
+      const { session: sContTrim, u: ctU, aEnd: ctA } = makeContReinjectSess('sess-cont-trim-reinject', true);
+      const contTrimEngine = new WeaveCompactionEngine(makeBaseCtx(makeContCalBody(ctChosenPad)), resolveConfig({
+        ...trimCfg,
+        archiveDir: join(root, 'arch-cont-trim'),
+        storageDir: join(root, 'state-cont-trim'),
+        continuationEnabled: true,
+        continuationMaxBytes: 8192,
+        continuationMemoryBytes: 8192,
+        maxSummaryTokens: 4096,
+      }).config);
+      contTrimEngine.historyToolsAvailable = true;
+      contTrimEngine.archive.attachments = missingOnlyAttachments;
+      const ctRes = await contTrimEngine._compactRegionCore(
+        ctU.seq,
+        ctA.seq,
+        { session: sContTrim, runMaintenance: async (fn) => fn(new AbortController().signal) },
+        new AbortController().signal,
+        { manual: true, policy: contTrimEngine.config, continuation: true, continuationBudgetTokens: 8192 },
+      );
+      const ctText = blocksToText(ctRes.summary);
+      assert.ok(ctText.includes('<missing-file-attachments>'), 'continuation preserves missing file notice after trimming reinject tail');
+      assert.ok(!ctText.includes('<active-workspace-files'), 'continuation drops optional reinject tail via rebuildWithoutOptionalTails');
+      assert.ok((ctRes.continuation?.checkpointBytes ?? Buffer.byteLength(ctText, 'utf8')) <= 8192);
+    }
+
+    // 4. P2-4: real planSnip -> commitSnip persists source.missingFileAttachments -> follow-up /compact --all inherits & dedupes
+    {
+      const snipArch = new CompactionArchive({ root: join(root, 'arch-snip-e2e') });
+      snipArch.attachments = missingOnlyAttachments;
+      const events = [];
+      const surface = { nodes: [], replaceGeneration: 0 };
+      const sSnipAll = {
+        id: 'sess-snip-to-all',
+        surface,
+        get seq() { return events.length; },
+        eventAt: (q) => events[q],
+        snapshotEvents: () => [...events],
+        deriveEventMessage: (e) => (e?.type === 'user/message' ? e.data : e?.type === 'tool/result' ? e.data?.message : e?.data?.message),
+        append(type, data, opts = {}) {
+          const ev = { seq: events.length, type, data };
+          events.push(ev);
+          if (opts?.surfaceOp === 'append') surface.nodes.push(ev.seq);
+          else if (opts?.surfaceOp?.op === 'replace') {
+            const i = surface.nodes.indexOf(opts.surfaceOp.startSeq);
+            const j = surface.nodes.indexOf(opts.surfaceOp.endSeq);
+            if (i >= 0 && j >= i) {
+              surface.nodes.splice(i, j - i + 1, ev.seq);
+              surface.replaceGeneration += 1;
+            }
+          }
+          return ev;
+        },
+      };
+      sSnipAll.append('turn/start', { turn: 1 });
+      sSnipAll.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Run bash.' }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+      sSnipAll.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'tc-s1', name: 'bash', arguments: '{}' }] }, stream: [] }, { surfaceOp: 'append' });
+      sSnipAll.append('tool/result', {
+        turn: 1,
+        step: 1,
+        message: { role: 'toolResult', toolCallId: 'tc-s1', content: [{ type: 'text', text: 'out '.repeat(900) }, { type: 'file', attachment: missingFileRef }], source: { kind: 'tool-result', callId: 'tc-s1' } },
+      }, { surfaceOp: 'append' });
+      sSnipAll.append('assistant/message', { turn: 1, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'Done step 1. ' + 'tail '.repeat(600) }] }, stream: [] }, { surfaceOp: 'append' });
+      sSnipAll.append('turn/end', { turn: 1, reason: 'completed' });
+      sSnipAll.append('turn/start', { turn: 2 });
+      sSnipAll.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Turn 2.' }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+      sSnipAll.append('assistant/message', { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Turn 2 done. ' + 'work '.repeat(1200) }] }, stream: [] }, { surfaceOp: 'append' });
+      sSnipAll.append('turn/end', { turn: 2, reason: 'completed' });
+      sSnipAll.append('turn/start', { turn: 3 });
+
+      const snipPlan = planSnip(
+        sSnipAll,
+        {
+          totalTokens: 5000,
+          nodes: sSnipAll.surface.nodes.map((q) => ({ seq: q, tokens: 800 })),
+        },
+        { keepRecentTurns: 1, keepRecentTokens: 100, minSavingsTokens: 100, compactionIdPrefix: 'cmp-snip-plan' },
+      );
+      assert.ok(snipPlan && snipPlan.spans.length >= 1, 'planSnip selects span with missing file');
+      const snipCommitted = await commitSnip({ session: sSnipAll, plan: snipPlan, archive: snipArch });
+      assert.equal(snipCommitted.skippedMissingFilesCount, 1);
+      const stubSeq = snipCommitted.stubSeqs[0];
+      assert.equal(sSnipAll.eventAt(stubSeq).data.source.missingFileAttachments.length, 1);
+      sSnipAll.append('turn/end', { turn: 3, reason: 'completed' });
+
+      const followAllEngine = new WeaveCompactionEngine(makeBaseCtx(baseContSummary), resolveConfig({
+        archiveDir: join(root, 'arch-snip-e2e'),
+        storageDir: join(root, 'state-snip-e2e'),
+        archiveEnabled: true,
+        continuationEnabled: false,
+        language: 'en',
+        preserveRecentMessages: 0,
+        preserveRecentUserTokens: 0,
+        maxSummaryTokens: 512,
+        auditEnabled: false,
+        offloadImages: false,
+        sessionMemoryMode: 'off',
+        summarizationProvider: 'p',
+        summarizationModel: 'm',
+      }).config);
+      followAllEngine.historyToolsAvailable = true;
+      followAllEngine.archive.attachments = missingOnlyAttachments;
+      const allRes = await followAllEngine.compactNow({ session: sSnipAll, runMaintenance: async (fn) => fn(new AbortController().signal) }, new AbortController().signal, 'cmd-snip-all', '--all');
+      assert.equal(allRes.skippedMissingFilesCount, 1, '/compact --all inherits missing file metadata from snipped checkpoint');
+      assert.ok(blocksToText(allRes.summary).includes('<missing-file-attachments>'));
+    }
+
+    // 5. P2-8: planObservationMask -> commitObservationMask 550B/600B cap & follow-up full compaction
+    {
+      const { session: sObsOver } = makeSession('sess-obs-over', { withFile: false, closeTurn: false });
+      const tcO = sObsOver.append('tool/call', { callId: 'c-o1', name: 'bash', arguments: '{}' });
+      const trO = sObsOver.append('tool/result', {
+        turn: 1,
+        step: 1,
+        message: { role: 'toolResult', toolCallId: 'c-o1', content: [{ type: 'text', text: 'line '.repeat(1200) }, { type: 'file', attachment: missingFileRef }], source: { kind: 'tool-result', callId: 'c-o1' } },
+      }, { surfaceOp: 'append', sourceEventSeqs: [tcO.seq] });
+      const overPlan = planObservationMask(
+        sObsOver,
+        { nodes: sObsOver.surface.nodes.map((q) => ({ seq: q, tokens: 1200 })) },
+        10,
+        { compactionId: 'cmp-obs-over', thresholdChars: 1000, headChars: 260, tailChars: 260, onlySeqs: new Set([trO.seq]) },
+      );
+      assert.ok(overPlan && overPlan.targets.length === 1);
+      const overArch = new CompactionArchive({ root: join(root, 'arch-obs-over') });
+      overArch.attachments = missingOnlyAttachments;
+      const overRes = await commitObservationMask({ session: sObsOver, plan: overPlan, archive: overArch });
+      assert.equal(overRes, null, 'observation-mask skips entry exceeding 550B/600B missing-file cap & cleans archive');
+      assert.equal((await overArch.listSpans(sObsOver.id)).length, 0);
+
+      const { session: sObsOk } = makeSession('sess-obs-ok', { withFile: false, closeTurn: false });
+      const tcK = sObsOk.append('assistant/message', {
+        turn: 1,
+        step: 2,
+        message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c-o2', name: 'bash', arguments: '{}' }] },
+        stream: [],
+      }, { surfaceOp: 'append' });
+      const trK = sObsOk.append('tool/result', {
+        turn: 1,
+        step: 1,
+        message: { role: 'toolResult', toolCallId: 'c-o2', content: [{ type: 'text', text: 'line '.repeat(1200) }, { type: 'file', attachment: missingFileRef }], source: { kind: 'tool-result', callId: 'c-o2' } },
+      }, { surfaceOp: 'append', sourceEventSeqs: [tcK.seq] });
+      const okPlan = planObservationMask(
+        sObsOk,
+        { nodes: sObsOk.surface.nodes.map((q) => ({ seq: q, tokens: 1200 })) },
+        10,
+        { compactionId: 'cmp-obs-ok', thresholdChars: 1000, headChars: 20, tailChars: 20, onlySeqs: new Set([trK.seq]) },
+      );
+      okPlan.targets[0].nextContent = [{ type: 'text', text: '[ok-mask ' + 'm'.repeat(120) + ']' }, { type: 'file', attachment: missingFileRef }];
+      const okArch = new CompactionArchive({ root: join(root, 'arch-obs-ok') });
+      okArch.attachments = missingOnlyAttachments;
+      const okMaskRes = await commitObservationMask({ session: sObsOk, plan: okPlan, archive: okArch });
+      assert.ok(okMaskRes && okMaskRes.skippedMissingFilesCount === 1);
+      const maskedTr = sObsOk.eventAt(sObsOk.surface.nodes.find((q) => sObsOk.eventAt(q)?.type === 'tool/result'));
+      assert.ok(blocksToText(maskedTr.data.message.content).includes('[Note: 1 file attachment(s) missing before archiving]'));
+
+      sObsOk.append('turn/end', { turn: 1, reason: 'completed' });
+      const okEngine = new WeaveCompactionEngine(makeBaseCtx(baseContSummary), resolveConfig({
+        archiveDir: join(root, 'arch-obs-ok'),
+        storageDir: join(root, 'state-obs-ok'),
+        archiveEnabled: true,
+        continuationEnabled: false,
+        language: 'en',
+        preserveRecentMessages: 0,
+        preserveRecentUserTokens: 0,
+        maxSummaryTokens: 512,
+        auditEnabled: false,
+        offloadImages: false,
+        sessionMemoryMode: 'off',
+        summarizationProvider: 'p',
+        summarizationModel: 'm',
+      }).config);
+      okEngine.historyToolsAvailable = true;
+      okEngine.archive.attachments = missingOnlyAttachments;
+      const fullAfterMask = await okEngine.compactNow({ session: sObsOk, runMaintenance: async (fn) => fn(new AbortController().signal) }, new AbortController().signal, 'cmd-obs-all', '--all');
+      assert.equal(fullAfterMask.skippedMissingFilesCount, 1);
+      assert.ok(blocksToText(fullAfterMask.summary).includes('<missing-file-attachments>'));
+    }
+
+    // 6. P2-5: /compact resume error path still reports partialCommit missing files
+    {
+      const resumeErrCmd = decorateCompactCommand(
+        { name: 'compact', handler: async () => ({ kind: 'success', text: 'host' }) },
+        {
+          resumeCompactionFor: async () => {
+            throw Object.assign(new Error('partial resume interrupt'), {
+              code: 'commit',
+              partialCommit: true,
+              committedChunks: 1,
+              skippedMissingFilesCount: 2,
+            });
+          },
+        },
+      );
+      const resErrOut = await resumeErrCmd.handler({ agent: { session: { id: 's-res-err' } }, commandId: 'cmd-re', rawArgs: 'resume', signal: new AbortController().signal });
+      assert.equal(resErrOut.kind, 'error');
+      assert.ok(resErrOut.text.includes('已跳过 2 个宿主存储中已缺失的历史文件附件（已在检查点提醒 AI 原文件丢失）'));
+    }
+
+    // 7. P2-7: proxy-raw-rolling migration preserves missing file counts (both normal & unshrinkable tail)
+    {
+      const rawLogs = new Map();
+      const makeRawBiliSess = async (sid) => {
+        const events = [];
+        const surface = { nodes: [], replaceGeneration: 0 };
+        const lp = join(root, `${sid}.jsonl`);
+        await writeFile(lp, JSON.stringify({ id: sid }) + '\n', 'utf8');
+        rawLogs.set(sid, lp);
+        const session = {
+          id: sid,
+          header: { id: sid },
+          location: { kind: 'jsonl', path: lp },
+          surface,
+          get seq() { return events.length; },
+          eventAt: (q) => events[q],
+          snapshotEvents: () => [...events],
+          deriveEventMessage(e) {
+            if (!e) return undefined;
+            if (e.type === 'user/message') return e.data;
+            if (e.type === 'assistant/message' || e.type === 'system/message') return e.data?.message;
+            if (e.type === 'tool/result') return e.data?.message;
+            return undefined;
+          },
+          append(type, data, opts = {}) {
+            const ev = { seq: events.length, type, data };
+            events.push(ev);
+            if (opts?.surfaceOp === 'append') surface.nodes.push(ev.seq);
+            else if (opts?.surfaceOp?.op === 'replace') {
+              const i = surface.nodes.indexOf(opts.surfaceOp.startSeq);
+              const j = surface.nodes.indexOf(opts.surfaceOp.endSeq);
+              if (i >= 0 && j >= i) {
+                surface.nodes.splice(i, j - i + 1, ev.seq);
+                surface.replaceGeneration += 1;
+              }
+            }
+            return ev;
+          },
+        };
+        session.append('system/message', { turn: 0, step: 1, message: { role: 'system', content: [{ type: 'text', text: 'System.' }] } }, { surfaceOp: 'append' });
+        session.append('turn/start', { turn: 1 });
+        session.append('user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'Keep rule R84.' }, { type: 'file', attachment: missingFileRef }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+        session.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'b1', name: 'acp_status', arguments: '{}' }] }, stream: [] }, { surfaceOp: 'append' });
+        session.append('tool/result', { turn: 1, step: 1, message: { role: 'toolResult', toolCallId: 'b1', content: [{ type: 'text', text: '[ACP] active=true\n' + 'status '.repeat(600) }], source: { kind: 'tool-result', callId: 'b1' } } }, { surfaceOp: 'append' });
+        session.append('assistant/message', { turn: 1, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'Done ' + 'detail '.repeat(800) }] }, stream: [] }, { surfaceOp: 'append' });
+        session.append('turn/end', { turn: 1, reason: 'completed' });
+        return session;
+      };
+      const rawCfg = resolveConfig({
+        archiveDir: join(root, 'arch-raw-bili'),
+        storageDir: join(root, 'state-raw-bili'),
+        archiveEnabled: true,
+        continuationEnabled: false,
+        language: 'en',
+        preserveRecentMessages: 0,
+        preserveRecentUserTokens: 0,
+        maxSummaryTokens: 512,
+        auditEnabled: false,
+        offloadImages: false,
+        sessionMemoryMode: 'off',
+        summarizationProvider: 'p',
+        summarizationModel: 'm',
+      }).config;
+      const makeRawCtx = () => {
+        const ctx = makeBaseCtx(baseV2Summary);
+        ctx.sessions = {
+          flush: async () => {},
+          backend: {
+            locate: (h) => (rawLogs.has(h?.id) ? { kind: 'jsonl', path: rawLogs.get(h.id) } : null),
+            findLog: async (id) => (rawLogs.has(id) ? { sourcePath: rawLogs.get(id), currentPath: rawLogs.get(id) } : null),
+            stat: async (id) => (rawLogs.has(id) ? { location: { kind: 'jsonl', path: rawLogs.get(id) } } : null),
+          },
+        };
+        return ctx;
+      };
+      const rawEngine = new WeaveCompactionEngine(makeRawCtx(), rawCfg);
+      rawEngine.historyToolsAvailable = true;
+      rawEngine.archive.attachments = missingOnlyAttachments;
+      const sRawOk = await makeRawBiliSess('sess-raw-ok');
+      const rawMigRes = await rawEngine.migrateBiliSession(sRawOk, {
+        logPath: sRawOk.location.path,
+        agent: { session: sRawOk, runMaintenance: async (fn) => fn(new AbortController().signal) },
+      });
+      assert.equal(rawMigRes.skippedMissingFilesCount, 1);
+      assert.equal(rawMigRes.missingFileAttachments.length, 1);
+
+      const sRawTail = await makeRawBiliSess('sess-raw-tail');
+      const tailEngine = new WeaveCompactionEngine(makeRawCtx(), rawCfg);
+      tailEngine.historyToolsAvailable = true;
+      tailEngine.archive.attachments = missingOnlyAttachments;
+      tailEngine._compactManual = async () => {
+        sRawTail.append('user/message', {
+          id: randomUUID(),
+          role: 'user',
+          content: [{ type: 'text', text: 'rolled checkpoint' }],
+          source: { kind: 'compact-checkpoint', compactionId: 'cmp-raw-tail-1', missingFileAttachments: [missingFileRef] },
+        }, { surfaceOp: { op: 'replace', startSeq: sRawTail.surface.nodes[1], endSeq: sRawTail.surface.nodes.at(-1) } });
+        throw Object.assign(new Error('Current visible history is already minimal relative to preserved requirements; nothing to compact.'), {
+          code: 'CONTINUATION_NOT_SMALLER',
+          compactionIds: ['cmp-raw-tail-1'],
+        });
+      };
+      const rawTailRes = await tailEngine.migrateBiliSession(sRawTail, {
+        logPath: sRawTail.location.path,
+        agent: { session: sRawTail, runMaintenance: async (fn) => fn(new AbortController().signal) },
+      });
+      assert.equal(rawTailRes.skippedMissingFilesCount, 1);
+      assert.equal(rawTailRes.missingFileAttachments.length, 1);
+    }
+
+    // 8. P2-9: same-length corrupt .blob must NEVER be marked readable by history_read
+    {
+      const recArch = new CompactionArchive({ root: join(root, 'arch-corrupt-blob') });
+      recArch.attachments = missingOnlyAttachments;
+      await recArch.writeSpan({
+        sessionId: 's-corrupt-rec',
+        compactionId: 'cmp-corrupt-rec',
+        entries: [{
+          seq: 1,
+          type: 'user/message',
+          role: 'user',
+          text: 'Inspect missing attachment',
+          blocks: [{ type: 'text', text: 'Inspect missing attachment' }, { type: 'file', attachment: missingFileRef }],
+          mediaRefs: [],
+        }],
+      });
+      const blobDir = join(recArch.dirFor('s-corrupt-rec'), 'attachments');
+      await mkdir(blobDir, { recursive: true });
+      const blobPath = join(blobDir, `${fileDigest}.blob`);
+      await writeFile(blobPath, Buffer.alloc(fileBytes.length, 0xaa));
+      const corruptRead = await runTool('history_read', recArch, { compactionId: 'cmp-corrupt-rec', seq: 1 }, { session: { id: 's-corrupt-rec' } });
+      assert.ok(!corruptRead.includes('recovered locally; readable'), 'same-length corrupt blob must never be marked readable');
+      assert.ok(corruptRead.includes('binary unavailable'));
+      await writeFile(blobPath, fileBytes);
+      const validRead = await runTool('history_read', recArch, { compactionId: 'cmp-corrupt-rec', seq: 1 }, { session: { id: 's-corrupt-rec' } });
+      assert.ok(validRead.includes('status=missing-at-compaction (recovered locally; readable)'));
+    }
+
+    // 9. P2-10: abort during _touchIndex cleans up archive & index and clears _lastWriteMissingFiles
+    {
+      const abortArch = new CompactionArchive({ root: join(root, 'arch-abort-index') });
+      abortArch.attachments = missingOnlyAttachments;
+      const ac = new AbortController();
+      const origTouchIndex = abortArch._touchIndex.bind(abortArch);
+      abortArch._touchIndex = async (...args) => {
+        const res = await origTouchIndex(...args);
+        ac.abort(new DOMException('aborted during _touchIndex', 'AbortError'));
+        return res;
+      };
+      await assert.rejects(
+        () => abortArch.writeSpan({
+          sessionId: 's-abort-idx',
+          compactionId: 'cmp-abort-idx',
+          entries: [{ seq: 1, type: 'user/message', role: 'user', text: 'x', blocks: [{ type: 'text', text: 'x' }, { type: 'file', attachment: missingFileRef }], mediaRefs: [] }],
+          signal: ac.signal,
+        }),
+        (err) => err?.name === 'AbortError',
+      );
+      assert.equal(abortArch.consumeLastWriteMissingFiles('s-abort-idx', 'cmp-abort-idx').length, 0);
+      assert.equal((await abortArch.listSpans('s-abort-idx')).length, 0);
+    }
+
+    // 10. Header pushes serialized payload over maxDecompressedBytes (body fits alone, header+body exceeds)
+    {
+      const probeArch = new CompactionArchive({ root: join(root, 'arch-hdr-probe') });
+      probeArch.attachments = missingOnlyAttachments;
+      const sampleEntry = { seq: 1, type: 'user/message', role: 'user', text: 'body text '.repeat(40), blocks: [{ type: 'text', text: 'body text '.repeat(40) }, { type: 'file', attachment: missingFileRef }], mediaRefs: [] };
+      const probePath = await probeArch.writeSpan({ sessionId: 's-hdr-p', compactionId: 'cmp-hdr-p', entries: [sampleEntry] });
+      const decompLines = (await zstdDecompress(await readFile(probePath))).toString('utf8').split('\n').filter(Boolean);
+      const headerBytes = Buffer.byteLength(decompLines[0] + '\n', 'utf8');
+      const bodyBytes = Buffer.byteLength(decompLines[1] + '\n', 'utf8');
+      const totalBytes = headerBytes + bodyBytes;
+      assert.ok(bodyBytes < totalBytes);
+      const tightHdrArch = new CompactionArchive({ root: join(root, 'arch-hdr-tight'), maxDecompressedBytes: bodyBytes + 20 });
+      tightHdrArch.attachments = missingOnlyAttachments;
+      const tightOut = await tightHdrArch.writeSpan({ sessionId: 's-hdr-tight', compactionId: 'cmp-hdr-tight', entries: [sampleEntry] });
+      assert.equal(tightOut, null, 'payload where body fits alone but header+body exceeds maxDecompressedBytes must fail cleanly');
+      assert.equal(tightHdrArch.consumeLastWriteMissingFiles('s-hdr-tight', 'cmp-hdr-tight').length, 0);
+      assert.equal((await tightHdrArch.listSpans('s-hdr-tight')).length, 0);
     }
   } finally {
     await rm(root, { recursive: true, force: true });
