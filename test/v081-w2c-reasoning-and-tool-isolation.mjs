@@ -1572,6 +1572,167 @@ await test('issue79-disabled-effort-mapping-and-no-default-escalation', async ()
   } finally {
     await rm(negDiagRoot, { recursive: true, force: true });
   }
+
+  // 11) Route-hint preferEffortNone + all safe tiers rejected must throw UNSUPPORTED_REASONING_EFFORT on 3rd call (0 dispatches, never omitted->high)
+  const hintRejectCalls = [];
+  let hintPhase = 1;
+  const hintRejectLlm = {
+    resolveModelInfo: async () => ({
+      id: 'm-hint-rej',
+      provider: 'p',
+      reasoning: { efforts: ['off', 'low', 'high'], defaultEffort: 'high' },
+    }),
+    async *stream(req) {
+      hintRejectCalls.push({ phase: hintPhase, requested: req.reasoningEffort ?? null, effective: req.reasoningEffort ?? 'high' });
+      if (hintPhase === 1) {
+        yield { type: 'reasoning-delta', index: 0, text: 'r'.repeat(4500) };
+        yield { type: 'finish', kind: 'error', failure: { code: 'MAX_TOKENS', message: 'cap' } };
+        hintPhase = 1.5;
+        return;
+      }
+      if (hintPhase === 1.5) {
+        yield { type: 'text-delta', index: 0, text: 'rescued ok' };
+        yield { type: 'finish', kind: 'stop' };
+        return;
+      }
+      throw Object.assign(new Error('unsupported reasoning effort'), { code: 'UNSUPPORTED_REASONING_EFFORT' });
+    },
+  };
+  await summarizeWithChain({
+    ctx: { llm: hintRejectLlm },
+    agent: { session: { id: `sess-${randomUUID()}`, toolHistory: () => [] } },
+    input: { messages: [{ role: 'user', content: [{ type: 'text', text: 'Keep rule.' }] }] },
+    chain: { targets: [{ provider: 'p', model: 'm-hint-rej' }], source: 'session' },
+    options: {
+      maxTokens: 8192,
+      timeoutMs: 120000,
+      language: 'en',
+      retryCount: 1,
+      retryDelayMs: 0,
+      summaryReasoningEffort: 'auto',
+      reasoningEffortPolicy: 'auto',
+      primary: { provider: 'p', model: 'm-hint-rej', reasoningEffort: 'high' },
+    },
+    signal: new AbortController().signal,
+  });
+  assert.equal(getReasoningRouteHint(hintRejectLlm, 'p/m-hint-rej')?.preferEffortNone, true);
+
+  hintPhase = 2;
+  await assert.rejects(
+    () =>
+      summarizeWithTarget({
+        ctx: { llm: hintRejectLlm },
+        agent: { session: { id: `sess-${randomUUID()}`, toolHistory: () => [] } },
+        input: { messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] },
+        target: { provider: 'p', model: 'm-hint-rej' },
+        options: {
+          maxTokens: 8192,
+          timeoutMs: 120000,
+          language: 'en',
+          summaryReasoningEffort: 'auto',
+          reasoningEffortPolicy: 'auto',
+          primary: { provider: 'p', model: 'm-hint-rej', reasoningEffort: 'high' },
+        },
+        signal: new AbortController().signal,
+      }),
+    (e) => e?.code === 'UNSUPPORTED_REASONING_EFFORT',
+  );
+  const callsBeforeThird = hintRejectCalls.length;
+  hintPhase = 3;
+  await assert.rejects(
+    () =>
+      summarizeWithTarget({
+        ctx: { llm: hintRejectLlm },
+        agent: { session: { id: `sess-${randomUUID()}`, toolHistory: () => [] } },
+        input: { messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] },
+        target: { provider: 'p', model: 'm-hint-rej' },
+        options: {
+          maxTokens: 8192,
+          timeoutMs: 120000,
+          language: 'en',
+          summaryReasoningEffort: 'auto',
+          reasoningEffortPolicy: 'auto',
+          primary: { provider: 'p', model: 'm-hint-rej', reasoningEffort: 'high' },
+        },
+        signal: new AbortController().signal,
+      }),
+    (e) => e?.code === 'UNSUPPORTED_REASONING_EFFORT',
+  );
+  assert.equal(hintRejectCalls.length, callsBeforeThird, '3rd call must throw pre-flight with 0 dispatches');
+  assert.deepEqual(hintRejectCalls, [
+    { phase: 1, requested: 'low', effective: 'low' },
+    { phase: 1.5, requested: 'off', effective: 'off' },
+    { phase: 2, requested: 'off', effective: 'off' },
+    { phase: 2, requested: 'low', effective: 'low' },
+  ]);
+
+  // 12) Model without disabled tier whose defaultEffort is already lowest ('low','medium','high', default='low')
+  const lowFloorModelInfo = async () => ({
+    id: 'low-floor',
+    provider: 'p',
+    reasoning: { efforts: ['low', 'medium', 'high'], defaultEffort: 'low' },
+  });
+  const lowFloorCombos = [
+    { policy: 'none', primary: { provider: 'p', model: 'low-floor', reasoningEffort: 'high' }, source: 'config' },
+    { policy: 'minimal', primary: { provider: 'p', model: 'low-floor', reasoningEffort: 'high' }, source: 'config' },
+    { policy: 'auto', primary: { provider: 'other', model: 'main', reasoningEffort: 'off' }, source: 'config' },
+    { policy: 'low', primary: { provider: 'other', model: 'main', reasoningEffort: 'off' }, source: 'config' },
+    { policy: 'low', primary: { provider: 'p', model: 'low-floor', reasoningEffort: 'high' }, source: 'session' },
+  ];
+  for (const combo of lowFloorCombos) {
+    const seen = [];
+    const fLowFloor = makeChainArgs({
+      resolveModelInfo: lowFloorModelInfo,
+      extraOptions: {
+        summaryReasoningEffort: combo.policy,
+        reasoningEffortPolicy: combo.policy,
+        primary: combo.primary,
+      },
+      async *stream(req) {
+        seen.push(req.reasoningEffort);
+        yield { type: 'text-delta', index: 0, text: 'ok' };
+        yield { type: 'finish', kind: 'stop' };
+      },
+    });
+    fLowFloor.args.chain = { targets: [{ provider: 'p', model: 'low-floor' }], source: combo.source };
+    await summarizeWithChain(fLowFloor.args);
+    assert.deepEqual(seen, ['low'], `low-floor model must dispatch 'low' for ${JSON.stringify(combo)}`);
+  }
+
+  // 13) Rejection cache never escalates legal 'low' -> 'medium' on ['low','medium','high'] (default='high')
+  for (const combo of [
+    { policy: 'low', primary: { provider: 'p', model: 'm-med-high', reasoningEffort: 'high' }, source: 'config' },
+    { policy: 'auto', primary: { provider: 'p', model: 'm-med-high', reasoningEffort: 'high' }, source: 'session' },
+    { policy: 'none', primary: { provider: 'p', model: 'm-med-high', reasoningEffort: 'high' }, source: 'config' },
+    { policy: 'minimal', primary: { provider: 'p', model: 'm-med-high', reasoningEffort: 'high' }, source: 'config' },
+  ]) {
+    const noEscCalls = [];
+    const fNoEsc = makeChainArgs({
+      resolveModelInfo: async () => ({
+        id: 'm-med-high',
+        provider: 'p',
+        reasoning: { efforts: ['low', 'medium', 'high'], defaultEffort: 'high' },
+      }),
+      extraOptions: {
+        summaryReasoningEffort: combo.policy,
+        reasoningEffortPolicy: combo.policy,
+        primary: combo.primary,
+        retryCount: 0,
+      },
+      async *stream(req) {
+        noEscCalls.push(req.reasoningEffort ?? '(omitted)');
+        throw Object.assign(new Error('unsupported reasoning effort'), { code: 'UNSUPPORTED_REASONING_EFFORT' });
+      },
+    });
+    fNoEsc.args.chain = { targets: [{ provider: 'p', model: 'm-med-high' }], source: combo.source };
+    await assert.rejects(() => summarizeWithChain(fNoEsc.args), isUnsupportedErr);
+    await assert.rejects(() => summarizeWithChain(fNoEsc.args), isUnsupportedErr);
+    assert.deepEqual(
+      noEscCalls,
+      ['low'],
+      `must dispatch only 'low' on 1st call and 0 dispatches on 2nd call without escalating to medium/omitted (${combo.policy})`,
+    );
+  }
 });
 
 let passed = 0;
