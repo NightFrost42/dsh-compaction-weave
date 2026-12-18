@@ -1,5 +1,22 @@
 # 更新记录
 
+## [0.8.25] - 2026-12-19
+
+### 修复与改进
+
+- **跳过宿主存储中已缺失的历史文件附件，避免归档卡死与检查点失效（[#84](https://github.com/NightFrost42/dsh-compaction-weave/issues/84)）**：
+  - `lib/attachments.js` 与 `lib/history.js` 修正 `readFileStream()` 异步生成器实际进入读取前的 `sourceReadComplete` 时序问题；当宿主文件已删除（如 `ENOENT` / `ATTACHMENT_NOT_FOUND`）时跳过该附件继续归档，不再因单个缺失附件卡死整轮压缩。
+  - 在归档索引头记录受正文 `checksum(body)` 独立保护的 `missingFileAttachments` 元数据清单（无缺失文件时保持零字段开销并实现逐字节兼容），在检查点注入 `<missing-file-attachments>` 提醒；在 `session-memory` 复用、`fold-adopt` 迁移、`continuation` 续压、Snip 与 observation-mask（新增 `550 B / 600 B` 存根上限及裁剪后重注入计量 `reinjectFiles`/`reinjectBytes` 归零）全链路执行预算裁剪与失败清理回滚。
+  - `lib/tools.js` 的 `resolveRecoveredMissingFileIds` 按 `ownerDir` 维度分桶隔离并做完整 SHA-256 恢复校验，解决跨父/子 fork 会话 `history_read({ seqs })` 批量回查同 `attachmentId` 时恢复状态或损坏状态串台的问题；在 `lib/engine.js`、`lib/manual-error.js`、`lib/failure-diagnostics.js` 与 `lib/command-compact.js` 贯通缺失附件计数回执，使普通 `/compact`、聚焦、`/compact --all`、`resume`、网络中断及维护信号取消部分提交后均能稳定展示缺失附件提示。
+- **兼容 DSH `0.3.0-rc.3` / `0.3.0-rc.4` 的工具白名单与 `chat` 预设模式**：
+  - 适配 DSH `preset-chat` 工具白名单（`allow: [web_search, web_fetch]`）与省略 `working-directory-context` 场景：`lib/engine-entry.js` 安全缓存 `_toolsService` 避免未注入 `tools` 服务时触发 Cordis 代理异常，`lib/engine.js` 通过 `historyToolsAvailableFor` 按会话/agent 精确判定 `run_code` 或 `history_list`/`history_search`/`history_read` 工具是否完整可用；`chat` 模式下在 `lib/foreign-fold.js` 与检查点构建中省略无效的历史回查工具提示。
+  - `test/integration/native-rc2-compat.mjs` 新增 `DSH 0.3.0-rc.4` 隔离宿主集成验证，覆盖真实磁盘附件删除、工具白名单及跨 6 宿主无代理恢复路径检验。
+
+### 验证
+
+- `npm test`：136 个离线测试集全部通过（`2,089` 项检查，`0` 失败）。
+- 6 套本地 DSH 宿主回归全部通过：`0.2.2-rc.5`（`2,235` 项）、`0.2.3-alpha.4`（`2,235` 项）、`0.3.0-alpha.1`（`2,236` 项）、`0.3.0-rc.1`（`2,236` 项）、`0.3.0-rc.2`（`2,236` 项）、`0.3.0-rc.4`（`2,236` 项），均为 `0` 失败。
+
 ## [0.8.24] - 2026-12-18
 
 ### 修复与改进
