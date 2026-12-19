@@ -1,5 +1,19 @@
 # 更新记录
 
+## [0.8.26] - 2026-12-19
+
+### 修复与改进
+
+- **修正归档预算规划重复计入旧检查点历史（#86）**：修正 `lib/summary-budget.js` 中 `planSummaryRange` 的归档体积预估逻辑（`addArchiveNodeEstimate`），改为仅沿 `tool/result` 展开经过 `0 <= sSeq < curSeq`、目标类型及 `callId` 校验的 `sourceEventSeqs`（与 `historySourceSeqs` 规则一致），不再展开旧 `compact-checkpoint` 等非 `tool/result` 事件的溯源指针，避免早已归档的隐藏历史被重复计入新段预算而导致提前切段。
+- **修复策略提示字节上限在首条超限时被突破并挤掉后续短禁令（#87）**：`lib/memory-policy.js` 新增 `capPolicyLines`，使首条与后续条目统一受 UTF-8 字节上限约束（绝不截断单条正文）；超限时从最新往早挑选完整条目、按时间正序输出，在保证已有真实条目优先存活的前提下按需将省略提示从完整文案降级为短提示或 `...`。
+- **修复续写调用额度耗尽后仍进入退避睡眠才报错（#88）**：`lib/summary.js` 在 `summarizeWithChain` 进入 `waitForSummaryRetry` 退避睡眠前调用无副作用预检回调 `beforeRetryDelay`；`lib/continuation.js` 在顺序续写与串行 reduce 路径直接于额度耗尽时返回 `CONTINUATION_CALL_BUDGET`，并行 map 仅在 `inFlightMapCalls === 0 && poolControl.activeWorkers <= 1` 时触发预检，避免误杀并发在途与收尾提交任务。
+- **修正流适配器调用前截止线与进度回调时序（#89）**：`lib/summary.js` 将首次 `emitProgress(true)` 调序至最终 `checkDeadline()` 之前、紧贴 `stepRequestStarted = true` 与调用 `ctx.llm.stream` 之前，确保同步进度回调中取消或越过截止线时直接终止而不触发流适配器调用，且 `requestStarted` 保持 `false` 以便续传预留安全回滚。
+
+### 验证
+
+- `npm test`：136 个离线测试集全部通过（`2,095` 项检查，`0` 失败）。
+- 6 套本地 DSH 宿主回归全部通过：`0.2.2-rc.5`（`2,241` 项）、`0.2.3-alpha.4`（`2,241` 项）、`0.3.0-alpha.1`（`2,242` 项）、`0.3.0-rc.1`（`2,242` 项）、`0.3.0-rc.2`（`2,242` 项）、`0.3.0-rc.4`（`2,242` 项），均为 `0` 失败。
+
 ## [0.8.25] - 2026-12-19
 
 ### 修复与改进
