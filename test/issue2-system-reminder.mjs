@@ -580,6 +580,20 @@ await test('issue87-capPolicyLines-skips-oversized-entry-and-enforces-byte-budge
   assert.ok(Buffer.byteLength(tiny10.join('\n'), 'utf8') <= 10);
   assert.deepEqual(tiny10, ['...']);
 
+  // Tight budget preference: maximizes kept real entries first (style 1 keeps 1 item while style 0 keeps 0).
+  const line500 = '[seq 1] ' + 'A'.repeat(492);
+  const line50 = '[seq 2] ' + 'B'.repeat(42);
+  assert.equal(Buffer.byteLength(line500, 'utf8'), 500);
+  assert.equal(Buffer.byteLength(line50, 'utf8'), 50);
+  const preferKept = capPolicyLines([line500, line50], 100);
+  assert.equal(Buffer.byteLength(preferKept.join('\n'), 'utf8'), 66);
+  assert.deepEqual(preferKept, [line50, '... (1 omitted)']);
+
+  // Style 2 ('...') keeps 1 entry at maxBytes = 24 where styles 0 and 1 keep 0 entries.
+  const preferKeptStyle2 = capPolicyLines(['[seq 1] Keep rule A.', '[seq 2] Keep rule B.'], 24);
+  assert.equal(Buffer.byteLength(preferKeptStyle2.join('\n'), 'utf8'), 24);
+  assert.deepEqual(preferKeptStyle2, ['[seq 2] Keep rule B.', '...']);
+
   assert.deepEqual(capPolicyLines(['[seq 1] Keep rule A.'], 2), []);
 });
 

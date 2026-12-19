@@ -335,9 +335,9 @@ await test('issue88-parallel-map-does-not-abort-retry-while-peer-inflight-rolls-
             f.run({ parallelContinuation: true }),
             (e) => e?.code === 'CONTINUATION_CALL_BUDGET',
           );
-          // Proof: beforeRetryDelay did NOT kill page 2 synchronously at t=0 while inFlightMapCalls > 0;
-          // waitForSummaryRetry(1000) ran first and callBudget.assertAvailable() stopped at t=1000ms.
-          assert.equal(Date.now() - startedAt, 1000);
+          // Proof: beforeRetryDelay did NOT kill page 2 (at t=1000 while inFlightMapCalls>0) or page 1 attempt 2
+          // (while poolControl.activeWorkers > 1); page 2 completed its 1000ms waitForSummaryRetry and stopped in beforeRequest at t=2000ms.
+          assert.equal(Date.now() - startedAt, 2000);
         });
       },
     );
