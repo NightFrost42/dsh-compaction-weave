@@ -17,6 +17,7 @@ import {
   systemReminderSpans,
 } from '../lib/instruction-source.js';
 import {
+  capPolicyLines,
   memoryPolicyInstruction,
   memorySourceRefs,
   restoreMemorySource,
@@ -528,6 +529,58 @@ await test('oversized-non-error-tool-result-projected-head-tail-while-short-and-
 
   const projMasked = projectSummaryMessage(session, session.eventAt(3), session.eventAt(3).data.message);
   assert.ok(!projMasked.content[0].text.includes('Tool output projected'));
+});
+
+await test('issue87-capPolicyLines-skips-oversized-entry-and-enforces-byte-budgets-without-truncation', () => {
+  // Exact [13, 32] reproduction: seq 13 single entry is >18 KB (exceeds current 16384 cap),
+  // while seq 32 is short and newer -> seq 32 is kept, seq 13 is omitted cleanly.
+  const seq13 = {
+    seq: 13,
+    blocks: [{ type: 'text', text: '1. Must never delete files; keep maxRetries = 2.\n'.repeat(400) }],
+  };
+  const seq32 = {
+    seq: 32,
+    blocks: [{ type: 'text', text: 'Never delete archive.json; keep maxRetries = 3.' }],
+  };
+  const prompt = memoryPolicyInstruction({
+    active: [seq13, seq32],
+    retained: [],
+    governing: [],
+    decisions: [],
+  });
+  const currentSection = prompt.split('\nCurrent requirements:\n')[1].split('\nRetired requests')[0];
+  assert.ok(currentSection.includes('[seq 32]'), 'newer fitting seq 32 must be preserved');
+  assert.ok(!currentSection.includes('[seq 13]'), 'oversized seq 13 (>16384 B) must be skipped');
+  assert.ok(currentSection.includes('1 item(s) omitted from policy prompt; full source preserved in archive'));
+  assert.ok(Buffer.byteLength(currentSection, 'utf8') <= 16384);
+
+  // Mixed lengths: keeps older + newer short entries in chronological order around an oversized middle item.
+  const mixed = ['[seq 1] Keep config.json.', '[seq 2] ' + 'X'.repeat(400), '[seq 3] Must run npm test.'];
+  const mixedOut = capPolicyLines(mixed, 140);
+  assert.ok(Buffer.byteLength(mixedOut.join('\n'), 'utf8') <= 140);
+  assert.deepEqual(mixedOut.slice(0, 2), ['[seq 1] Keep config.json.', '[seq 3] Must run npm test.']);
+  assert.ok(mixedOut[2].includes('1 item(s) omitted'));
+  assert.ok(mixedOut.every((l) => mixed.includes(l) || l.startsWith('...')), 'never truncates individual lines');
+
+  // Fits-all: returns original array untouched.
+  const fits = ['[seq 1] Keep A.', '[seq 2] Keep B.'];
+  assert.equal(capPolicyLines(fits, 256), fits);
+
+  // Tiny maxBytes (60 B, 20 B) fallback to compact notices without truncating lines or exceeding maxBytes.
+  const tiny60 = capPolicyLines(['[seq 1] Keep short rule A.', '[seq 2] ' + 'Y'.repeat(80)], 60);
+  assert.ok(Buffer.byteLength(tiny60.join('\n'), 'utf8') <= 60);
+  assert.equal(tiny60[0], '[seq 1] Keep short rule A.');
+  assert.equal(tiny60[1], '... (1 omitted)');
+
+  const tiny20 = capPolicyLines(['[seq 1] Keep rule A.', '[seq 2] Keep rule B.'], 20);
+  assert.ok(Buffer.byteLength(tiny20.join('\n'), 'utf8') <= 20);
+  assert.deepEqual(tiny20, ['... (2 omitted)']);
+
+  const tiny10 = capPolicyLines(['[seq 1] Keep rule A.', '[seq 2] Keep rule B.'], 10);
+  assert.ok(Buffer.byteLength(tiny10.join('\n'), 'utf8') <= 10);
+  assert.deepEqual(tiny10, ['...']);
+
+  assert.deepEqual(capPolicyLines(['[seq 1] Keep rule A.'], 2), []);
 });
 
 const passed = results.filter((r) => r.pass).length;

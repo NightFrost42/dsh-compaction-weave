@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {mock} from 'node:test';
 import fs from 'node:fs';
 import {syncBuiltinESMExports} from 'node:module';
 import {join} from 'node:path';import {tmpdir} from 'node:os';import {randomUUID,createHash} from 'node:crypto';
@@ -200,5 +201,151 @@ await test('slow-adapter-initialization-remains-a-possibly-sent-call-without-rea
   await assert.rejects(f.run(),e=>e.code==='SUMMARY_TIMEOUT');
  });
  assert.equal(invoked,1);assert.equal(reads,0);assert.equal(closed,1);assert.equal(f.record().data.calls.length,1);assert.equal(f.record().data.calls[0].usage,null);assert.equal(f.record().data.next,0);
+});
+async function runWithFakeTimers(fn) {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  try {
+    let settled = false;
+    let out;
+    let err;
+    Promise.resolve()
+      .then(fn)
+      .then(
+        (v) => {
+          settled = true;
+          out = v;
+        },
+        (e) => {
+          settled = true;
+          err = e;
+        },
+      );
+    let ticks = 0;
+    while (!settled && ticks < 200) {
+      await new Promise((r) => setImmediate(r));
+      if (!settled) {
+        mock.timers.tick(500);
+        ticks += 1;
+      }
+    }
+    if (!settled) throw new Error('runWithFakeTimers exceeded tick limit');
+    if (err) throw err;
+    return out;
+  } finally {
+    mock.timers.reset();
+  }
+}
+await test('issue88-continuation-budget-exhaustion-stops-before-retry-backoff-sleep', async () => {
+  const f = fixture({
+    summaryRetryCount: 2,
+    summaryRetryDelayMs: 1000,
+    continuationMaxExtraCalls: 4,
+  });
+  const callTimes = [];
+  f.setResponse(() => {
+    callTimes.push(Date.now());
+    return Object.assign(new Error('timed out'), { code: 'SUMMARY_TIMEOUT' });
+  });
+  await runWithFakeTimers(async () => {
+    await assert.rejects(f.run(), (e) => e?.code === 'SUMMARY_TIMEOUT');
+    assert.deepEqual(callTimes, [0, 1000, 3000], 'run 1 must experience 1000ms + 2000ms cumulative backoff');
+    assert.equal(f.calls.length, 3);
+    assert.equal(f.record().data.calls.length, 3);
+
+    // Same-progress resume: only waits 1000ms before attempt 5, then aborts before 2000ms backoff with CONTINUATION_CALL_BUDGET.
+    const tBeforeResume = Date.now();
+    await assert.rejects(f.run(), (e) => e?.code === 'CONTINUATION_CALL_BUDGET');
+    assert.equal(Date.now() - tBeforeResume, 1000, 'resume must only wait 1000ms and stop before 2000ms sleep');
+    assert.deepEqual(callTimes, [0, 1000, 3000, 3000, 4000]);
+    assert.equal(f.calls.length, 5);
+    assert.equal(f.record().data.calls.length, 5);
+  });
+});
+await test('issue88-parallel-map-does-not-abort-retry-while-peer-inflight-rolls-back-requestStarted-false', async () => {
+  const f = fixture({
+    summaryConcurrency: 3,
+    summaryRetryCount: 2,
+    summaryRetryDelayMs: 1000,
+    summaryTimeoutMs: 5000,
+    continuationMaxExtraCalls: 1,
+  });
+  // Shrink fixture assistant text to yield 3 map segments -> limit = 3 + 1 = 4 calls.
+  f.events[1].data.message.content[0].text = Array.from(
+    { length: 700 },
+    (_, i) => `Observation ${i}: archived evidence retained for later examination.`,
+  ).join('\n');
+
+  let page2Reject = null;
+  let page1Seen = false;
+  let page2Seen = false;
+  let tripped = false;
+  const pageTag = (o) => (o?.messages ?? [])
+    .flatMap((m) => (Array.isArray(m?.content) ? m.content : []))
+    .map((c) => c?.text ?? '')
+    .join('\n');
+
+  await withClock(async (setClock) => {
+    f.ctx.llm.stream = (o) => {
+      f.calls.push(o);
+      const tag = pageTag(o);
+      if (tag.includes('Observation 699:')) {
+        page2Seen = true;
+        return {
+          [Symbol.asyncIterator]() { return this; },
+          next() {
+            return new Promise((_, reject) => {
+              page2Reject = reject;
+            });
+          },
+          async return() { return { done: true }; },
+        };
+      }
+      if (!page1Seen && tag.includes('Observation 300:')) {
+        page1Seen = true;
+        return (async function* () {
+          throw Object.assign(new Error('synthetic transient disconnect'), { code: 'ECONNRESET' });
+        })();
+      }
+      return (async function* () {
+        yield { type: 'text-delta', text: NOTES };
+        yield { type: 'usage', usage: { inputTokens: 100, outputTokens: 30, totalTokens: 130 } };
+        yield { type: 'finish', kind: 'stop' };
+      })();
+    };
+
+    await interceptReservations(
+      f,
+      ({ from, to, next, rename }) => {
+        const result = rename(from, to);
+        const limit = next.data.segments.length + 1;
+        if (!tripped && next.data.segments.length === 3 && next.data.calls.length === limit && page2Reject) {
+          tripped = true;
+          // Trigger peer page 2 ECONNRESET while page 1 attempt 2 holds inFlightMapCalls === 1,
+          // and expire clock so page 1 attempt 2 fails checkDeadline() with requestStarted=false and rolls back.
+          page2Reject(Object.assign(new Error('peer transient disconnect'), { code: 'ECONNRESET' }));
+          setClock(5001);
+          setTimeout(() => setClock(0), 10);
+        }
+        return result;
+      },
+      async () => {
+        await runWithFakeTimers(async () => {
+          const startedAt = Date.now();
+          await assert.rejects(
+            f.run({ parallelContinuation: true }),
+            (e) => e?.code === 'CONTINUATION_CALL_BUDGET',
+          );
+          // Proof: beforeRetryDelay did NOT kill page 2 synchronously at t=0 while inFlightMapCalls > 0;
+          // waitForSummaryRetry(1000) ran first and callBudget.assertAvailable() stopped at t=1000ms.
+          assert.equal(Date.now() - startedAt, 1000);
+        });
+      },
+    );
+  });
+
+  assert.ok(page1Seen && page2Seen && tripped, 'setup must exercise concurrent page 1 and page 2 rollback');
+  const saved = f.record().data;
+  assert.equal(saved.calls.length, 3, 'peer requestStarted=false reservation must be rolled back without phantom call');
+  assert.equal(saved.next, 1);
 });
 console.log(JSON.stringify({passed:rows.filter(x=>x.pass).length,failed:rows.filter(x=>!x.pass).length,results:rows},null,2));if(rows.some(x=>!x.pass))process.exitCode=1;

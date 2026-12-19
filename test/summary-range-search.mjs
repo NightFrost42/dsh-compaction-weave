@@ -26,4 +26,92 @@ await test('prepared-selection-retains-later-revisions-and-rejects-stale-surface
 await test('prepared-selection-rejects-same-length-node-replacement',()=>{const f=fixture();f.add('user','Do not delete records.');const seq=f.add('user','Current task.');const select=createSessionMemorySelector(f.session);f.surface.nodes[1]=seq;assert.throws(()=>select([seq]),e=>e.code==='MEMORY_SELECTION_STALE');});
 await test('capacity-search-keeps-tool-groups-intact',()=>{const f=fixture();f.add('assistant','已完成检查。'+'x'.repeat(2900));const call=f.add('assistant','已完成全部检查。');f.events[call].data.message.content.push({type:'tool-call',id:'call1',name:'read',arguments:{}});const result=f.events.length;f.events.push({seq:result,type:'tool/result',data:{role:'tool',toolCallId:'call1',content:[{type:'text',text:'evidence '.repeat(1000)}]}});f.surface.nodes.push(result);const limit=measure(f,call).inputUnits;assert.throws(()=>planSummaryRange(f.session,{start:1,end:result},capacity(limit),options),e=>e.code==='SUMMARY_GROUP_TOO_LARGE');const full=measure(f,result);assert.equal(planSummaryRange(f.session,{start:1,end:result},capacity(full.inputUnits),options).end,result);});
 await test('many-source-events-are-pruned-without-repeated-full-history-scans',()=>{const f=fixture();for(let i=0;i<4000;i++)f.add('assistant','Diagnostic evidence. '.repeat(5));const original=f.session.eventAt;let reads=0;f.session.eventAt=seq=>{reads++;return original(seq)};const plan=planSummaryRange(f.session,{start:1,end:4000},capacity(45000),options);assert.ok(plan.end>200&&plan.end<300);assert.ok(reads<40000,'event reads '+reads);assert.ok(plan.inputUnits<=45000);});
+await test('issue86-non-tool-result-provenance-ignored-in-archive-budget', () => {
+  const f = fixture();
+  f.add('assistant', '已完成检查。' + 'x'.repeat(6000));
+  const hiddenHugeSeq = f.events.length;
+  f.events.push({
+    seq: hiddenHugeSeq,
+    type: 'tool/result',
+    data: { role: 'tool', toolCallId: 'hidden-call', content: [{ type: 'text', text: 'H'.repeat(70000) }] },
+  });
+  const cpSeq = f.events.length;
+  f.events.push({
+    seq: cpSeq,
+    type: 'compact-checkpoint',
+    sourceEventSeqs: [hiddenHugeSeq],
+    data: { message: { role: 'assistant', content: [{ type: 'text', text: 'Checkpoint summary.' }] } },
+  });
+  f.surface.nodes.push(cpSeq);
+  const tailSeq = f.add('assistant', 'Recent observation after checkpoint.');
+
+  const plan = planSummaryRange(
+    f.session,
+    { start: 1, end: tailSeq },
+    capacity(500000),
+    { ...options, maxArchiveBytes: 60000 },
+  );
+  assert.equal(plan.end, tailSeq);
+  assert.equal(plan.limited, false);
+});
+await test('issue86-tool-result-provenance-with-matching-callid-respects-archive-budget-and-ignores-bad-refs', () => {
+  const buildWithToolResult = ({ sourceEventSeqs, targetCallId = 'c1', tailText = 'Final step.' }) => {
+    const f = fixture();
+    f.add('assistant', '已完成检查。' + 'x'.repeat(6000));
+    const hiddenSeq = f.events.length;
+    f.events.push({
+      seq: hiddenSeq,
+      type: 'tool/result',
+      data: { message: { role: 'tool', toolCallId: targetCallId, content: [{ type: 'text', text: 'R'.repeat(70000) }] } },
+    });
+    const callSeq = f.add('assistant', 'Calling tool.');
+    f.events[callSeq].data.message.content.push({ type: 'tool-call', id: 'c1', name: 'bash', arguments: {} });
+    const resultSeq = f.events.length;
+    f.events.push({
+      seq: resultSeq,
+      type: 'tool/result',
+      sourceEventSeqs: sourceEventSeqs(hiddenSeq),
+      data: { message: { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'Masked small preview.' }] } },
+    });
+    f.surface.nodes.push(resultSeq);
+    const tailSeq = f.add('assistant', tailText);
+    return { f, hiddenSeq, callSeq, resultSeq, tailSeq };
+  };
+
+  // Matching callId + earlier seq expands into archive estimate -> splits before resultSeq.
+  const matched = buildWithToolResult({ sourceEventSeqs: (h) => [h], targetCallId: 'c1' });
+  const splitPlan = planSummaryRange(
+    matched.f.session,
+    { start: 1, end: matched.tailSeq },
+    capacity(500000),
+    { ...options, maxArchiveBytes: 60000 },
+  );
+  assert.equal(splitPlan.end, 1);
+  assert.equal(splitPlan.limited, true);
+
+  // Mismatched callId or non-earlier seq must NOT expand or cause premature split.
+  const mismatched = buildWithToolResult({ sourceEventSeqs: (h) => [h], targetCallId: 'wrong-call' });
+  const mismatchPlan = planSummaryRange(
+    mismatched.f.session,
+    { start: 1, end: mismatched.tailSeq },
+    capacity(500000),
+    { ...options, maxArchiveBytes: 60000 },
+  );
+  assert.equal(mismatchPlan.end, mismatched.tailSeq);
+  assert.equal(mismatchPlan.limited, false);
+
+  const nonEarlier = buildWithToolResult({
+    sourceEventSeqs: () => [99],
+    tailText: 'T'.repeat(70000),
+  });
+  nonEarlier.f.events[nonEarlier.resultSeq].sourceEventSeqs = [nonEarlier.tailSeq];
+  const nonEarlierPlan = planSummaryRange(
+    nonEarlier.f.session,
+    { start: 1, end: nonEarlier.resultSeq },
+    capacity(500000),
+    { ...options, maxArchiveBytes: 60000 },
+  );
+  assert.equal(nonEarlierPlan.end, nonEarlier.resultSeq);
+  assert.equal(nonEarlierPlan.limited, false);
+});
 console.log(JSON.stringify({passed:results.filter(r=>r.pass).length,failed:results.filter(r=>!r.pass).length,results},null,2));if(results.some(r=>!r.pass))process.exitCode=1;

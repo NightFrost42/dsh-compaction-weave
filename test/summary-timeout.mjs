@@ -116,4 +116,58 @@ await test('cancelled-command-keeps-stock-text',async()=>{const command=decorate
 await test('unknown-command-and-throw-preserve-host-behavior',async()=>{const d={name:'other',handler(){}};assert.equal(decorateCompactCommand(d),d);const error=new Error('native failure');await assert.rejects(decorateCompactCommand({name:'compact',handler:async()=>{throw error;}}).handler(invoke(commandSession([]))),e=>e===error);});
 await test('automatic-timeout-has-safe-text-without-provider-cause',()=>{const error=Object.assign(new Error('capacity wrapper'),{code:'COMPACTION_CAPACITY_BLOCKED',cause:timeout()});const fake={_keyOf:()=>1,_stopped:new Map()};const result=WeaveCompactionEngine.prototype._automaticFailure.call(fake,{},error);assert.equal(result.code,'COMPACTION_AUTOMATIC_BLOCKED');assert.match(result.message,/摘要请求超时（180 秒）/);assert.match(result.message,/尚未发送主对话请求/);assert.equal(result.cause,undefined);assert.equal(result.failureCode,'SUMMARY_TIMEOUT');assert.equal(result.timeoutMs,180000);});
 await test('automatic-timeout-notice-retains-breaker-warning',()=>{const fake={_keyOf:()=>1,_stopped:new Map([[1,true]])};assert.match(WeaveCompactionEngine.prototype._automaticFailure.call(fake,{},timeout()).message,/熔断/);});
+await test('issue89-onProgress-deadline-or-abort-prevents-llm-dispatch-and-rolls-back-reservation', async () => {
+  const ownNow = Object.getOwnPropertyDescriptor(performance, 'now');
+  let clock = 0;
+  Object.defineProperty(performance, 'now', { configurable: true, value: () => clock });
+  try {
+    for (const boundaryMs of [5000, 5001]) {
+      clock = 0;
+      const f = fixture(async function* () { yield { type: 'text-delta', text: 'never reached' }; });
+      let afterMeta = null;
+      f.args.options.timeoutMs = 5000;
+      f.args.options.singleTarget = true;
+      f.args.options.onProgress = () => { clock = boundaryMs; };
+      f.args.options.afterRequest = (meta) => { afterMeta = meta; };
+      let err;
+      try { await summarizeWithChain(f.args); } catch (e) { err = e; }
+      assert.equal(err?.code, 'SUMMARY_TIMEOUT', `boundary=${boundaryMs}ms must fail with SUMMARY_TIMEOUT`);
+      assert.equal(f.calls.length, 0, `boundary=${boundaryMs}ms must not invoke ctx.llm.stream`);
+      assert.equal(afterMeta?.requestStarted, false, `boundary=${boundaryMs}ms must report requestStarted=false`);
+    }
+
+    // onProgress caller abort preserves caller reason and prevents dispatch.
+    clock = 0;
+    const fAbort = fixture(async function* () { yield { type: 'text-delta', text: 'never reached' }; });
+    const controller = new AbortController();
+    const reason = Object.assign(new Error('cancelled inside onProgress'), { code: 'ABORTED' });
+    let abortMeta = null;
+    fAbort.args.signal = controller.signal;
+    fAbort.args.options.timeoutMs = 5000;
+    fAbort.args.options.singleTarget = true;
+    fAbort.args.options.onProgress = () => { controller.abort(reason); };
+    fAbort.args.options.afterRequest = (meta) => { abortMeta = meta; };
+    await assert.rejects(summarizeWithChain(fAbort.args), (e) => e === reason || e?.cause === reason);
+    assert.equal(fAbort.calls.length, 0);
+    assert.equal(abortMeta?.requestStarted, false);
+
+    // Negative case: synchronous throw from ctx.llm.stream marks requestStarted=true (no rollback).
+    clock = 0;
+    let streamCalled = 0;
+    let syncThrowMeta = null;
+    const fSync = fixture(() => { streamCalled += 1; throw Object.assign(new Error('sync boom'), { code: 'ECONNRESET' }); });
+    fSync.args.options.timeoutMs = 5000;
+    fSync.args.options.singleTarget = true;
+    fSync.args.options.afterRequest = (meta) => { syncThrowMeta = meta; };
+    await assert.rejects(
+      summarizeWithChain(fSync.args),
+      (e) => e?.code === 'ECONNRESET' || (e?.code === 'SUMMARY_ALL_FAILED' && e?.failures?.some((x) => x?.code === 'ECONNRESET')),
+    );
+    assert.equal(streamCalled, 1);
+    assert.equal(syncThrowMeta?.requestStarted, true);
+  } finally {
+    if (ownNow) Object.defineProperty(performance, 'now', ownNow);
+    else delete performance.now;
+  }
+});
 console.log(JSON.stringify({passed:rows.filter(x=>x.pass).length,failed:rows.filter(x=>!x.pass).length,results:rows},null,2));if(rows.some(x=>!x.pass))process.exitCode=1;
