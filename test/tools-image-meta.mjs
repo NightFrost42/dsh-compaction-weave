@@ -10,7 +10,7 @@ import { decorateCompactCommand } from '../lib/command-compact.js';
 import { resolveConfig } from '../lib/config.js';
 import { probeDiskLiveness } from '../lib/disk-liveness.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
-import { buildSpanCheckpointWithMetadata } from '../lib/engine/parallel-fold.js';
+import { buildSpanCheckpointWithMetadata } from '../lib/engine/checkpoint-build.js';
 import { appendMissingFileNoticeToCheckpointBlocks, canonicalMessageBytes, combineBatchResults } from '../lib/engine/shared.js';
 import { buildBiliMigrationPlan, detectBiliSession } from '../lib/foreign-fold.js';
 import { CompactionArchive, HISTORY_TOOLS, sanitizeLabelCandidate, spanEntries } from '../lib/history.js';

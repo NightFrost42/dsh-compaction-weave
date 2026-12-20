@@ -3454,7 +3454,7 @@ await test('aff2666-audit-remediation-all-verified-p0-p1-p2-and-extra-guards', a
       _estimateCheckpointTokens: () => 50,
       _emitReinjectMeasured: () => { emitCount += 1; },
     };
-    const { buildSpanCheckpointWithMetadata } = await import('../lib/engine/parallel-fold.js');
+    const { buildSpanCheckpointWithMetadata } = await import('../lib/engine/checkpoint-build.js');
     const spanIoCache = { livenessBySummary: new Map(), reinjectByLimits: new Map() };
     const FakeSess = {
       id: 's-p114',

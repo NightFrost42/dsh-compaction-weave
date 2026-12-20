@@ -7,10 +7,8 @@ import { selectCachePreservingRange } from '../lib/cache-policy.js';
 import { resolveConfig } from '../lib/config.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
 import { validateSessionMemoryReuse } from '../lib/engine/audit-runner.js';
-import {
-  buildSpanCheckpointWithMetadata,
-  generateValidatedPrecomputedSpan,
-} from '../lib/engine/parallel-fold.js';
+import { buildSpanCheckpointWithMetadata } from '../lib/engine/checkpoint-build.js';
+import { generateValidatedPrecomputedSpan } from '../lib/engine/parallel-fold.js';
 import { memorySourceRefs } from '../lib/memory-policy.js';
 import { approxTokens, blocksToText } from '../lib/meter.js';
 import { buildCompactionInstruction } from '../lib/prompt.js';

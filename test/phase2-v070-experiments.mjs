@@ -17,7 +17,7 @@ import {
 } from '../lib/config.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
 import { DEFAULT_DYNAMIC_CHECKPOINT_ESTIMATE } from '../lib/engine/auto-pressure.js';
-import { buildSpanCheckpointWithMetadata } from '../lib/engine/parallel-fold.js';
+import { buildSpanCheckpointWithMetadata } from '../lib/engine/checkpoint-build.js';
 import { CompactionArchive } from '../lib/history.js';
 import { buildCacheHealthRouteKey } from '../lib/cache-health.js';
 import { JIT_HIGH_WATER_RATIO } from '../lib/session-memory.js';
