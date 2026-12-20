@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { selectCachePreservingRange } from '../lib/cache-policy.js';
 import { resolveCompactSpec, resolveConfig } from '../lib/config.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
-import { matchDynamicNotSmallerError } from '../lib/engine/fallback-guards.js';
+import { matchDynamicNotSmallerError } from '../lib/engine/auto-pressure.js';
 import { approxTokens, blocksToText } from '../lib/meter.js';
 import { buildCompactionInstruction } from '../lib/prompt.js';
 import { EN_V2_SECTION_TITLES } from '../lib/validate.js';

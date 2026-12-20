@@ -6,7 +6,7 @@ import { DEFAULT_CONFIG as policy, resolveEffectivePreserveUserTokens, resolveMa
   resolvePreserveQuoteByteLimits } from '../../lib/config.js';
 import { selectSessionMemory } from '../../lib/region.js';
 import { approxTokens, blocksToText } from '../../lib/meter.js';
-import { audit } from '../../lib/engine/fallback-guards.js';
+import { audit } from '../../lib/engine/audit-runner.js';
 import { buildSpanCheckpointWithMetadata } from '../../lib/engine/parallel-fold.js';
 import { estimateCheckpointTokens } from '../../lib/engine/routing-budget.js';
 import { compileAndValidateCheckpoint } from '../../lib/checkpoint-compile.js';

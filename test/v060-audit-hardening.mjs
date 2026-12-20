@@ -27,7 +27,7 @@ import { continuationCallBudget } from '../lib/continuation-budget.js';
 import { ContinuationProgressStore } from '../lib/continuation-progress.js';
 import { extractDateGroundings, renderDateGrounding } from '../lib/date-grounding.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
-import { splitAuditLost } from '../lib/engine/fallback-guards.js';
+import { splitAuditLost } from '../lib/engine/audit-runner.js';
 import { buildPrecomputedSliceSpec, generateValidatedPrecomputedSpan, handleConcurrentSliceReady } from '../lib/engine/parallel-fold.js';
 import { clearInMemoryBreaker } from '../lib/engine/recovery.js';
 import { parseCompactSubcommand } from '../lib/command-compact.js';

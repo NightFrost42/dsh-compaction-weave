@@ -12,7 +12,7 @@ import {
   MAX_INSTANT_PIN_TOKENS,
   buildAuditFallbackPayloadDetailed,
 } from '../lib/audit-fallback.js';
-import { resolveDeferralReasonCode } from '../lib/engine/fallback-guards.js';
+import { resolveDeferralReasonCode } from '../lib/engine/auto-pressure.js';
 import {
   AUDIT_KERNEL_VERSION,
   LIFECYCLE_RULES_VERSION,

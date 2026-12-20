@@ -860,7 +860,7 @@ await test('c-fix-8k-continuation-workreport-strip-and-deferral-vs-hardwall', as
 
   // Deferral contract: CONTINUATION_TOO_LARGE is deferrable below messageBudgetTokens,
   // whereas CONTINUATION_REQUIREMENTS_TOO_LARGE remains strictly non-deferrable.
-  const { resolveDeferralReasonCode } = await import('../lib/engine/fallback-guards.js');
+  const { resolveDeferralReasonCode } = await import('../lib/engine/auto-pressure.js');
   assert.equal(
     resolveDeferralReasonCode(Object.assign(new Error('too large'), { code: 'CONTINUATION_TOO_LARGE' })),
     'CONTINUATION_TOO_LARGE',

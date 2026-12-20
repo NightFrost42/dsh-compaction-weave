@@ -2,7 +2,7 @@
 // 只调用生产溯源审计及错误映射，不实现撤回时序推断。
 // 同一时间线保留可接受与不可接受的主张。
 import { auditInstructionProvenance, summarizeProvenanceFailures } from '../../lib/audit.js';
-import { buildProvenanceError } from '../../lib/engine/fallback-guards.js';
+import { buildProvenanceError } from '../../lib/engine/audit-runner.js';
 import { buildMessage } from './session.mjs';
 
 const grant = '允许重启服务。';

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { selectCachePreservingRange } from '../lib/cache-policy.js';
 import { resolveConfig } from '../lib/config.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
-import { validateSessionMemoryReuse } from '../lib/engine/fallback-guards.js';
+import { validateSessionMemoryReuse } from '../lib/engine/audit-runner.js';
 import {
   buildSpanCheckpointWithMetadata,
   generateValidatedPrecomputedSpan,
