@@ -228,17 +228,18 @@ await runExample('S3.92.forged', row => assert.equal(row.actual.parentLocated, f
 await runExample('S3.81.complete', row => assert.ok(row.evidence.selected.length > 0));
 await runExample('S4.pending.breaker', row => {
   assert.equal(row.evidence.verification, 'verified');
-  assert.equal(row.actual.resumeVisible, false);
+  assert.equal(row.actual.resumeVisible, true);
+  assert.deepEqual(row.actual, row.expected);
 });
 await runExample('S4.pending.top-level-breaker', row => {
   assert.equal(row.evidence.status.historical, 'CONTINUATION_PENDING_RANGE');
-  assert.deepEqual([row.actual.sourceChanged, row.actual.canResume, row.actual.resumeVisible], [false, true, false]);
-  assert.deepEqual(row.failures, ['resumeVisible']);
+  assert.deepEqual([row.actual.sourceChanged, row.actual.canResume, row.actual.resumeVisible], [false, true, true]);
+  assert.deepEqual(row.failures, []);
 });
 await runExample('S4.pending.unloaded', row => {
   assert.equal(row.evidence.verification, 'unverified_unloaded');
-  assert.deepEqual(row.actual, { sourceChanged: false, unverified: false, canResume: false, resumeVisible: false,
-    error: 'CONTINUATION_PENDING_RANGE', budgetAsRemaining: true });
+  assert.deepEqual(row.actual, { sourceChanged: false, unverified: true, canResume: false, resumeVisible: false,
+    error: null, budgetAsRemaining: false });
 });
 await runExample('S4.cancel-reopen', row => {
   assert.deepEqual(row.actual, row.expected);
@@ -247,11 +248,11 @@ await runExample('S4.cancel-reopen', row => {
 });
 await runExample('S4.abort.searchBatchScoped.before', row => {
   assert.equal(row.evidence.phase, 'pre_aborted');
-  assert.deepEqual(row.actual, { returnedDespiteAbort: true, retryFound: true });
+  assert.deepEqual(row.actual, { returnedDespiteAbort: false, retryFound: true });
 });
-await runExample('S4.pending.orphan', row => assert.equal(row.actual.budgetAsRemaining, true));
-await runExample('S4.invalid.read', row => assert.deepEqual(row.actual, { duplicate: true, matchesUncached: false, equivalentReused: true }));
-await runExample('S4.truncated.batch', row => assert.equal(row.subReason, 'dedup_blocked'));
+await runExample('S4.pending.orphan', row => assert.equal(row.actual.budgetAsRemaining, false));
+await runExample('S4.invalid.read', row => assert.deepEqual(row.actual, { duplicate: false, matchesUncached: true, equivalentReused: true }));
+await runExample('S4.truncated.batch', row => assert.deepEqual(row.actual, row.expected));
 await runExample('S4.preset-chat', row => assert.deepEqual(row.diagnostics, ['B2']));
 await runExample('S5.spawn', row => {
   const { rounds } = row.evidence;

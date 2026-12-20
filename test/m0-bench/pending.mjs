@@ -15,7 +15,7 @@ const client = readFileSync(new URL('../../lib/client.js', import.meta.url), 'ut
 const start = client.indexOf('const isMigrationResume = resumable.trigger');
 const end = client.indexOf('const resumePercent =', start);
 assert.ok(start >= 0 && end > start);
-const computeEntry = runInNewContext('(resumable, statusLastFailureCode) => { ' +
+const computeEntry = runInNewContext('(resumable) => { ' +
   client.slice(start, end) + 'return { isSourceChanged, discardOnly }; }');
 
 // 在临时根注册进程内状态路由，返回读取服务端和客户端判定的函数，RPC 出错即抛出。
@@ -54,8 +54,9 @@ export function createStatusReader(root, { engine, session }, loaded = true) {
     const { sourceChanged, orphanedPending, remainingNodes, remainingTokens, lastErrorCode, canAutoResume, completedChunks } = resumable;
     const historical = breaker?.lastFailureCode ?? lastFailureCode ?? null;
     return { serverStatus: resumable.status, sourceChanged, orphanedPending, remainingNodes, remainingTokens,
-      unverified: resumable.unverified === true || resumable.status === 'unverified_unloaded', lastErrorCode, canAutoResume, completedChunks,
-      historical, ...computeEntry(resumable, historical) };
+      verificationState: resumable.verificationState, initialTotalTokens: resumable.initialTotalTokens,
+      unverified: resumable.verificationState === 'unverified_unloaded', lastErrorCode, canAutoResume, completedChunks,
+      historical, ...computeEntry(resumable) };
   };
 }
 

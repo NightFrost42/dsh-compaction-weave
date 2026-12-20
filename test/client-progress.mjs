@@ -1733,6 +1733,34 @@ for (const language of ['zh', 'en']) {
     h.unmount();
   });
 
+  // Only the current verification can permit continuation. Healthy or unverified work needs discard confirmation.
+  for (const verificationState of ['verified_valid', 'unverified_unloaded', 'range_conflict']) {
+    await test(language + '-checkpoint-actions-' + verificationState, async () => {
+      const orphanedPending = verificationState === 'verified_valid';
+      const resumable = {
+        jobId: 'pending', trigger: 'pressure', status: 'interrupted', remainingNodes: 2,
+        lastErrorCode: 'CONTINUATION_PENDING_RANGE', verificationState, sourceChanged: false, orphanedPending,
+      };
+      const h = mountProgressCard({ language, handler: () => ({
+        active: false, phase: 'idle', resumable, lastFailureCode: 'CONTINUATION_PENDING_RANGE',
+      }) });
+      h.render({ sessionId: 'pending' });
+      const tree = await h.settle();
+      const banner = find(tree, node => node.props?.['data-compaction-resumable'] === 'pending');
+      assert.ok(banner);
+      if (orphanedPending) assert.match(textOf(banner), language === 'zh' ? /核验通过.*\/compact.*费用/ : /verified.*\/compact.*charges/i);
+      if (verificationState === 'unverified_unloaded') {
+        assert.match(textOf(banner), language === 'zh' ? /暂未核验.*尚未载入/ : /not yet verified.*not loaded/i);
+      }
+      assert.equal(Boolean(h.byAction(banner, 'resume-compaction')), verificationState === 'range_conflict');
+      h.byAction(banner, 'discard-resume').props.onClick();
+      const confirm = await h.settle();
+      assert.ok(h.byAction(confirm, 'discard-resume-confirm'));
+      assert.equal(h.requests.some(request => request.method === 'discard-resume'), false);
+      h.unmount();
+    });
+  }
+
   await test(`${language}-resumable-source-changed-and-orphaned-pending-one-click-discard`, async () => {
     let resumable = {
       jobId: 'pending-orphan-1',

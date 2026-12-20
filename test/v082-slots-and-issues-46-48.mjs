@@ -994,12 +994,15 @@ await test('w008-partial-wave-still-rejects-when-protected-system-exceeds-reduct
         return e?.code === 'CONTINUATION_TOO_LARGE' && e?.throwSite === 'budget-arith-exhausted';
       },
     );
+    // The aggregate system head must never acquire a message coordinate in a saved diagnostic.
+    assert.deepEqual(err.topRetainedContributor, { category: 'system-head', tokens: before.nodes[0].tokens });
     assert.equal(sawPartialWave, true, 'expected selectContinuationWave to return a partial wave (wave.limited === true)');
     assert.equal(f.contCalls.length, 0, 'infeasible fullRange must abort before any continuation LLM summary call');
     const diagFiles = fs.readdirSync(f.engine.diagnostics.root).filter((fn) => fn.endsWith('.json'));
     assert.equal(diagFiles.length, 1, 'expected 1 diagnostic file');
     const saved = JSON.parse(fs.readFileSync(join(f.engine.diagnostics.root, diagFiles[0]), 'utf8'));
     assert.equal(saved.errors[0].throwSite, 'budget-arith-exhausted');
+    assert.deepEqual(saved.errors[0].topRetainedContributor, err.topRetainedContributor);
   } finally {
     await f.cleanup();
   }

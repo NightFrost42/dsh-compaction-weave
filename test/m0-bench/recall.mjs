@@ -130,14 +130,21 @@ async function runCancelledScan(archive, input, execute, timing) {
   const timer = input.mode === 'timer' ? delay(0).then(() => controller.abort()) : null;
   if (['hot', 'before'].includes(input.mode)) controller.abort();
   const preAborted = controller.signal.aborted;
-  const output = await execute(controller.signal);
+  // A normal result (even a false miss) cannot substitute for host cancellation.
+  let cancelled = false;
+  try {
+    await execute(controller.signal);
+  } catch (error) {
+    assert.equal(error, controller.signal.reason);
+    cancelled = true;
+  }
   const ended = performance.now();
   const inTime = controller.signal.aborted;
   await timer;
   assert.ok(controller.signal.aborted);
   Object.assign(timing, stats, { cancelMs: inTime ? ended - abortedAt : null });
   const phase = preAborted ? 'pre_aborted' : inTime ? 'aborted_in_flight' : 'timer_after_completion';
-  return { phase, returnedDespiteAbort: inTime ? hasArchivedBody(output, input) : 'coverage_insufficient' };
+  return { phase, returnedDespiteAbort: inTime ? !cancelled || stats.readsAfterAbort !== 0 : 'coverage_insufficient' };
 }
 
 // 用临时归档执行中止与立即重查，返回命中证据。读段数、枚举数和耗时只写入 timing。
