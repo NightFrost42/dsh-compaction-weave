@@ -87,9 +87,9 @@ function applyScanProbe(archive, input, controller) {
   const stats = { reads: 0, enumerations: 0, readsAfterAbort: 0 };
   const enumerate = input.path === 'read' ? 'listSpans' : '_listSpansForSearch';
   const list = archive[enumerate].bind(archive);
-  archive[enumerate] = async id => {
+  archive[enumerate] = async (id, options) => {
     stats.enumerations++;
-    const spans = await list(id);
+    const spans = await list(id, options);
     return input.mode === 'legacy' ? spans.map(({ startSeq, endSeq, ...span }) => span) : spans;
   };
   const method = input.mode === 'parent' ? '_locateAndReadExternalScopedSpan' : 'readSpan';

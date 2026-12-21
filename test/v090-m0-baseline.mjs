@@ -222,10 +222,23 @@ await runExample('S3.91.changes', row => assert.deepEqual(row.actual, {
   candidates: [], verbatimPreserved: true, referenceChangesPreserved: true,
 }));
 await runExample('S3.81.hard-wall', row => {
+  assert.deepEqual(row.actual, row.expected);
   assert.ok(row.actual.retreated && row.evidence.after <= row.evidence.exitLine);
+  assert.ok(row.evidence.after < row.evidence.hardWall);
+  assert.deepEqual(row.evidence.selected, row.evidence.replaced);
 });
 await runExample('S3.92.forged', row => assert.equal(row.actual.parentLocated, false));
-await runExample('S3.81.complete', row => assert.ok(row.evidence.selected.length > 0));
+await runCheck('S3.81 unserved parallel batches survive below the hard wall', async () => {
+  for (const mode of ['partial', 'complete', 'retry', 'reopen']) {
+    const row = await runSample(samples.find(sample => sample.id === 'S3.81.' + mode));
+    assert.equal(row.outcome, missing);
+    assert.equal(row.costs.actual_bill, missing);
+    assert.deepEqual(row.actual, row.expected, mode);
+    assert.ok(row.evidence.unserved.length && row.evidence.totalTokens < row.evidence.hardWall, mode);
+    assert.deepEqual(row.evidence.selected, [], mode);
+    assert.deepEqual(row.evidence.replaced, [], mode);
+  }
+});
 await runExample('S4.pending.breaker', row => {
   assert.equal(row.evidence.verification, 'verified');
   assert.equal(row.actual.resumeVisible, true);

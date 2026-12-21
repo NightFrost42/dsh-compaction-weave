@@ -960,7 +960,7 @@ await test('issue66-capability-scoped-cross-fork-read-only-archive-resolution', 
     await archive.writeSpan({
       sessionId: parentSid,
       compactionId: 'weave-parent-stub',
-      entries: [{ seq: 6, type: 'tool/result', role: 'tool', text: 'PARENT_MASKED_STUB_NEEDLE full tool payload' }],
+      entries: [{ seq: 2, type: 'tool/result', role: 'tool', text: 'PARENT_MASKED_STUB_NEEDLE full tool payload' }],
     });
     await archive.writeSpan({
       sessionId: parentSid,
@@ -1028,7 +1028,7 @@ await test('issue66-capability-scoped-cross-fork-read-only-archive-resolution', 
             content: [
               {
                 type: 'text',
-                text: `${headPreviewPrefix}[Output masked; archived at weave-parent-stub seq=6; preview=lines; omitted 4000 chars of 4300. Call history_read({ compactionId: "weave-parent-stub", seq: 6 }) if exact output is needed.]`,
+                text: `${headPreviewPrefix}[Output masked; archived at weave-parent-stub seq=2; preview=lines; omitted 4000 chars of 4300. Call history_read({ compactionId: "weave-parent-stub", seq: 2 }) if exact output is needed.]`,
               },
             ],
           },
@@ -1085,7 +1085,7 @@ await test('issue66-capability-scoped-cross-fork-read-only-archive-resolution', 
     // 3. history_read works by compactionId, seq, seqs, and attachments on allowlisted spans; rejects unauthorized IDs
     const readByCid = await tools.runTool('history_read', archive, { compactionId: 'weave-parent-allowed', seq: 4 }, exec);
     assert.match(readByCid, /PARENT_ALLOWED_NEEDLE/);
-    const readStubBySeq = await tools.runTool('history_read', archive, { seq: 6 }, exec);
+    const readStubBySeq = await tools.runTool('history_read', archive, { seq: 2 }, exec);
     assert.match(readStubBySeq, /PARENT_MASKED_STUB_NEEDLE/);
     const readBySeqOnly = await tools.runTool('history_read', archive, { seq: 4 }, exec);
     assert.match(readBySeqOnly, /PARENT_ALLOWED_NEEDLE/);
@@ -1268,7 +1268,7 @@ await test('p2-decouple-structured-childArchiveIds-parents-and-tool-stub-markers
     await archive.writeSpan({
       sessionId: parentSid,
       compactionId: 'weave-real-stub',
-      entries: [{ seq: 5, type: 'tool/result', role: 'tool', text: 'REAL_STUB_OUTPUT' }],
+      entries: [{ seq: 4, type: 'tool/result', role: 'tool', text: 'REAL_STUB_OUTPUT' }],
     });
 
     const events = [
@@ -1326,7 +1326,7 @@ await test('p2-decouple-structured-childArchiveIds-parents-and-tool-stub-markers
               text:
                 'Head preview: docs mention records archived at weave-preview-fake. ' +
                 'x'.repeat(180) +
-                '\n[Output masked; archived at weave-real-stub seq=5; preview=lines; omitted 4000 chars of 4300. Call history_read({ compactionId: "weave-real-stub", seq: 5 }) if exact output is needed.]',
+                '\n[Output masked; archived at weave-real-stub seq=4; preview=lines; omitted 4000 chars of 4300. Call history_read({ compactionId: "weave-real-stub", seq: 4 }) if exact output is needed.]',
             }],
           },
         },
@@ -1374,7 +1374,7 @@ await test('p2-decouple-structured-childArchiveIds-parents-and-tool-stub-markers
     assert.equal(collectChildArchiveIds(session, [2], 8).includes('weave-prose-forged'), true);
 
     // 2) Tool stub extraction matches only stub marker itself, rejecting preview-head "archived at weave-preview-fake."
-    const realStubRead = await tools.runTool('history_read', archive, { compactionId: 'weave-real-stub', seq: 5 }, { session });
+    const realStubRead = await tools.runTool('history_read', archive, { compactionId: 'weave-real-stub', seq: 4 }, { session });
     assert.match(realStubRead, /REAL_STUB_OUTPUT/);
     const fakePreviewRead = await tools.runTool('history_read', archive, { compactionId: 'weave-preview-fake', seq: 1 }, { session });
     assert.equal(fakePreviewRead.includes('PREVIEW_FAKE_SECRET'), false, 'preview-head prose must not authorize weave-preview-fake');

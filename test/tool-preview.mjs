@@ -7,7 +7,9 @@ import {
   OBSERVATION_MASK_MARKER,
   PERSISTED_OUTPUT_MARKER,
   formatMaskedToolText,
+  planObservationMask,
 } from '../lib/observation-mask.js';
+import { buildToolBatch, computeMeasurement, createSession } from './m0-bench/session.mjs';
 import {
   DEFAULT_PERSISTED_OUTPUT_HEAD_CHARS,
   DEFAULT_PERSISTED_OUTPUT_TAIL_CHARS,
@@ -512,6 +514,19 @@ await test('tier4-salient-prose-activation-vs-fail-open-null', () => {
   assert.ok(preview.middle.includes('EXPLICIT_CONFIG_KEYS'));
 });
 
+for (const duplicate of ['  ', '\t', '---']) {
+  await test('one repeated Markdown separator preserves salient prose ' + JSON.stringify(duplicate), () => {
+    const lines = Array.from({ length: 90 }, (_, i) =>
+      'Review item ' + i + ' in the engineering notes before the next scheduled release.');
+    lines[1] = lines[2] = duplicate;
+    lines[45] = '## Critical Security Constraint';
+    lines[46] = '- Must preserve integer cents in src/billing/ledger.ts and validate every transaction before settlement.';
+    const preview = buildToolPreview(lines.join('\n'), { headChars: 300, tailChars: 300, toolName: 'read_file', target: 'docs/spec.md' });
+    assert.equal(preview?.kind, 'salient-prose');
+    assert.ok(preview.middle.includes(lines[45]) && preview.middle.includes('src/billing/ledger.ts'), preview.middle);
+  });
+}
+
 await test('compute-prose-density-calibration-and-bounded-scan', () => {
   const repetitiveEn =
     'I understand your request carefully. Let me review everything step by step so we can proceed smoothly. Thank you for waiting.\n'.repeat(
@@ -631,6 +646,380 @@ await test('B4-2-relative-strongest-heading-gate-and-B4-3-stem-stopword-query-pa
   // B4.2 query-less mode preserves HEADING_CUE_RE behavior unchanged
   const noQuery = extractSalientProse(doc, { budgetChars: 350 });
   assert.ok(noQuery.includes('## Summary Decisions') || noQuery.includes('src/billing/ledger.ts'));
+});
+
+await test('terminal controls, physical coordinates and complete diagnostic rows', () => {
+  const log = ['\x1b[31mTypeError: first\x1b[0m', '    at first (main.js:2:1)',
+    '0%\r30%\r\x1b]0;hidden\x07done', ...Array(120).fill('INFO polling'),
+    'WARN retry', 'WARN retry', 'ERROR: write', 'ERROR: write',
+    'Traceback (most recent call last):', '  File "end.py", line 42', '[exit code: 17]'];
+  const preview = buildToolPreview(log.join('\r\n'), { headChars: 200, tailChars: 200, lineOffset: 10 });
+  assert.equal(preview.kind, 'diagnostic');
+  assert.match(preview.middle, /\[L11\] TypeError: first/);
+  assert.match(preview.middle, /\[L13\] done/);
+  assert.match(preview.middle, /INFO polling \(×120\)/);
+  assert.equal(preview.middle.split('WARN retry').length, 3);
+  assert.equal(preview.middle.split('ERROR: write').length, 3);
+  assert.match(preview.middle, /File "end.py", line 42/);
+  assert.match(preview.middle, /\[L140\] \[exit code: 17\]/);
+  assert.doesNotMatch(preview.middle, /\x1b|hidden|%|\r/);
+  assert.ok(preview.keptChars <= 400);
+});
+
+await test('double CR before a Windows newline keeps the last frame and physical line numbers', () => {
+  const log = '10%\r50%\r100% done\r\r\n' + 'waiting\r\n'.repeat(8) + 'WARN check output';
+  const preview = buildToolPreview(log, { headChars: 150, tailChars: 150 });
+  assert.match(preview.middle, /\[L1\] 100% done\n\[L2\] waiting \(×8\)\n\[L10\] WARN check output/);
+  assert.doesNotMatch(preview.middle, /10%|50%|\r/);
+});
+
+await test('time-only repeats keep values, OSC hyperlinks and search path groups', () => {
+  const rows = Array.from({ length: 50 }, (_, i) =>
+    '2026-12-21T02:30:' + String(i).padStart(2, '0') + 'Z heartbeat ' + (i < 20 ? 'A' : 'B'));
+  rows.push('\x1b]8;;https://example.org\x1b\\open\x1b]8;;\x1b\\');
+  const options = { headChars: 160, tailChars: 160 };
+  const preview = buildToolPreview(rows.join('\n'), options);
+  assert.match(preview.middle, /heartbeat A \(×20\)/);
+  assert.match(preview.middle, /\[L21\].*heartbeat B \(×30\)/);
+  assert.match(preview.middle, /\[L51\] open/);
+  const paths = ['src/very/long/folder/first.js', 'D:\\workspace\\other\\second.js'];
+  const hits = paths.flatMap(path => [3, 8, 13, 42].map(i => path + ':' + i + ':5:hit ' + i));
+  const search = buildToolPreview(hits.join('\n'), { ...options, toolName: 'rg' });
+  for (const path of paths) assert.equal(search.middle.split(path).length, 2);
+  for (const i of [3, 8, 13, 42]) assert.equal(search.middle.split(i + ':5:hit ' + i).length, 3);
+  assert.ok(search.keptChars <= 320);
+});
+
+await test('syslog and compose timestamps stay with their rows while grep keeps real paths', () => {
+  const options = { headChars: 300, tailChars: 300, toolName: 'grep' };
+  for (const [prefix, close] of [['Dec 21 ', ''], ['api-1  | 2026-12-21 ', ''], ['api [2026-12-21 ', ']'],
+    ['api [', ']'], ['api [2026-12-21 ', ',123]'], ['api [', ',321]']]) {
+    const rows = [10, 11, 12].map(s => prefix + '12:34:' + s + close + ' serving request');
+    const preview = buildToolPreview('waiting\n'.repeat(5) + rows.join('\n'), options);
+    assert.equal(preview?.kind, 'log');
+    for (const row of rows) assert.ok(preview.middle.includes(row), preview.middle);
+  }
+  for (const path of ['source files/a.js', 'D:\\work dir\\app.js', 'src/app/[id]/page.tsx', 'Makefile', 'src/a|b.js', 'src/a | b.js']) {
+    const hits = [11, 21, 31].map(i => path + ':' + i + ':match').join('\n');
+    const preview = buildToolPreview(hits, options);
+    assert.equal(preview?.middle.split(path).length, 2);
+    for (const i of [11, 21, 31]) assert.ok(preview.middle.includes(i + ':match'));
+  }
+});
+
+await test('zero diagnostics collapse in progress frames and logs without hiding a nonzero error', () => {
+  const options = { headChars: 300, tailChars: 300 };
+  const frames = Array.from({ length: 120 }, (_, i) => 'step ' + i + ' 0 failed');
+  assert.equal(buildToolPreview(frames.join('\r'), options)?.head, frames.at(-1));
+  const clean = 'INFO 0 failed, 0 errors, 0 warnings, failed: 0, 0 exceptions, warnings: 0, exceptions=0';
+  const alert = 'INFO 0 failed, 1 error';
+  const rows = [...Array(60).fill(clean), alert, alert, ...Array(60).fill(clean)];
+  const preview = buildToolPreview(rows.join('\n'), options);
+  assert.ok(preview?.middle.includes(clean + ' (×60)'), preview?.middle);
+  assert.equal(preview.middle.split(alert).length, 3);
+  assert.ok(preview.keptChars <= 600);
+});
+
+await test('object clusters preserve common fields and exact first and last IDs', () => {
+  const items = Array.from({ length: 32 }, (_, i) => ({ id: JSON.rawJSON(String(9223372036854775800n + BigInt(i))),
+    status: i ? 'sent' : 'new', ...(i === 8 && { optional: true }) }));
+  for (const value of [items, { rows: items }]) {
+    const preview = buildToolPreview(JSON.stringify(value), { headChars: 150, tailChars: 150 });
+    assert.match(preview.middle, /common fields \(2\): id, status/);
+    assert.match(preview.middle, /\[0\]: 9223372036854775800, "new"/);
+    assert.match(preview.middle, /\[31\]: 9223372036854775831, "sent"/);
+    assert.ok(preview.keptChars <= 300);
+  }
+  const mixed = buildToolPreview('[{"x":0},{"y":1},{"x":2}]', { headChars: 300 });
+  assert.doesNotMatch(mixed.middle, /common fields/);
+});
+
+await test('terminal refresh preserves alerts and obeys the shared deadline on a single physical row', () => {
+  const options = { headChars: 200, tailChars: 200 };
+  const progress = 'TypeError: interrupted\r' + 'loading\r'.repeat(3000) + 'done';
+  const preview = buildToolPreview(progress, options);
+  assert.match(preview.head, /TypeError: interrupted done/);
+  assert.doesNotMatch(preview.head, /loading/);
+  const clock = globalThis.performance;
+  let ticks = 0;
+  try {
+    globalThis.performance = { now: () => ticks++ * 10 };
+    assert.equal(buildToolPreview(progress, options), null);
+    assert.equal(ticks, 5);
+  } finally {
+    globalThis.performance = clock;
+  }
+});
+
+await test('repeated noise cannot displace terminal diagnostics, adjacent evidence or the closing line', () => {
+  const prefix = Array.from({ length: 60 }, (_, i) => 'worker ' + i + '\nwaiting\nwaiting\n').join('');
+  for (const evidence of [
+    ['java.lang.IllegalStateException: stopped', '    at demo.Parser.parse(Parser.java:17)', '    at demo.Main.run(Main.java:8)'],
+    ['Segmentation fault (core dumped)'], ['SIGSEGV'], ['SIGABRT'],
+    ['Traceback (most recent call last):', '  File "load.py", line 4', '    load_records(data)', 'ValueError: malformed'],
+    ['source.ts:3:2: error TS2322: mismatch', 'expected: boolean', 'actual: string'],
+  ]) {
+    const input = prefix + evidence.join('\n') + '\n' + 'shutdown\n'.repeat(30) + 'finished';
+    const preview = buildToolPreview(input, { headChars: 180, tailChars: 180 });
+    for (const line of [...evidence, 'finished']) assert.ok(preview.middle.includes(line), preview.middle);
+    assert.ok(preview.keptChars <= 360);
+  }
+});
+
+const noisyBuild = Array.from({ length: 400 }, (_, i) => 'worker ' + i + '\nwaiting\nwaiting\n').join('');
+await test('plural alerts survive progress refresh, long build logs and masked output', () => {
+  const options = { compactionId: 'plural', seq: 4, headChars: 300, tailChars: 300 };
+  const alerts = ['INFO 0 failed, 2 errors', '0 warnings, 2 failures', '2 warnings', '2 exceptions'];
+  const frames = buildToolPreview([...alerts, 'finished'].join('\r'), options);
+  const text = noisyBuild + alerts.join('\n') + '\n' + noisyBuild;
+  const preview = buildToolPreview(text, options);
+  const mask = formatMaskedToolText(text, options);
+  assert.ok(preview.keptChars <= 600);
+  assert.equal(preview.tail, text.slice(-300));
+  for (const alert of alerts) {
+    assert.ok(frames.head.includes(alert), alert);
+    assert.ok(preview.middle.includes(alert), alert);
+    assert.ok(mask.includes(alert), alert);
+  }
+});
+
+const buildContext = 'compiling ' + 'module/'.repeat(9) + 'main.js\n';
+const buildAlerts = ['INFO 2 errors', '2 warnings', '2 failures', '2 exceptions'];
+for (const [name, body, expected] of [
+  ['ordinary context', buildAlerts.join('\n'), buildAlerts],
+  ['ten alerts', Array.from({ length: 10 }, (_, i) => 'worker ' + i + ' reports 2 exceptions').join('\n'),
+    ['worker 0 reports 2 exceptions', 'worker 1 reports 2 exceptions']],
+  ['benign counters', '0 exceptions\n'.repeat(60) + '2 errors', ['2 errors']],
+  ['timestamped CR', '12:34:10 INFO 2 failures\r12:34:11 done', ['12:34:10 INFO 2 failures']],
+]) {
+  await test('middle alerts retain the raw build tail with ' + name, () => {
+    const options = { compactionId: 'bounded', seq: 4, headChars: 300, tailChars: 300 };
+    const text = noisyBuild + buildContext + body + '\n' + buildContext + 'linking ' + 'x'.repeat(80) + '\n' + noisyBuild;
+    const preview = buildToolPreview(text, options);
+    const mask = formatMaskedToolText(text, options);
+    assert.equal(preview?.kind, 'diagnostic');
+    assert.equal(preview.tail, text.slice(-300));
+    assert.equal(mask.slice(mask.indexOf('\n') + 1), preview.middle + '\n' + preview.tail);
+    assert.ok(codePointLength(preview.middle) + codePointLength(preview.tail) <= 600);
+    for (const alert of expected) {
+      assert.ok(preview.middle.includes(alert), preview.middle);
+      assert.ok(mask.includes(alert), mask);
+    }
+  });
+}
+
+for (const ending of [
+  ['Command terminated by signal 9', 'time 0:12.5'],
+  ['Killed', 'real 0m4.01s', 'user 0m2.10s', 'sys 0m0.02s'],
+  ['exitCode=137', 'cleanup complete'],
+  ['SIGKILL', 'cleanup complete'],
+  ['artifact upload incomplete', 'elapsed 4s', 'cleanup complete'],
+]) {
+  await test('build tail survives preview and observation mask: ' + ending[0], () => {
+    const text = noisyBuild + ending.join('\n') + '\n';
+    const options = { headChars: 300, tailChars: 300 };
+    const preview = buildToolPreview(text, options);
+    assert.ok(preview && preview.keptChars <= 600);
+    const session = createSession(buildToolBatch([text]));
+    const plan = planObservationMask(session, computeMeasurement(session), 0,
+      { ...options, compactionId: 'build', onlySeqs: new Set([session.surface.nodes.at(-1)]) });
+    const stub = plan.targets[0].nextContent[0].text;
+    for (const line of ending) {
+      assert.ok(preview.middle.includes(line), 'preview lost ' + line);
+      assert.ok(stub.includes(line), 'mask lost ' + line);
+    }
+    assert.ok(stub.includes('waiting (×2)') && Buffer.byteLength(stub) < Buffer.byteLength(text));
+  });
+}
+
+const cleanup = Array.from({ length: 16 }, (_, i) => 'cleanup step ' + String(i).padStart(2, '0')).join('\n');
+for (const [retry, endings] of [
+  ['', ['Killed', 'SIGINT', 'SIGPIPE', 'exitCode=137']],
+  ['retry after signal 9\n', ['exitCode=137', '[exit code: 137]', 'SIGKILL']],
+]) {
+  for (const ending of endings) {
+    await test('mask preserves raw tail before cleanup: ' + (retry ? 'retry + ' : '') + ending, () => {
+      const text = noisyBuild + retry + noisyBuild + ending + '\n' + cleanup;
+      const options = { compactionId: 'tail', seq: 4, toolName: 'bash' };
+      const mask = formatMaskedToolText(text, options);
+      assert.ok(text.slice(-300).includes(ending));
+      assert.ok(mask.includes(ending) && mask.includes('cleanup step 15'), mask);
+      if (retry) {
+        assert.ok(mask.includes(retry.trim()), mask);
+        const unfolded = formatMaskedToolText(text.replaceAll('waiting\nwaiting\n', ''), options);
+        assert.ok(unfolded.includes(ending), unfolded);
+      }
+      assert.ok(buildToolPreview(text, { headChars: 300, tailChars: 300 }).keptChars <= 600);
+    });
+  }
+}
+
+await test('process termination inside folded logs remains visible outside both slices', () => {
+  const signals = ['Killed', 'SIGINT', 'SIGPIPE', 'SIGHUP', 'SIGQUIT'];
+  const preview = buildToolPreview(noisyBuild + signals.join('\n') + '\n' + noisyBuild, { headChars: 300, tailChars: 300 });
+  for (const signal of signals) assert.ok(preview.middle.includes(signal), signal);
+  assert.ok(preview.keptChars <= 600);
+});
+
+const denseCleanup = Array.from({ length: 40 }, (_, i) => 'rm f' + String(i).padStart(2, '0')).join('\n');
+for (const ending of ['Killed', 'SIGINT', 'SIGPIPE', 'worker stopped']) {
+  await test('dense cleanup cannot displace the raw tail after ' + ending, () => {
+    const text = noisyBuild + ending + '\n' + denseCleanup;
+    const mask = formatMaskedToolText(text, { compactionId: 'dense', seq: 4, headChars: 300, tailChars: 300 });
+    assert.ok(mask.includes(ending), mask);
+    const [head, tail] = mask.split(/\n\[Output masked;[^\n]*\]\n/);
+    assert.equal(tail, text.slice(-300));
+    assert.ok(codePointLength(head) + codePointLength(tail) <= 600);
+  });
+}
+
+await test('an oversized progress row cannot consume the log head', () => {
+  const preview = buildToolPreview(noisyBuild + 'x'.repeat(560) + '\nfinished', { headChars: 300, tailChars: 300 });
+  assert.ok(preview.middle.includes('waiting (×2)') && preview.middle.includes('finished'));
+  assert.ok(preview.keptChars <= 600);
+});
+
+const tapCases = Array.from({ length: 120 }, (_, i) => 'ok ' + (i + 1) + ' - case ' + i);
+tapCases[60] = 'ok 61 - handles SIGTERM correctly';
+tapCases[90] = 'not ok 91 - restore session failed';
+for (const [name, input, kind, evidence] of [
+  ['TAP', 'TAP version 13\n' + tapCases.join('\n'), 'test-output', tapCases[90]],
+  ['Jest', 'PASS setup.test.js\n'.repeat(40) + '  ✓ handles SIGTERM correctly\n' + 'PASS more.test.js\n'.repeat(40) +
+    'FAIL restore.test.js\n  ● restore session failed\nTests: 1 failed, 80 passed\n', 'test-output', 'restore session failed'],
+  ['diff', 'diff --git a/app.js b/app.js\n--- a/app.js\n+++ b/app.js\n@@ -1,41 +1,41 @@\n' +
+    '-previous call\n'.repeat(40) + '-process.on("SIGTERM", old);\n+process.on("SIGTERM", next);\n' +
+    '+current call\n'.repeat(40), 'diff', 'app.js'],
+]) {
+  await test(name + ' treats SIGTERM as part of the input', () => {
+    const preview = buildToolPreview(input, { headChars: 300, tailChars: 300 });
+    assert.equal(preview?.kind, kind);
+    assert.ok(preview.middle.includes(evidence), preview.middle);
+  });
+}
+
+await test('test framework and unified diff win over repeated rows', () => {
+  const cases = [
+    ['test-output', 'PASS spec.test.js\n'.repeat(40) + 'Test Suites: 40 passed\nTests: 40 passed\n'],
+    ['diff', '--- a/a.js\n+++ b/a.js\n@@ -1,30 +1,30 @@\n' + '-old value\n'.repeat(30) + '+new value\n'.repeat(30)],
+  ];
+  for (const [kind, input] of cases) {
+    assert.equal(buildToolPreview(input, { headChars: 160, tailChars: 160 })?.kind, kind);
+  }
+});
+
+await test('search headers follow the final order across normal and alert hits', () => {
+  const path = 'src/very-long-path/subsystem/records.ts';
+  const lines = ['WARN first', 'normal', 'ERROR last', 'done'].map((hit, i) => path + ':' + (i + 1) + ':' + hit);
+  const preview = buildToolPreview(lines.join('\n'), { headChars: 150, tailChars: 150, toolName: 'rg' });
+  assert.equal(preview.middle.split(path).length, 2);
+  assert.match(preview.middle, /1:WARN first\n\[L2\] 2:normal\n\[L3\] 3:ERROR last/);
+});
+
+await test('object cluster keeps end and interior exceptions, or falls back to the shallow outline', () => {
+  const items = Array.from({ length: 20 }, (_, id) => ({ id, file: 'test' }));
+  items[0].prefix = true;
+  items[5].err = 'disk full';
+  Object.assign(items.at(-1), { error: 'permission denied during export', exitCode: 23 });
+  const preview = buildToolPreview(JSON.stringify(items), { headChars: 180, tailChars: 180 });
+  assert.match(preview.middle, /\[0\].*prefix/);
+  assert.match(preview.middle, /\[5\].*err.*disk full/);
+  assert.match(preview.middle, /\[19\].*error.*permission denied during export.*exitCode.*23/);
+  const narrow = items.map(({ file, ...rest }) => rest);
+  const minimal = buildToolPreview(JSON.stringify(narrow), { headChars: 150, tailChars: 150 });
+  assert.match(minimal.middle, /\[19\].*permission denied during export.*exitCode.*23/);
+  items.at(-1).error = 'too long'.repeat(60);
+  const tight = buildToolPreview(JSON.stringify(items), { headChars: 120, tailChars: 120 });
+  assert.doesNotMatch(tight.middle, /common fields/);
+  assert.match(tight.middle, /\[19\].*error, exitCode/);
+});
+
+for (const budget of [400, 600]) {
+  const options = { headChars: budget / 2, tailChars: budget / 2 };
+  await test('nested array expansion reserves later top-level evidence at ' + budget, () => {
+    const rows = Array.from({ length: 24 }, (_, id) => ({
+      id, name: 'resource-production-' + id, location: 'data/dev/v1/item-' + id,
+      revision: 'deployment-2026-12-21', owner: 'operations-team', state: 'reconciled',
+    }));
+    for (const arrays of [{ created: rows, updated: rows }, { created: rows, updated: rows, skipped: rows }]) {
+      const preview = buildToolPreview(JSON.stringify({ ...arrays, error: 'Permission denied', exitCode: 13 }), options);
+      assert.ok(preview.keptChars <= budget);
+      for (const key of Object.keys(arrays)) assert.ok(preview.middle.includes(key + ': array(len=24'));
+      assert.match(preview.middle, /error: "Permission denied"\n  exitCode: 13/);
+    }
+  });
+
+  await test('common JSON diagnostics retain the failing middle row at ' + budget, () => {
+    const rows = Array.from({ length: 180 }, (_, id) => ({ id, error: null, exitCode: 0 }));
+    Object.assign(rows[80], { id: JSON.rawJSON('9223372036854775807'), error: 'Permission denied', exitCode: 13 });
+    const wide = rows.map(row => ({ name: 'file', path: 'src', owner: 'local', state: 'sync', size: 50, ...row }));
+    for (const items of [rows, wide]) {
+      const preview = buildToolPreview(JSON.stringify(items), options);
+      assert.ok(preview.keptChars <= budget);
+      assert.match(preview.middle, /\[80\].*9223372036854775807.*error="Permission denied".*exitCode=13/);
+    }
+  });
+}
+
+for (const [normal, failure] of [
+  [{ error: 0, exitCode: 0 }, { error: 1, exitCode: 13 }],
+  [{ err: '0', exception: 0 }, { err: 'bad file', message: 'Permission denied' }],
+  [{ code: 200, message: 'OK' }, { code: 503, message: 'Permission denied' }],
+  [{ status: 'ok', code: 200, message: 'OK' }, { status: 'failed', code: 503, message: 'Permission denied' }],
+  [{ code: 'OK', message: 'OK' }, { code: 'timeout', message: 'Deadline exceeded' }],
+  [{ message: 'OK' }, { reason: 'stale', message: 'Retry later' }],
+]) {
+  await test('JSON cluster preserves related evidence for ' + JSON.stringify(failure), () => {
+    const rows = Array.from({ length: 180 }, (_, id) => ({ id, ...normal }));
+    Object.assign(rows[80], failure);
+    const preview = buildToolPreview(JSON.stringify(rows), { headChars: 300, tailChars: 300 });
+    const row = preview.middle.split('\n').find(line => line.includes('[80]'));
+    assert.ok(row?.includes('id=80'), preview.middle);
+    for (const [key, value] of Object.entries(failure)) assert.ok(row.includes(key + '=' + JSON.stringify(value)), row);
+    assert.ok(preview.keptChars <= 600);
+  });
+}
+
+for (const zero of ['0.0', '0e0', '-0']) {
+  await test('JSON numeric zero ' + zero + ' leaves room for the failing row', () => {
+    const rows = Array.from({ length: 180 }, (_, id) => ({ id, error: JSON.rawJSON(zero), exitCode: JSON.rawJSON(zero) }));
+    Object.assign(rows[80], { error: 1, exitCode: 13 });
+    const preview = buildToolPreview(JSON.stringify(rows), { headChars: 300, tailChars: 300 });
+    assert.match(preview.middle, /\[80\].*id=80.*error=1.*exitCode=13/);
+    assert.ok(preview.keptChars <= 600);
+  });
+}
+
+await test('JSON failures distinguish explicit status, exception and nonzero exit values from ordinary rows', () => {
+  const rows = Array.from({ length: 30 }, (_, id) => ({ id, status: 'ok', err: 'none', exception: false, exitCode: '0' }));
+  rows[3].status = 503;
+  rows[6].status = 'timeout';
+  rows[8].exception = 'bad state';
+  rows[10].exitCode = '137';
+  rows[12].err = 'missing';
+  const preview = buildToolPreview(JSON.stringify(rows), { headChars: 300, tailChars: 300 });
+  for (const i of [3, 6, 8, 10, 12]) assert.ok(preview.middle.includes('[' + i + ']'), preview.middle);
+  assert.doesNotMatch(preview.middle, /\[11\]/);
+  assert.ok(preview.keptChars <= 600);
+});
+
+await test('551 KiB terminal fallback uses separate cleaned samples without invented line numbers', () => {
+  const input = '\x1b[32m0%\rstart\x1b[0m\n' + 'x'.repeat(551 * 1024) + '\nold\r\x1b[36mfinished\x1b[0m';
+  const preview = buildToolPreview(input, { headChars: 130, tailChars: 140 });
+  assert.equal(preview?.kind, 'terminal');
+  assert.equal(preview.truncatedScan, true);
+  assert.ok(preview.head.startsWith('start') && preview.tail.endsWith('finished'));
+  assert.doesNotMatch(preview.head + preview.tail, /\x1b|\r|\[L\d+\]|0%|old/);
+  assert.ok(preview.keptChars <= 270);
+});
+
+await test('truncated terminal tail never starts inside a surrogate pair', () => {
+  const size = 16 * 1024;
+  const input = '\x1b[32mstart\x1b[0m\n' + 'x'.repeat(551 * 1024) + '\u{1f600}' + 'y'.repeat(size - 1);
+  const preview = buildToolPreview(input, { headChars: 100, tailChars: size });
+  assert.equal(preview?.kind, 'terminal');
+  assert.equal(preview.truncatedScan, true);
+  assert.ok(preview.tail.isWellFormed());
+  assert.equal(preview.tail.length, size - 1);
 });
 
 const passed = results.filter((r) => r.pass).length;

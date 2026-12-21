@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
-import { resolvePendingStatusState, writeResumableCompaction } from '../lib/state.js';
+import { publicOrphanedPendingSummary, resolvePendingStatusState, writeResumableCompaction } from '../lib/state.js';
 import { assertPendingStructure, bindContinuationProgress, freezeContinuation } from '../lib/continuation-pending.js';
 import { CompactionArchive } from '../lib/history.js';
 import { __test as tools } from '../lib/tools.js';
@@ -16,7 +16,7 @@ import { computeContinuationRetention, computeTopRetainedContributor } from '../
 import { failureExplanation, FailureDiagnostics } from '../lib/failure-diagnostics.js';
 import { collectActiveWorkspaceFiles } from '../lib/file-reinject.js';
 import { withStageTraceContext } from '../lib/stage-trace.js';
-import { buildMessage, buildToolBatch, createHarness, createSession } from './m0-bench/session.mjs';
+import { applyEvents, buildMessage, buildToolBatch, computeMeasurement, createHarness, createSession } from './m0-bench/session.mjs';
 import { createStatusReader, runPending, pendingCases } from './m0-bench/pending.mjs';
 import { runValidation, validationCases } from './m0-bench/recall.mjs';
 import { runRoute, routeCases } from './m0-bench/budgets.mjs';
@@ -40,6 +40,33 @@ for (const input of pendingCases) {
     const states = { mutated: 'source_changed', deleted: 'source_changed', invalid: 'invalid', unloaded: 'unverified_unloaded' };
     assert.equal(status.verificationState, states[input.id.split('.').at(-1)] ?? 'verified_valid');
     if (!input.job) assert.deepEqual([status.remainingTokens, status.initialTotalTokens], [null, null]);
+  });
+}
+
+await runCheck('an empty orphan status uses the unloaded defaults', () => {
+  const state = { continuationPending: { id: 'pending', seqs: [1] } };
+  const status = publicOrphanedPendingSummary(state, {});
+  assert.deepEqual(status, publicOrphanedPendingSummary(state));
+  assert.deepEqual([status.verificationState, status.sourceChanged, status.lastErrorCode, status.lastErrorMessage],
+    ['unverified_unloaded', false, null, null]);
+});
+
+for (const reason of ['POLICY_CHANGED', 'FOCUS_CONFLICT', 'RANGE', 'SOURCE_CHANGED', 'INVALID']) {
+  await runCheck('pending RPC after successful source verification: ' + reason, async root => {
+    const { events, seqs, job } = structuredClone(pendingCases.find(input => input.job));
+    const harness = createHarness(root, createSession(events));
+    const { engine, session } = harness;
+    const lastErrorCode = 'CONTINUATION_PENDING_' + reason;
+    try {
+      freezeContinuation(engine.sessionState, session, seqs, 4096);
+      writeResumableCompaction(engine.sessionState, session.id, { ...job, remainingSeqs: seqs,
+        remainingSourceSha256: engine._sourceHashForSeqs(session, seqs), lastErrorCode, lastErrorMessage: reason });
+      const status = await createStatusReader(root, harness)();
+      assert.equal(status.verificationState, 'verified_valid');
+      assert.equal(status.lastErrorCode, ['POLICY_CHANGED', 'FOCUS_CONFLICT'].includes(reason) ? lastErrorCode : null);
+    } finally {
+      engine.dispose();
+    }
   });
 }
 
@@ -419,6 +446,82 @@ await runCheck('retained attribution excludes archived and never labels aggregat
   }
 });
 
+for (const mode of ['estimated', 'rebased', 'empty']) {
+  await runCheck('retained MCP definitions without meter breakdown: ' + mode, () => {
+    const session = createSession(mode === 'empty' ? [] : [buildMessage('user', 'short')]);
+    session.requestHeader = () => ({ system: 'system header', tools: Array.from({ length: 40 },
+      (_, i) => ({ name: 'mcp_tool_' + i, description: 'x'.repeat(500) })) });
+    const fresh = { nodes: session.surface.nodes.map(seq => ({ seq, tokens: 2 })), totalTokens: 6500,
+      baseline: { kind: mode === 'estimated' ? 'estimated' : 'usage' }, breakdown: undefined,
+      staleAnchorRebasedTokens: mode === 'rebased' ? 100 : 0 };
+    const retention = computeContinuationRetention({}, session, fresh, fresh, [], 0, 0);
+    assert.equal(retention.retainedTokens, fresh.totalTokens);
+    assert.ok(retention.headerSysTokens > 0 && retention.toolsTokens > 4000);
+    assert.deepEqual(computeTopRetainedContributor(session, fresh, [], retention),
+      { category: 'tool-definitions', tokens: retention.toolsTokens });
+  });
+}
+
+for (const [field, category] of [['toolsTokens', 'tool-definitions'], ['systemTokens', 'system-head']]) {
+  await runCheck('usage keeps fixed costs when archiving every anchor: ' + field, () => {
+    const session = createSession([buildMessage('assistant', 'anchor'), buildMessage('user', 'tail')]);
+    delete session.requestHeader;
+    const fresh = { nodes: [{ seq: 0, tokens: 1000 }, { seq: 1, tokens: 10 }], totalTokens: 8000,
+      raw: { baseline: { kind: 'usage', coveredThroughSeq: 0 }, breakdown: { [field]: 6500 } } };
+    const retention = computeContinuationRetention({}, session, fresh, fresh, [0], 1000, 0);
+    assert.equal(retention.retainedTokens, 6510);
+    assert.deepEqual(computeTopRetainedContributor(session, fresh, [0], retention), { category, tokens: 6500 });
+  });
+
+  await runCheck('usage preflight rejects fixed costs above the pressure threshold: ' + field, async root => {
+    const session = createSession([buildMessage('user', 'Inspect logs.'), buildMessage('assistant', 'evidence '.repeat(1800))]);
+    const { engine, agent, calls } = createHarness(root, session, { window: 64000, config: { language: 'en' },
+      respond: () => '## Goal\nInspect logs.\n## State\nEvidence archived.\n## Next\nContinue review.\n## Uncertain\nPending verification.' });
+    try {
+      await engine.compactNow(agent, new AbortController().signal, undefined, true);
+      calls.length = 0;
+      applyEvents(session, [{ type: 'turn/start', data: { turn: 1 } }, buildMessage('user', 'Inspect again.'),
+        buildMessage('assistant', 'x'.repeat(4000))]);
+      const before = [...session.surface.nodes];
+      engine.ctx.tokenMeter.measure = s => ({ ...computeMeasurement(s), totalTokens: 45000,
+        baseline: { kind: 'usage', coveredThroughSeq: before.at(-1) }, breakdown: { [field]: 43000 } });
+      const result = await engine.compactIfNeeded(agent, 'pressure', new AbortController().signal);
+      assert.equal(calls.length, 0);
+      assert.equal(result?.reasonCode, 'CONTINUATION_TOO_LARGE');
+      assert.deepEqual(session.surface.nodes, before);
+      assert.ok(!engine.sessionState.read(session.id).continuationPending);
+    } finally {
+      engine.dispose();
+    }
+  });
+}
+
+for (const mode of ['estimated', 'rebased']) {
+  await runCheck('retained attribution honors explicit meter prices without a request header: ' + mode, () => {
+    const session = createSession([buildMessage('user', 'short')]);
+    delete session.requestHeader;
+    for (const [field, category] of [['toolsTokens', 'tool-definitions'], ['systemTokens', 'system-head']]) {
+      const fresh = { nodes: [{ seq: 0, tokens: 2 }], totalTokens: 6502,
+        raw: { baseline: { kind: mode === 'estimated' ? 'estimated' : 'usage' }, breakdown: { [field]: 6500 } },
+        staleAnchorRebasedTokens: mode === 'rebased' ? 100 : 0 };
+      const retention = computeContinuationRetention({}, session, fresh, fresh, [], 0, 0);
+      assert.equal(retention.headerSysTokens, 0);
+      assert.equal(retention.toolsTokens, 0);
+      assert.deepEqual(computeTopRetainedContributor(session, fresh, [], retention), { category, tokens: 6500 });
+    }
+  });
+}
+
+await runCheck('retained attribution tolerates a missing assistant payload and counts the system only once', () => {
+  const session = createSession([buildMessage('system', 'header'), { type: 'assistant/message', surfaceOp: 'append' }]);
+  session.requestHeader = () => ({ system: 'header' });
+  const fresh = { nodes: [{ seq: 0, tokens: 2 }, { seq: 1, tokens: 90 }], totalTokens: 92 };
+  const retention = computeContinuationRetention({}, session, fresh, fresh, [], 0, 0);
+  assert.deepEqual(computeTopRetainedContributor(session, fresh, [], retention),
+    { category: 'assistant-message', tokens: 90, seq: 1 });
+  assert.equal(retention.headerSysTokens, 0);
+});
+
 await runCheck('retained attribution reconciles prices with the effective total', () => {
   const session = createSession([buildMessage('user', 'private')]);
   const measured = { nodes: [{ seq: 0, tokens: 1 }], baseline: { kind: 'usage' }, totalTokens: 10 };
@@ -499,7 +602,6 @@ await runCheck('D4 workspace, diagnostic, clipboard and immutable archive', asyn
   const outside = join(root, '.ssh');
   await mkdir(workspace);
   await mkdir(outside);
-  await symlink(outside, join(workspace, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
   const markers = ['api', 'bearer', 'private', 'environment'].map(label => label + 'SyntheticOnly'.repeat(3));
   const secrets = ['sk-' + markers[0], 'Authorization: Bearer ' + markers[1],
     ['-----BEGIN ', 'PRIVATE KEY-----\n', markers[2], '\n-----END ', 'PRIVATE KEY-----'].join(''),
@@ -511,7 +613,13 @@ await runCheck('D4 workspace, diagnostic, clipboard and immutable archive', asyn
   await writeFile(absolute, 'absolute-marker');
   await writeFile(join(outside, 'id_rsa'), 'external-marker');
   await writeFile(host, 'host-marker');
-  const paths = ['relative.js', absolute, join(outside, 'id_rsa'), 'escape/id_rsa', '~/.ssh/id_rsa', '/etc/shadow', host];
+  const paths = ['relative.js', absolute, join(outside, 'id_rsa'), '~/.ssh/id_rsa', '/etc/shadow', host];
+  try {
+    await symlink(outside, join(workspace, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
+    paths.push('escape/id_rsa');
+  } catch (error) {
+    if (error?.code !== 'EPERM' && error?.code !== 'EACCES') throw error;
+  }
   const events = paths.map((path, seq) => ({ type: 'tool/call',
     data: { callId: 'read-' + seq, name: 'read_file', arguments: JSON.stringify({ file_path: path }) } }));
   const session = createSession(events);
