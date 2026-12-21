@@ -62,7 +62,7 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 
 归档以消息区间组织，写入前先对凭据脱敏并执行 `32 MiB` 未压缩字节预检，保存原始事件、消息块和工具关系（并在索引记录 `firstSurfaceSeq`/`lastSurfaceSeq`），默认通过 Node.js 24 原生 `zstd` 无损压缩存储。`history-search.js` 与 `history.js` 提供纯 JS BM25F 多字段检索（CJK 双字 + 英文词干 + 子模去冗余 Top-K + 2-hop 关联 + 按 span 失效的有界 LRU 缓存；超过 `8 MiB` 时切换为带全局统计的候选流式归约，且 `order: 'chronological'` 采用精确命中分层聚焦与噪声淘汰并透出 `totalMatches`），`tools.js` 支持 `history_search(queries[])` 最多 `4` 条并行批查、连续回查连击刹车与批量 `history_read({ seqs })`。
 
-事务适配器对经审查的 DSH `0.2.2-rc.1`、`0.2.2-rc.2`、`0.2.2-rc.3` 与 `0.2.3-alpha.2` 宿主方法做指纹核验，按“单趟拷贝兼哈希备份、持久化替换、持久化成功决定、发布”的顺序提交。默认 `strictHostFingerprints: false` 时，确认无未恢复原子日志后平顺降级至公开 `Session.append(replace)` + `sessions.flush()` 安全提交。`state.js` 与 `session-memory.js` 的跨工作线程锁绑定 `threadId`、`(dev, ino)` 与原子 `.reclaim` 门禁，`session-backup.js` 执行排他锁。
+事务适配器对经审查的 DSH `0.2.2-rc.1`、`0.2.2-rc.2`、`0.2.2-rc.3` 与 `0.2.3-alpha.2` 宿主方法做指纹核验，按“单趟拷贝兼哈希备份、持久化替换、持久化成功决定、发布”的顺序提交。默认 `strictHostFingerprints: false` 时，确认无未恢复原子日志后平顺降级至公开 `Session.append(replace)` + `sessions.flush()` 安全提交。`state.js` 与 `session-memory-store.js` 的跨工作线程锁绑定 `threadId`、`(dev, ino)` 与原子 `.reclaim` 门禁，`session-backup.js` 执行排他锁。
 
 ## 插件入口与单文件自包含产物
 
@@ -88,10 +88,14 @@ Run-time 源码共 `95` 个 `lib/**/*.js` 模块（除独立打包的单文件 `
 | `lib/memory-policy.js`、`source-refs.js`、`lib/audit.js`、`lib/audit/*.js`（6 层模块） | $O(1)$ 要求生命周期、源坐标映射、A1 确定性机器级红线审计与来源校验 |
 | `lib/redact.js`、`lib/file-reinject.js` | 统一凭据/线性 PEM 私钥脱敏与压缩后安全文件重注入 |
 | `lib/progress-facts.js`、`work-report.js` | 结构化 `key: value` 进度与报告来源 |
-| `lib/summary-*.js`、`continuation*.js`、`session-memory.js`、`stage-trace.js` | 真实流计费计数摘要请求、预算、分页、重试、恢复、默认 `jit` 后台预热与内存态原因码归因 |
+| `lib/summary-*.js`、`stage-trace.js` | 流式请求、派发计量、重试与阶段追踪 |
+| `session-memory.js`、`session-memory-store.js` | 预热准入、前后台共用窗口预算、选区规划与刷新执行。存储层负责文件锁、原子写入与周期计数。 |
+| `continuation.js`、`continuation-core.js` | 公开入口、扩窗后安全退出续传的条件、共用约束和工作笔记渲染 |
+| `continuation-wave.js`、`continuation-runner.js` | 选择工具配平的前缀并规划分页预算，按顺序或并行 map/reduce 执行并持久化回执。额度耗尽后等待手动恢复。 |
+| `runtime-context.js` | 严格匹配快照。第一阶段只在已有改写点之后顺带归档重复项，第二阶段只在不保留前缀的请求中投影重复引用。 |
 | `lib/history.js`、`history-search.js`、`attachments.js`、`tools.js` | `zstd` 归档、`writeSpan` 中止透传、BM25F `queries[]` 批查与物理 `[L#]` 切片 `history_*` 工具 |
 | `lib/persisted-output.js`、`microcompact.js`、`snip.js`、`context-collapse.js` | 分级溢出拦截、闲置 0-LLM 轻压缩（含 `cwd` 去重）、Snip 急救与上下文折叠 |
 | `lib/transaction*.js`、`journal.js`、`state.js`、`session-backup.js`、`bili-conflict.js` | 事务提交、并发锁、会话完整备份与 `billion-context` 兼容迁移 |
 | `lib/failure-diagnostics.js`、`audit-reject.js`、`audit-fallback.js`、`reconstruct.js` | 脱敏诊断、`missing-window` / `sourceKind` 透出、受控瞬时 Pin 兜底与确定性行重建 |
 | `lib/settings-schema.js`、`summary-config.js`、`client.js` | 设置元表 SSOT、热配置存储与单文件 WebUI |
-| `test/` | 离线回归（140 套）与 DSH 宿主集成测试（11 套；旧散文正则测试已归档至 `test/archived-regex/`） |
+| `test/` | 离线回归（141 套）与 DSH 宿主集成测试（11 套；旧散文正则测试已归档至 `test/archived-regex/`） |

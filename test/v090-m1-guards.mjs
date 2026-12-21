@@ -579,12 +579,13 @@ for (const reason of ['aborted', 'archive-required', 'planning-error', 'up-to-da
   });
 }
 
-await runCheck('foreground and JIT budget divergence retained for M4', async root => {
+await runCheck('foreground and JIT budgets agree after mapped window scaling', async root => {
   for (const count of [38, 40]) {
     const input = routeCases.find(item => item.id === 'S6.route.1000000.128000.' + count);
     const { expected, actual } = await runRoute(input, root);
-    assert.deepEqual([expected.retain, actual.retain], [24000, 11520]);
-    assert.notDeepEqual(expected.range, actual.range);
+    assert.deepEqual([expected.retain, actual.retain], [24000, 24000]);
+    assert.deepEqual(actual.range, expected.range);
+    assert.deepEqual([actual.range.start, actual.range.end], [1, count - 8]);
   }
 });
 

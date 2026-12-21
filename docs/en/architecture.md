@@ -57,7 +57,7 @@ Accepted pages persist their source identity, progress, and `ledgerVersion: 2` p
 
 Archives scrub credentials prior to write, pre-check the `32 MiB` uncompressed byte ceiling, preserve original events, message blocks, tool relationships, and SHA-256-checked attachments (`firstSurfaceSeq`/`lastSurfaceSeq` recorded in index metadata), and store data with native Node.js 24 lossless `zstd` compression by default. `history-search.js` and `history.js` provide zero-dependency BM25F multi-field search (CJK bigrams + English stemming, submodular Top-K diversification, 2-hop tool-call linking, and per-span LRU caching, seamlessly switching above `8 MiB` to corpus-stats-aware bounded candidate streaming with `order: 'chronological'` exact-hit stratification and `totalMatches`), while `tools.js` adds batched `history_search(queries[])` (up to `4`), consecutive recall loop guards, and batched `history_read({ seqs })`.
 
-The transaction adapter checks both raw and comment/whitespace-normalized fingerprints of the reviewed DSH `0.2.2-rc.1`, `0.2.2-rc.2`, `0.2.2-rc.3`, and `0.2.3-alpha.2` host methods. Under default `strictHostFingerprints: false`, if no unrecovered atomic journal remains, minor host updates cleanly fall back via public `Session.append(replace)` + `sessions.flush()`. `state.js` and `session-memory.js` bind file locks to `threadId`, `(dev, ino)` file identity, and serialized `.reclaim` gates; `session-backup.js` enforces active-transaction/`_busy` mutual exclusion with `withExclusiveFileLock`.
+The transaction adapter checks both raw and comment/whitespace-normalized fingerprints of the reviewed DSH `0.2.2-rc.1`, `0.2.2-rc.2`, `0.2.2-rc.3`, and `0.2.3-alpha.2` host methods. Under default `strictHostFingerprints: false`, if no unrecovered atomic journal remains, minor host updates cleanly fall back via public `Session.append(replace)` + `sessions.flush()`. `state.js` and `session-memory-store.js` bind file locks to `threadId`, `(dev, ino)` file identity, and serialized `.reclaim` gates; `session-backup.js` enforces active-transaction/`_busy` mutual exclusion with `withExclusiveFileLock`.
 
 ## Entry points & single-file self-contained artifacts
 
@@ -81,10 +81,14 @@ The `lib/` runtime comprises `95` `lib/**/*.js` source files (**`94` non-client 
 | `memory-policy.js`, `source-refs.js`, `audit.js`, `lib/audit/*.js` (6 layered modules) | $O(1)$ requirement lifecycle, source part coordinates, A1 deterministic machine-level auditing, and provenance checks |
 | `redact.js`, `file-reinject.js` | Linear PEM/credential redaction and bounded redacted workspace file re-injection |
 | `progress-facts.js`, `work-report.js` | Structured `key: value` progress and reports |
-| `summary-*.js`, `continuation*.js`, `session-memory.js`, `stage-trace.js` | Dispatch-level `ctx.llm.stream` requests, budgets, paging, retries, recovery, default `jit` prewarm, and trace codes |
+| `summary-*.js`, `stage-trace.js` | Stream requests, dispatch accounting, retries and trace codes |
+| `session-memory.js`, `session-memory-store.js` | Admission, shared window budget, range planning and refresh execution. The store owns guarded writes, locks and cycle counters. |
+| `continuation.js`, `continuation-core.js` | Public API, exit after safe window expansion, shared requirements and working-note rendering |
+| `continuation-wave.js`, `continuation-runner.js` | Balanced prefix selection and page budgets, then sequential or parallel map/reduce execution with durable receipts. Budget pauses require manual resume. |
+| `runtime-context.js` | Exact snapshot matching. Stage 1 can archive duplicates after a planned rewrite. Stage 2 can project duplicate references outside cache-preserving requests. |
 | `history.js`, `history-search.js`, `attachments.js`, `tools.js` | Lossless `zstd` archives, `writeSpan` abort propagation, BM25F `queries[]` search, and `[L#]`-sliced `history_*` tools |
 | `persisted-output.js`, `microcompact.js`, `snip.js`, `context-collapse.js` | Tail persistence, 0-LLM microcompact (`cwd` dedup), Snip emergency rescue, and collapse |
 | `transaction*.js`, `journal.js`, `state.js`, `session-backup.js`, `bili-conflict.js` | Transactions, worker-safe locks, full backups, and `billion-context` migration |
 | `failure-diagnostics.js`, `audit-reject.js`, `audit-fallback.js`, `reconstruct.js` | Redacted diagnostics, `missing-window` / `sourceKind` surfacing, instant pinned fallback, and deterministic line repair |
 | `settings-schema.js`, `summary-config.js`, `client.js` | Settings SSOT, hot storage, and localized UI |
-| `test/` | Offline regression suites (`140`; legacy prose regex specs archived in `test/archived-regex/`) and DSH host integration suites (`11`) |
+| `test/` | Offline regression suites (`141`; legacy prose regex specs archived in `test/archived-regex/`) and DSH host integration suites (`11`) |

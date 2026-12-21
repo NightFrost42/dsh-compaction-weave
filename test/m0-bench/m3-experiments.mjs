@@ -250,15 +250,16 @@ function compareContinuity(language) {
 }
 
 function compareRereadWording() {
-  const softened = CHECKPOINT_PREAMBLE.replace('before asserting deliverables exist, editing files, or handing off file paths.',
-    'before edits or handoff and when a claim depends on it. Avoid rereading unrelated background files.');
-  assert.notEqual(softened, CHECKPOINT_PREAMBLE);
-  for (const text of [CHECKPOINT_PREAMBLE, softened]) {
+  const softened = CHECKPOINT_PREAMBLE;
+  const previous = softened.replace('before edits or handoff and when a claim depends on it. Avoid rereading unrelated background files.',
+    'before asserting deliverables exist, editing files, or handing off file paths.');
+  assert.notEqual(previous, softened);
+  for (const text of [previous, softened]) {
     assert.ok(text.startsWith('This is an automatically generated checkpoint condensing an earlier span'));
-    assert.match(text, /point-in-time historical snapshots/i);
-    assert.match(text, /verify current disk state/i);
+    assert.ok(text.toLowerCase().includes('point-in-time historical snapshots'));
+    assert.ok(text.toLowerCase().includes('verify current disk state'));
   }
-  return { current: CHECKPOINT_PREAMBLE, softened, assertionsPerArm: 3, selected: 'current', rereadBehavior: notMeasured };
+  return { previous, softened, assertionsPerArm: 3, selected: 'softened', rereadBehavior: notMeasured };
 }
 
 async function verifyFocusHook() {
@@ -447,7 +448,7 @@ function renderReport(report) {
     ...Object.entries(candidate10).map(([name, value]) => '- ' + name + ' = ' + value),
     '', '## Reread wording and #51', '',
     'Both preambles passed all three disk-liveness guards. The production default stays unchanged. Reread behavior = not_measured.',
-    '', '**Current**', '', reread.current, '', '**Softened**', '', reread.softened,
+    '', '**v0.8.26**', '', reread.previous, '', '**Softened**', '', reread.softened,
     '', 'A weave/pre-compact focusInstruction changed the prompt. Removing the hook restored the original prompt hash ' + focus.restored,
     '', '## Interruption paths and #52', '',
     'Each runtime produced TOOL_NOT_STARTED and TOOL_OUTCOME_UNKNOWN on interrupted repair and fork. Normal, preserved prefix, flattened tool isolation and continuation pages retained both error messages before compaction, through two fixed verbatim drafts and after reopen. No human grant appeared.',
