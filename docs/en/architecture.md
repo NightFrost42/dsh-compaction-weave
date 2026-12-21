@@ -61,7 +61,7 @@ The transaction adapter checks both raw and comment/whitespace-normalized finger
 
 ## Entry points & single-file self-contained artifacts
 
-`cordis.patch.yml` registers the configuration gate and orders four agent presets after it. Using `hasReplaceableEngine`, Weave yields automatically when third-party presets mount their own engine, and queries `ctx.agentPresets.presetForSession(session)` before consulting header defaults.
+`cordis.patch.yml` registers the configuration gate and orders five agent presets after it. Using `hasReplaceableEngine`, Weave yields automatically when third-party presets mount their own engine, and queries `ctx.agentPresets.presetForSession(session)` before consulting header defaults.
 
 To eliminate in-place HMR upgrade collisions inside DSH's Plugin Manager, `scripts/build-bundles.mjs` bundles all internal relative modules into two self-contained single-file ESM entry points—**`lib/bundle-index.mjs`** and **`lib/bundle-engine.mjs`** (verified for SHA-256 parity by `scripts/check.mjs`)—while sharing live locks, active transactions, and session busy state across reloads and dual entries via `globalThis[Symbol.for('dsh-compaction-weave.sharedState.v1')]`.
 
@@ -69,12 +69,31 @@ To eliminate in-place HMR upgrade collisions inside DSH's Plugin Manager, `scrip
 
 > **Third-party accounting / audit plugin contract (`surfaceOp: replace` vs append-only JSONL)**: Every Weave compaction updates the visible conversation view through DSH `surfaceOp: replace` while leaving the underlying JSONL log strictly append-only. External accounting or auditing plugins must subscribe to `surface` replacement events (or read the active `surface` snapshot) instead of assuming incremental 1:1 raw JSONL line appends.
 
-The `lib/` runtime comprises `95` `lib/**/*.js` source files (**`94` non-client ESM modules enforced at 0 cycles** by `scripts/check.mjs`) compiled into `2` self-contained single-file entry bundles (`bundle-index.mjs`, `bundle-engine.mjs`):
+## Five DSH Host Port Boundaries
+
+The [port contract suite](../../test/v090-m5-port-contracts.mjs) uses local doubles and disposable stores. With a host runtime it also replays events through that version's `foldSurface`. The following contracts let hosts replace implementations within the current source layout.
+
+| Port | Weave consumers | Required behavior |
+| --- | --- | --- |
+| Model calling | `summary-budget.js`, `summary.js`, `meter.js` | `ctx.llm.resolveModelInfo` and `stream` honor single-target routing, cancellation and call budgets. Preserve truncation, reasoning-only and image offload errors. Distinguish inclusive and separate cache reads. |
+| Session surface | `region.js`, `engine/shared.js`, `persisted-output.js` | Read through `eventAt` and `deriveEventMessage`. Select by position in `surface.nodes`, append events, preserve the system head, tool pairs and result sources, and check `replaceGeneration`. |
+| Archive | `history.js`, `history-search.js`, `tools.js` | `CompactionArchive` redacts credentials and checks the 32 MiB limit before writing. Scope lookups to the session, authorized spans and verified owner. Propagate cancellation and report incomplete indexes. |
+| Persistence | `state.js`, `session-memory-store.js`, `summary-config.js`, `journal.js`, `session-backup.js`, `transaction.js` | Preserve atomic replacement, lock ownership, recovery journals and the original backup. SQLite uses native commits and skips the private JSONL adapter. |
+| Telemetry and diagnostics | `stage-trace.js`, `failure-diagnostics.js`, `progress-tracker.js`, `cache-health.js`, `index-status.js` | Bound records and caches, emit redacted metadata and leave sessions unchanged on reads. Only the public projection crosses RPC. Internal validation uses the raw route lock. |
+
+## Code navigation
+
+The `lib/` runtime comprises `110` `lib/**/*.js` source files (**`109` non-client ESM modules enforced at 0 cycles** by `scripts/check.mjs`) compiled into `2` self-contained single-file entry bundles (`bundle-index.mjs`, `bundle-engine.mjs`):
 
 | Module | Responsibility |
 | --- | --- |
-| `index.js`, `engine-entry.js`, `hooks.js`, `bundle-*.mjs` | Host loading, third-party yield, `hostPeer`/RPC guard, `hookBus`, `globalThis` reload-safe state, and HMR single-file bundles |
-| `engine.js`, `lib/engine/*.js` (8 modules), `checkpoint-compile.js`, `idle-compaction.js` | Unified planning, v2/v1 checkpoint compilation, Stage-2 cutoffs, resumable recovery, parallel fold, migration, and commit |
+| `lib/index.js`, `engine-entry.js`, `hooks.js`, `bundle-*.mjs` | Compose services, register the gate and expose both self-contained entry points |
+| `lib/index-config-patch.js` | Inspect and rewrite configuration trees within preset boundaries |
+| `lib/index-http-rpc.js` | Check host admission, origin and boot tokens, bound request bodies and write redacted receipts |
+| `lib/index-runtime.js` | Track engine ownership, hook dispatch, recovery roots and disposal |
+| `lib/index-status.js` | Project read-only status and separate public fields from raw window locks |
+| `lib/index-rpc.js` | Dispatch session controls and validate the affected route before saving settings |
+| `engine.js`, `lib/engine/*.js` (12 modules), `checkpoint-compile.js`, `idle-compaction.js` | Unified planning, v2/v1 checkpoint compilation, Stage-2 cutoffs, resumable recovery, parallel fold, migration, and commit |
 | `observation-mask.js`, `tool-preview.js` | Hysteretic Stage-1 tool-output archive folding, Tier-Test/Tier-Build, and Tier-4 salient prose / skeleton previews |
 | `cache-health.js`, `cache-policy.js`, `window.js`, `region.js`, `date-grounding.js` | Cache calibration, prefix reuse, 4-tier window locking (`provider/*`, `missing-window`), balanced ranges, and date grounding |
 | `source-provenance.js`, `instruction-source.js`, `reference-input.js` | Channel provenance and `<untrusted_reference>` / `<channel-provenance>` XML boundaries |
@@ -91,4 +110,4 @@ The `lib/` runtime comprises `95` `lib/**/*.js` source files (**`94` non-client 
 | `transaction*.js`, `journal.js`, `state.js`, `session-backup.js`, `bili-conflict.js` | Transactions, worker-safe locks, full backups, and `billion-context` migration |
 | `failure-diagnostics.js`, `audit-reject.js`, `audit-fallback.js`, `reconstruct.js` | Redacted diagnostics, `missing-window` / `sourceKind` surfacing, instant pinned fallback, and deterministic line repair |
 | `settings-schema.js`, `summary-config.js`, `client.js` | Settings SSOT, hot storage, and localized UI |
-| `test/` | Offline regression suites (`141`; legacy prose regex specs archived in `test/archived-regex/`) and DSH host integration suites (`11`) |
+| `test/` | Offline regression suites (`142`; legacy prose regex specs archived in `test/archived-regex/`) and DSH host integration suites (`11`) |

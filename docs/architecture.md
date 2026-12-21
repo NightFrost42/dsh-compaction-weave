@@ -66,22 +66,39 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 
 ## 插件入口与单文件自包含产物
 
-`cordis.patch.yml` 注册配置入口，并让四种 preset 在入口就绪后加载。入口通过 `hasReplaceableEngine` 检查仅在预设内存在 `@deepseek-ai/dsh-compaction-basic` 时才替换压缩引擎与 `/compact` 命令（自带压缩引擎的第三方预设在双模式下均自动退让），并在按会话查询生效引擎时优先校验 `ctx.agentPresets.presetForSession(session)`。
+`cordis.patch.yml` 注册配置入口，并让五种 preset 在入口就绪后加载。入口通过 `hasReplaceableEngine` 检查仅在预设内存在 `@deepseek-ai/dsh-compaction-basic` 时才替换压缩引擎与 `/compact` 命令（自带压缩引擎的第三方预设在双模式下均自动退让），并在按会话查询生效引擎时优先校验 `ctx.agentPresets.presetForSession(session)`。
 
-为根治 DSH 插件管理器原地热更新（HMR）并发加载冲突，`scripts/build-bundles.mjs` 将全部内部相对模块打包为双入口单文件自包含 ESM 产物 **`lib/bundle-index.mjs`** 与 **`lib/bundle-engine.mjs`**（由 `package.json` `main` 与 `dsh.engineEntry` 指向，并通过 `scripts/check.mjs` 强制校验 SHA-256 哈希一致）；同时利用 `globalThis[Symbol.for('dsh-compaction-weave.sharedState.v1')]` 在双入口与跨热重载边界之间共享活跃事务、锁与会话忙态。
+为根治 DSH 插件管理器原地热更新（HMR）并发加载冲突，`scripts/build-bundles.mjs` 将全部内部相对模块打包为双入口单文件自包含 ESM 产物 **`lib/bundle-index.mjs`** 与 **`lib/bundle-engine.mjs`**（由 `package.json` `main` 与 `exports["./engine"]` 指向，并通过 `scripts/check.mjs` 强制校验 SHA-256 哈希一致）；同时利用 `globalThis[Symbol.for('dsh-compaction-weave.sharedState.v1')]` 在双入口与跨热重载边界之间共享活跃事务、锁与会话忙态。
 
 `client.js`（单文件无外部 ESM 导入、无 `setInterval`）基于 `settings-schema.js` 的元数据驱动声明式渲染设置页（含在设置页与对话 Dock 展示的 `engineActive` 接管冲突横幅与 3 档热保存体验预设）与对话页按需实时进度卡片及 `ReactDOM.createPortal` 兼容转换/接管确认弹窗；`index.js` 通过 `webserver/index-inject` 注入进程级 `x-weave-rpc-token`（`timingSafeEqual` + `hostPeer` / 非 `owner` 角色 `403` 拦截 + 同源校验）；`summary-config.js` 负责读取、校验和保存设置；`command-compact.js` 接入手动命令并兼容无前缀 `rawInput`。
 
 > **第三方记账/审计插件契约（`surfaceOp: replace` vs 原始 JSONL）**：Weave 每次压缩都通过 DSH `surfaceOp: replace` 整表替换可见消息视图（`surface`），而磁盘原始 JSONL 会话日志仍保持只追加（append-only）。因此，统计当前上下文或按轮计费的第三方插件必须订阅 `surface` 变更事件（或读取当前 `surface` 快照），切勿假设历史 JSONL 行与可见窗口 1:1 增量累加，否则会在压缩后出现重复记账或行号错位。
 
+## DSH 五类宿主端口边界
+
+[端口契约测试](../test/v090-m5-port-contracts.mjs) 用本地替身和临时存储验证以下边界。指定宿主时还会用对应版本的 `foldSurface` 重放事件。替换宿主实现时，消费点依赖下表中的行为，源码目录保持原样。
+
+| 端口 | Weave 消费点 | 替换实现须保留的行为 |
+| --- | --- | --- |
+| 模型调用 | `summary-budget.js`、`summary.js`、`meter.js` | `ctx.llm.resolveModelInfo` 与 `stream` 遵守单路由、取消与调用预算。保留截断、纯思考和图片卸载错误，区分缓存读是否计入输入。 |
+| 会话表面 | `region.js`、`engine/shared.js`、`persisted-output.js` | 通过 `eventAt` 和 `deriveEventMessage` 读取，按 `surface.nodes` 的位置选区。只追加事件，保护系统头、工具配对和结果来源，检查 `replaceGeneration`。 |
+| 归档 | `history.js`、`history-search.js`、`tools.js` | `CompactionArchive` 写前脱敏并检查 32 MiB 上限。按会话、授权跨度和所有者检索，传递取消，损坏索引必须报告不完整。 |
+| 持久化 | `state.js`、`session-memory-store.js`、`summary-config.js`、`journal.js`、`session-backup.js`、`transaction.js` | 保留原子替换、锁归属、恢复日志和首份备份。SQLite 走原生提交，跳过 JSONL 私有适配器。 |
+| 遥测与诊断 | `stage-trace.js`、`failure-diagnostics.js`、`progress-tracker.js`、`cache-health.js`、`index-status.js` | 诊断只收集脱敏元数据，限制记录和缓存容量。状态读取不改会话，公开响应仅含投影，原始路由锁窗只供内部校验。 |
+
 ## 代码导航
 
-Run-time 源码共 `95` 个 `lib/**/*.js` 模块（除独立打包的单文件 `client.js` 外，其余 **`94` 个非客户端 ESM 模块**由 `scripts/check.mjs` 强制执行 **`0` 环 DAG** 拓扑校验），以及 `2` 个由 `scripts/build-bundles.mjs` 构建的自包含单文件运行入口（`bundle-index.mjs`、`bundle-engine.mjs`）：
+Run-time 源码共 `110` 个 `lib/**/*.js` 模块（除独立打包的单文件 `client.js` 外，其余 **`109` 个非客户端 ESM 模块**由 `scripts/check.mjs` 强制执行 **`0` 环 DAG** 拓扑校验），以及 `2` 个由 `scripts/build-bundles.mjs` 构建的自包含单文件运行入口（`bundle-index.mjs`、`bundle-engine.mjs`）：
 
 | 目录或模块 | 职责 |
 | --- | --- |
-| `lib/index.js`、`engine-entry.js`、`hooks.js`、`bundle-*.mjs` | DSH 加载、自动退让、`hostPeer`/RPC 守卫、`hookBus`、跨重载 `globalThis` 共享态与单文件 HMR 自包含入口 |
-| `lib/engine.js`、`lib/engine/*.js`（8 模块）、`checkpoint-compile.js`、`idle-compaction.js` | 规划期统一决策、v2/v1 统一检查点编译、Stage-2 边界对齐、断点续传、并发折叠与事务提交 |
+| `lib/index.js`、`engine-entry.js`、`hooks.js`、`bundle-*.mjs` | 组装服务、注册加载屏障并提供双单文件入口 |
+| `lib/index-config-patch.js` | 识别配置树，在预设边界内改写引擎和命令 |
+| `lib/index-http-rpc.js` | 校验宿主准入、同源和启动令牌，限制请求体并写脱敏回执 |
+| `lib/index-runtime.js` | 管理引擎归属、跨引擎钩子、恢复目录和卸载清场 |
+| `lib/index-status.js` | 只读投影状态，隔离公开字段与原始路由锁窗 |
+| `lib/index-rpc.js` | 分派会话操作，保存设置前校验受影响路由的预算 |
+| `lib/engine.js`、`lib/engine/*.js`（12 模块）、`checkpoint-compile.js`、`idle-compaction.js` | 规划期统一决策、v2/v1 统一检查点编译、Stage-2 边界对齐、断点续传、并发折叠与事务提交 |
 | `lib/observation-mask.js`、`tool-preview.js` | 滞回 Stage-1 工具输出归档折叠、Tier-Test/Tier-Build 与 Tier-4 散文/骨架预览 |
 | `lib/cache-health.js`、`cache-policy.js`、`window.js`、`region.js`、`date-grounding.js` | 缓存健康校准、前缀复用、四级窗口锁定（含 `provider/*` 与 `missing-window`）、工具配对与日期锚定 |
 | `lib/source-provenance.js`、`instruction-source.js`、`reference-input.js` | 宿主通道分类、`<untrusted_reference>` / `<channel-provenance>` XML 隔离 |
@@ -98,4 +115,4 @@ Run-time 源码共 `95` 个 `lib/**/*.js` 模块（除独立打包的单文件 `
 | `lib/transaction*.js`、`journal.js`、`state.js`、`session-backup.js`、`bili-conflict.js` | 事务提交、并发锁、会话完整备份与 `billion-context` 兼容迁移 |
 | `lib/failure-diagnostics.js`、`audit-reject.js`、`audit-fallback.js`、`reconstruct.js` | 脱敏诊断、`missing-window` / `sourceKind` 透出、受控瞬时 Pin 兜底与确定性行重建 |
 | `lib/settings-schema.js`、`summary-config.js`、`client.js` | 设置元表 SSOT、热配置存储与单文件 WebUI |
-| `test/` | 离线回归（141 套）与 DSH 宿主集成测试（11 套；旧散文正则测试已归档至 `test/archived-regex/`） |
+| `test/` | 离线回归（142 套）与 DSH 宿主集成测试（11 套；旧散文正则测试已归档至 `test/archived-regex/`） |
