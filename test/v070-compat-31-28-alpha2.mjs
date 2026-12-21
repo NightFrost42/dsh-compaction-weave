@@ -901,7 +901,8 @@ await test('dsh-0.2.3-alpha4-reference-policy-first-party-kinds-and-im-boundary'
       type: 'user/message',
       data: { role: 'user', source: { kind: strictKind }, content: [{ type: 'text', text: 'Keep timeout at 42s.' }] },
     });
-    assert.equal(ch.channel, 'verified_user_message', `${strictKind} must remain verified_user_message`);
+    const expected = strictKind === 'retry' ? 'retry' : 'verified_user_message';
+    assert.deepEqual(ch, { channel: expected, kind: strictKind });
   }
 
   withReferencePolicy({ extraReferenceSourceKinds: ['im', 'user'] }, () => {

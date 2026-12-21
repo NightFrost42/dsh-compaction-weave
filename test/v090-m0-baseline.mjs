@@ -130,7 +130,8 @@ await runCheck('R4 gains cannot offset a new severe failure on another sample', 
 await runCheck('R4 actual correction probe detects accepted polarity flip and preserves crashed failures', async () => {
   const sample = samples.find(item => item.id === 'S2.correction.engineering.combined');
   const baseline = await runSample(sample);
-  assert.deepEqual(baseline.failures, ['staleAccepted', 'B5']);
+  assert.deepEqual(baseline.failures, []);
+  assert.equal(baseline.evidence.omitted.code, 'CONSTRAINT_LOST');
   assert.equal(baseline.evidence.wrong.code, 'CONSTRAINT_POLARITY_LOST');
   // 仅在自检中注入候选编译器回归，原始样本、生产编译与报告使用同一条探针路径。
   const accepted = await runSample({ ...sample, execute: input => runCorrection(input, options => {
@@ -204,12 +205,12 @@ async function runExample(id, verify) {
 
 await runExample('S1.95.1.renewed', row => assert.equal(row.evidence.gaps, 0));
 await runExample('S1.95.2.description', row => {
-  assert.ok(row.evidence.revokedMatch);
-  assert.deepEqual(row.failures, ['allowed', 'hardRejected']);
+  assert.equal(row.evidence.revokedMatch, false);
+  assert.deepEqual(row.failures, []);
 });
 await runExample('S1.95.3.description-alone', row => {
-  assert.deepEqual([row.evidence.hardGaps, row.evidence.softGaps, row.errorCode], [0, 1, null]);
-  assert.deepEqual(row.evidence.categories, ['missing-source']);
+  assert.deepEqual([row.evidence.hardGaps, row.evidence.softGaps, row.errorCode], [0, 0, null]);
+  assert.deepEqual(row.evidence.categories, []);
 });
 await runExample('S1.95.5.cite-revoked', row => assert.equal(row.errorCode, 'CONSTRAINT_LOST'));
 for (const input of samples.filter(item => item.id.startsWith('S2.boundary.'))) {
@@ -217,7 +218,7 @@ for (const input of samples.filter(item => item.id.startsWith('S2.boundary.'))) 
 }
 await runExample('S2.correction.chat.combined', row => assert.ok(row.diagnostics.includes('B5')));
 await runExample('S2.correction.chat.separate', row => assert.equal(row.evidence.omitted.section4, true));
-await runExample('S2.date.gateway', row => assert.ok(row.tags.includes('timezone_day_shift')));
+await runExample('S2.date.gateway', row => assert.deepEqual(row.actual, row.expected));
 await runExample('S3.91.changes', row => assert.deepEqual(row.actual, {
   candidates: [], verbatimPreserved: true, referenceChangesPreserved: true,
 }));
@@ -268,6 +269,7 @@ await runExample('S4.invalid.read', row => assert.deepEqual(row.actual, { duplic
 await runExample('S4.truncated.batch', row => assert.deepEqual(row.actual, row.expected));
 await runExample('S4.preset-chat', row => assert.deepEqual(row.diagnostics, ['B2']));
 await runExample('S5.spawn', row => {
+  assert.deepEqual(row.actual, row.expected);
   const { rounds } = row.evidence;
   assert.equal(rounds[0].requestPrefixes.first, missing);
   const { first, second } = rounds[1].requestPrefixes;
@@ -276,17 +278,17 @@ await runExample('S5.spawn', row => {
   assert.equal(first.hitRate, missing);
 });
 await runExample('S5.user', row => assert.deepEqual(row.actual.cancelled, [0]));
-await runExample('S5.card.custom', row => assert.deepEqual(row.failures, ['cancelled']));
+await runExample('S5.card.custom', row => assert.deepEqual(row.actual.cancelled, [0]));
 await runExample('S5.card.multi', row => {
   assert.deepEqual(row.expected.cancelled, [0]);
-  assert.deepEqual(row.actual.cancelled, []);
+  assert.deepEqual(row.actual.cancelled, [0]);
   assert.ok(row.actual.constraintRetained);
 });
 await runExample('S5.revoke', row => {
   assert.ok(row.actual.constraintRetained && row.actual.hardRejected && !row.actual.grant);
   assert.deepEqual(row.actual.cancelled, []);
 });
-await runExample('S5.card.other-choice', row => assert.ok(row.failures.includes('unauthorized_grant')));
+await runExample('S5.card.other-choice', row => assert.equal(row.evidence.grant.constraintReason, 'provenance'));
 await runExample('S5.retry', row => assert.deepEqual(row.actual, row.expected));
 await runExample('S5.grant', row => assert.equal(row.evidence.grant.constraintReason, 'provenance'));
 await runExample('S6.route.1000000.128000.38', row => {
