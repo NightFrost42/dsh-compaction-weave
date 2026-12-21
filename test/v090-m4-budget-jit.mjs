@@ -2,13 +2,20 @@
 // Requests use deterministic local adapters and disposable storage.
 // Host replay also runs when the local release matrix is installed.
 import assert from 'node:assert/strict';
-import { mkdtempDisposable } from 'node:fs/promises';
+import { mkdtempDisposable, readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
-import { decorateCompactCommand } from '../lib/command-compact.js';
-import { DEFAULT_CONFIG } from '../lib/config.js';
+import { apply as mountCommands, decorateCompactCommand } from '../lib/command-compact.js';
+import { apply as mountGate } from '../lib/index.js';
+import { DEFAULT_CONFIG, EXPLICIT_CONFIG_KEYS, resolveConfig, resolveTargetPolicy, resolveCompactSpec,
+  resolveEffectiveMinimumReductionRatio, computeAutomaticTargetTokens } from '../lib/config.js';
+import { diagnosticFor } from '../lib/failure-diagnostics.js';
+import { resolveEffectiveCompactSpec } from '../lib/window.js';
+import { selectCompactableRange } from '../lib/region.js';
+import { selectCachePreservingRange } from '../lib/cache-policy.js';
+import { measureSummaryRange, planSummaryRange } from '../lib/summary-budget.js';
 import { CHECKPOINT_PREAMBLE } from '../lib/prompt.js';
 import { withStageTraceContext } from '../lib/stage-trace.js';
 import { hasContinuation, planContinuationMemory, shouldStayInContinuationMode } from '../lib/continuation.js';
@@ -37,11 +44,19 @@ import {
   resolveBudget,
 } from './m0-bench/session.mjs';
 
-const { resolveRetainTokens } = await readPrivateExports('session-memory.js', ['resolveRetainTokens']);
+const { resolveRetainTokens, mergePolicy } = await readPrivateExports('session-memory.js', ['resolveRetainTokens', 'mergePolicy']);
+const { planRegionForCommit } = await readPrivateExports('engine/span-commit.js', ['planRegionForCommit']);
 const { createPageValidators } = await readPrivateExports('continuation-runner.js', ['createPageValidators']);
-const { finishAutoBatch, shouldDeferPressure } = await readPrivateExports('engine/auto-pressure.js', [
+const {
+  finishAutoBatch, shouldDeferPressure, buildCapacityBlockedMeta,
+  prepareAutoCompaction, planAdmittedAutoCompaction, runAutoStage1Masking,
+} = await readPrivateExports('engine/auto-pressure.js', [
+  'buildCapacityBlockedMeta',
   'finishAutoBatch',
   'shouldDeferPressure',
+  'prepareAutoCompaction',
+  'planAdmittedAutoCompaction',
+  'runAutoStage1Masking',
 ]);
 const signal = () => new AbortController().signal;
 const user = (text, source) => buildMessage('user', text, source);
@@ -770,6 +785,468 @@ await test('expansion permits ordinary fold with prior source provenance and rea
       assert.ok((await readHistory(engine, session, first.compactionId, 2)).includes('Do not publish.'));
     },
   ));
+await test('large routes share hard capacity, soft pressure and cold background range', async (root) => {
+  const events = Array.from({ length: 40 }, (_, i) => assistant('step ' + i));
+  for (const [window, maxTokens, hard, threshold, retain] of [
+    [1000000, 8192, 991808, 400000, 78689],
+    [1000000, 64000, 936000, 400000, 69760],
+    [1000000, 128000, 872000, 339000, 59520],
+    [1000000, 384000, 616000, 342000, 60000],
+    [512000, 8192, 503808, 400000, 78689],
+    [511999, 8192, 503807, 409599, 80609],
+  ]) {
+    const options = { id: 'large-' + window + '-' + maxTokens, window, maxTokens, unitCost: 10000 };
+    await withHarness(root, events, options, async (fixture) => {
+      const { engine, session, agent } = fixture;
+      const { spec, measurement } = await resolveBudget(fixture);
+      const large = window >= 512000;
+      assert.deepEqual([spec.contextWindow, spec.safetyWindow, spec.lockedWindow], [window, window, window]);
+      assert.deepEqual([spec.workingWindow, spec.largeWindowSoftCapApplied], [large ? 500000 : window, large]);
+      assert.deepEqual([spec.messageBudgetTokens, spec.thresholdTokens, spec.retainTokens], [hard, threshold, retain]);
+      assert.equal(spec.effectiveMinimumReductionRatio, large ? 0.35 : 0.2);
+      assert.equal((await engine._resolveSpec(agent, measurement, signal(), { budgetOnly: true })).messageBudgetTokens, hard);
+      assert.equal(engine.sessionState.read(session.id).window.safetyWindow, window);
+      if (maxTokens === 384000) assert.equal(spec.pressureBudgetTokens, 342000);
+      engine._lastSpec.delete(session);
+      const background = resolveRetainTokens(engine, session, agent, measurement, spec.policy);
+      assert.equal(background, retain);
+      const selected = selectCompactableRange(session, measurement, retain);
+      assert.ok(selected);
+      assert.deepEqual(selectCompactableRange(session, measurement, background), selected);
+    });
+  }
+});
+
+await test('soft window respects mapped locks, global and model overrides, and hard retention errors', async (root) => {
+  const model = { provider: 'p', model: 'm' };
+  for (const [index, [config, working, threshold]] of [
+    [{ windowProviderMap: { 'p/m': 1000000 } }, 1000000, 800000],
+    [{ windowProviderMap: { 'p/*': 900000 } }, 900000, 720000],
+    [{ largeWindowSoftCapTokens: 0 }, 1000000, 800000],
+    [{ largeWindowSoftCapTokens: 300000 }, 300000, 240000],
+    [{ largeWindowSoftCapTokens: 0, modelPolicies: [{ ...model, largeWindowSoftCapTokens: 600000 }] }, 600000, 480000],
+    [{ modelPolicies: [{ ...model, largeWindowSoftCapTokens: 0 }] }, 1000000, 800000],
+    [{ retainTokens: 450000 }, 1000000, 800000],
+  ].entries()) {
+    await withHarness(root, longTurn, { id: 'override-' + index, window: 1000000, config }, async (fixture) => {
+      const { engine, session, agent } = fixture;
+      const { spec, measurement } = await resolveBudget(fixture);
+      assert.deepEqual([spec.workingWindow, spec.thresholdTokens], [working, threshold]);
+      assert.equal(spec.largeWindowSoftCapApplied, working < spec.safetyWindow);
+      assert.equal(spec.effectiveMinimumReductionRatio, 0.35);
+      engine._lastSpec.delete(session);
+      assert.equal(resolveRetainTokens(engine, session, agent, measurement, spec.policy), spec.retainTokens);
+      assert.equal((await resolveBudget(fixture)).spec.thresholdTokens, threshold);
+    });
+  }
+  const route = { policy: DEFAULT_CONFIG, safetyWindow: 1000000, rawReserved: 8192 };
+  assert.equal(resolveEffectiveCompactSpec({ ...route, windowSource: 'config' }).largeWindowSoftCapApplied, false);
+  assert.equal(resolveEffectiveCompactSpec({ ...route, rawReserved: 700000 }).thresholdTokens, 267000);
+  assert.equal(resolveCompactSpec(DEFAULT_CONFIG, 1000000, 8192).thresholdTokens, 800000);
+  assert.throws(() => resolveEffectiveCompactSpec({ ...route, policy: { ...DEFAULT_CONFIG, retainTokens: 800000 } }),
+    { code: 'COMPACTION_RETAIN_EXCEEDS_THRESHOLD' });
+});
+
+await test('advanced window settings validate both levels and preserve explicit default values', () => {
+  const route = { provider: 'p', model: 'm' };
+  for (const value of [-1, 1, 65535, 65536.5, 4000001, '500000', null, NaN, Infinity]) {
+    const field = { largeWindowSoftCapTokens: value };
+    assert.throws(() => resolveConfig(field), /compaction-weave: largeWindowSoftCapTokens/);
+    assert.throws(() => resolveConfig({ modelPolicies: [{ ...route, ...field }] }), /compaction-weave: modelPolicies\[0\].largeWindowSoftCapTokens/);
+  }
+  for (const value of [0, 65536, 500000, 4000000]) {
+    const { config, unknown } = resolveConfig({ largeWindowSoftCapTokens: value });
+    assert.deepEqual(unknown, []);
+    assert.equal(config.largeWindowSoftCapTokens, value);
+    assert.ok(config[EXPLICIT_CONFIG_KEYS].has('largeWindowSoftCapTokens'));
+  }
+  assert.throws(() => resolveConfig({ modelPolicies: [{ ...route, minimumReductionRatio: 1 }] }), /minimumReductionRatio/);
+  const spec = { contextWindow: 1000000, workingWindow: 500000 };
+  const policy = resolveTargetPolicy(resolveConfig({ modelPolicies: [
+    { ...route, minimumReductionRatio: 0.2, largeWindowSoftCapTokens: 500000 },
+  ] }).config, 'p', 'm');
+  assert.ok(policy[EXPLICIT_CONFIG_KEYS].has('largeWindowSoftCapTokens'));
+  assert.ok(policy[EXPLICIT_CONFIG_KEYS].has('minimumReductionRatio'));
+  assert.equal(resolveEffectiveMinimumReductionRatio(policy, spec), 0.2);
+  assert.equal(resolveEffectiveMinimumReductionRatio(DEFAULT_CONFIG, spec), 0.35);
+  assert.equal(resolveEffectiveMinimumReductionRatio(DEFAULT_CONFIG, { ...spec, safetyWindow: 511999 }), 0.2);
+  assert.equal(resolveEffectiveMinimumReductionRatio({ minimumReductionRatio: 0.42 }, spec), 0.42);
+});
+
+await test('weave-status appends only a verified soft budget and keeps the original first line', (root) =>
+  withHarness(root, longTurn, { id: 'status-private', window: 1000000 }, async (fixture) => {
+    const { engine, agent, session, calls } = fixture;
+    const services = new Map([
+      ['sessions', new Map([[session.id, session]])],
+      ['agents', new Map([[session.id, agent]])],
+      ['agentPresets', { serviceFor: () => engine }],
+    ]);
+    const dispose = mountGate({ on() {}, get: name => services.get(name), provide: (name, value) => services.set(name, value) },
+      { engine: { archiveDir: join(root, 'archive') } });
+    try {
+      engine._runtime = services.get('compactionWeaveRuntime');
+      engine._runtime.registerEngine(engine);
+      engine.ctx.get = name => name === 'compaction' ? engine : undefined;
+      engine.pluginVersion = '1.2.3';
+      const commands = new Map();
+      await mountCommands({
+        compaction: engine, commands: { register: def => commands.set(def.name, def) },
+        effect: fn => fn(), loader: { import: async () => ({ apply() {} }) },
+      });
+      const status = async () => (await commands.get('weave-status').handler({ agent })).text;
+      const first = '当前会话已绑定 Weave / Session bound to Weave 1.2.3 · auto=true';
+      assert.equal(await status(), first);
+      const { spec } = await resolveBudget(fixture);
+      const lines = (await status()).split('\n');
+      assert.equal(lines.length, 2);
+      assert.equal(lines[0], first);
+      for (const part of ['500,000', '400,000', '35%', 'windowProviderMap', 'largeWindowSoftCapTokens: 0']) {
+        assert.ok(lines[1].includes(part), part);
+      }
+      assert.ok(!lines[1].includes(session.id));
+      engine._lastSpec.set(session, { ...spec, largeWindowSoftCapApplied: false });
+      assert.equal(await status(), first);
+      assert.equal(calls.length, 0);
+    } finally {
+      dispose();
+    }
+  }));
+
+for (const [label, overrides, ratio, target] of [
+  ['default', {}, 0.35, 260000],
+  ['global', { minimumReductionRatio: 0.2 }, 0.2, 320000],
+  ['model', { modelPolicies: [{ provider: 'p', model: 'm', minimumReductionRatio: 0.2 }] }, 0.2, 320000],
+]) {
+  await test('pressure, cache, JIT and diagnostics agree on ' + label + ' large-window depth', async (root) => {
+    const events = [
+      user(draft, { kind: 'compact-checkpoint', compactionId: 'initial', preserved: [], memorySources: [] }),
+      ...Array.from({ length: 19 }, (_, i) => assistant('private evidence ' + i)),
+    ];
+    const config = { language: 'en', sessionMemoryMode: 'jit', ...overrides };
+    await withHarness(root, events, { id: 'depth-' + label, window: 1000000, unitCost: 20000, config }, async (fixture) => {
+      const { engine, agent, session, calls } = fixture;
+      const { spec, measurement } = await resolveBudget(fixture);
+      assert.equal(spec.effectiveMinimumReductionRatio, ratio);
+      assert.equal(computeAutomaticTargetTokens(measurement.totalTokens, spec), target);
+      const trace = [];
+      const range = withStageTraceContext({ enabled: true, onEvent: event => trace.push(event) }, () =>
+        selectCachePreservingRange(session, measurement, spec.retainTokens, spec.policy, undefined, { spec }));
+      assert.ok(range);
+      assert.equal(trace.findLast(e => e.stage === 'selectCachePreservingRange').savingNeededTokens, 400000 - target);
+      const refresh = engine.sessionMemory.selectRefreshRange({
+        targetSession: session, effectiveAgent: agent, resolvedSpec: spec, capacityMeasurement: measurement,
+        effectivePolicy: mergePolicy(engine.config, spec.policy), mode: 'jit',
+      });
+      assert.deepEqual(refresh.candidateRange, range);
+
+      // Stop at the real admission hook so the diagnostic captures the selected pressure target.
+      const error = Object.assign(new Error('stop after selection'), { code: 'COMPACTION_CAPACITY_BLOCKED' },
+        buildCapacityBlockedMeta(session, spec, {}, measurement, 'reduction-target-not-met'));
+      let admitted;
+      engine._runPreCompactHook = async input => {
+        admitted = input.range;
+        throw error;
+      };
+      await assert.rejects(engine.compactIfNeeded(agent, 'pressure', signal()), error);
+      assert.deepEqual(admitted, range);
+      const report = JSON.parse(await readFile(diagnosticFor(error).path, 'utf8'));
+      assert.equal(report.context.settings.largeWindowSoftCapTokens, 500000);
+      assert.equal(report.measurements.before.effectiveMinimumReductionRatio, ratio);
+      assert.equal(report.measurements.before.thresholdTokens, 400000);
+      assert.equal(report.measurements.before.targetTokens, target);
+      assert.equal(report.errors[0].minimumReductionRatio, ratio);
+      assert.ok(!JSON.stringify(report).includes('private evidence'));
+      assert.equal(calls.length, 0);
+    });
+  });
+}
+
+function buildWaveCapacity(window = 200000) {
+  return { targets: [{ window, output: 0, margin: 0, inputRatio: 1, scale: 1 }], shrinkLimit: Infinity };
+}
+
+// Calibrate host prices against the complete request, including the current instruction envelope.
+function buildPricedWave(tokens, events = [assistant('a'.repeat(12000)), assistant('b'.repeat(12000))]) {
+  const session = createSession(events);
+  const nodes = session.surface.nodes;
+  const range = { start: nodes[0], end: nodes.at(-1) };
+  const options = { boundedWave: true, language: 'en' };
+  let pricedCount;
+  const overhead = measureSummaryRange(session, range, { ...options, pricedInput: seqs => {
+    pricedCount = seqs.length;
+    return tokens;
+  } }).inputTokens - tokens;
+  options.pricedInput = seqs => Math.floor((tokens - overhead) * seqs.length / pricedCount);
+  const measured = measureSummaryRange(session, range, options);
+  assert.equal(measured.inputTokens, tokens);
+  const plan = (capacity, extra) => planSummaryRange(session, range, capacity, { ...options, ...extra });
+  return { session, range, plan, measured };
+}
+
+await test('#75 only combines a known-capacity pair through 176000 complete request tokens', () => {
+  const capacity = buildWaveCapacity();
+  for (const tokens of [160000, 160001, 168000, 176000, 176001]) {
+    const { plan } = buildPricedWave(tokens);
+    const standard = plan(capacity, { maxChunkTokens: 160000 });
+    assert.equal(standard.limited, tokens > 160000);
+    const result = plan(capacity);
+    assert.equal(result.limited, tokens > 176000);
+    if (tokens > 160000 && tokens <= 176000) {
+      assert.equal(result.softWaveToleranceApplied, true);
+      assert.equal(result.inputTokens, tokens);
+      assert.equal(result.end, 1);
+    } else {
+      assert.deepEqual(result, standard);
+    }
+  }
+  const { plan, measured } = buildPricedWave(168000);
+  const fallback = buildWaveCapacity();
+  fallback.targets[0].source = 'configured-fallback';
+  const chain = { ...capacity, targets: [...capacity.targets, ...fallback.targets] };
+  assert.equal(plan(chain).limited, true);
+  assert.equal(plan(chain, { singleTarget: true }).softWaveToleranceApplied, true);
+  for (const limited of [null, { targets: [], shrinkTokenLimit: 200000 }, buildWaveCapacity(165000),
+    fallback, { ...capacity, shrinkTokenLimit: 169000 }, { ...capacity, shrinkLimit: measured.inputBytes - 1 },
+    { ...capacity, shrinkLimit: measured.inputBytes + 100 }]) {
+    assert.equal(plan(limited).limited, true);
+    assert.deepEqual(plan(limited), plan(limited, { maxChunkTokens: 160000 }));
+  }
+  assert.equal(plan(capacity, { maxArchiveBytes: 36000 }).limited, true);
+  assert.equal(plan(capacity, { maxChunkTokens: 161000 }).limited, true);
+  assert.equal(plan(capacity, { boundedWave: false }).softWaveToleranceApplied, undefined);
+});
+
+await test('#75 keeps user, pairing, provenance and three-chunk barriers', () => {
+  const capacity = buildWaveCapacity();
+  const turns = Array.from({ length: 49 }, (_, i) => [user('task ' + i), assistant('x'.repeat(1500))]).flat();
+  for (const count of [48, 49]) {
+    const { plan } = buildPricedWave(168000, turns.slice(0, count * 2));
+    assert.equal(plan(capacity).limited, count > 48);
+  }
+  const tools = buildToolBatch(['x'.repeat(8000), 'y'.repeat(8000)]);
+  const events = [assistant('a'.repeat(8000)), assistant('b'.repeat(8000)), ...tools];
+  const { session, plan } = buildPricedWave(168000, events);
+  assert.equal(plan(capacity).softWaveToleranceApplied, true);
+  assert.equal(plan(capacity, { balancedNodesRef: session.surface.nodes, balancedIndices: [0, 1] }).limited, true);
+  session.eventAt(5).sourceEventSeqs = [3];
+  session.eventAt(6).sourceEventSeqs = [4];
+  assert.equal(plan(capacity, { maxToolSourceRefs: 2 }).toolSourceRefs, 2);
+  assert.equal(plan(capacity, { maxToolSourceRefs: 1 }).limited, true);
+
+  const triple = buildPricedWave(168000, [assistant('a'.repeat(8000)), assistant('b'.repeat(8000)), assistant('c'.repeat(8000))]);
+  const pricedInput = seqs => [0, 82000, 163000, 167000][seqs.length];
+  const standard = triple.plan(capacity, { pricedInput, maxChunkTokens: 160000 });
+  assert.equal(standard.end, 0);
+  assert.deepEqual(triple.plan(capacity, { pricedInput }), standard);
+});
+
+const waveHistory = ['a', 'b', 'c'].map(letter => assistant(letter.repeat(12000)));
+await test('#75 parallel planning yields to one commit and overflow reselect cannot reuse the soft limit', (root) =>
+  withHarness(root, waveHistory, {
+    id: 'merge-commit', window: 1000000, unitCost: 55000, config: { language: 'en', summaryConcurrency: 2 },
+  }, async (fixture) => {
+    const { engine, session, agent, calls } = fixture;
+    const { spec } = await resolveBudget(fixture);
+    const args = { session, agent, signal: signal(), policy: spec.policy, budgetSpec: spec };
+    const batch = await engine._compactChunksConcurrent({
+      ...args, pending: [0, 1, 2], maxSlices: 3, results: [], foldResults: [], manual: true,
+    });
+    assert.equal(batch.used, false);
+    assert.deepEqual(batch.pending, [0, 1, 2]);
+    const { planned, capacity, reselect } = await planRegionForCommit(engine, {
+      ...args, start: 0, end: 2, options: { manual: true },
+    });
+    assert.equal(planned.softWaveToleranceApplied, true);
+    assert.equal(planned.end, 2);
+    const retry = await reselect(null, planned);
+    assert.ok(capacity.shrinkTokenLimit < 160000);
+    assert.ok(retry?.limited && retry.inputTokens <= capacity.shrinkTokenLimit);
+    assert.equal(retry.softWaveToleranceApplied, undefined);
+    assert.equal(calls.length, 0);
+    const committed = await engine.compactNow(agent, signal(), 'merged', false, { fullFold: true });
+    assert.deepEqual(committed.shadowedSeqs, [0, 1, 2]);
+    assert.equal(calls.length, 1);
+    assert.equal(session.surface.nodes.length, 1);
+  }));
+
+await test('#75 JIT summarizes and stores the complete two-chunk prefix in one request', (root) =>
+  withHarness(root, [...waveHistory, assistant('current')], {
+    id: 'merge-jit', window: 1000000,
+    config: { language: 'en', sessionMemoryMode: 'jit', observationMaskingEnabled: false, microcompactEnabled: false },
+  }, async (fixture) => {
+    const { engine, agent, session, calls } = fixture;
+    engine.ctx.tokenMeter.measure = target => {
+      const measurement = computeMeasurement(target, 55000);
+      measurement.nodes.at(-1).tokens = 205000;
+      measurement.totalTokens = 370000;
+      return measurement;
+    };
+    const { spec, measurement } = await resolveBudget(fixture);
+    const ticket = await engine.sessionMemory.maybeSchedule({ agent, measurement, policy: spec.policy, triggerSource: 'turn-end' });
+    assert.ok(ticket.scheduled, JSON.stringify(ticket));
+    const outcome = await ticket.promise;
+    assert.ok(outcome.ok, JSON.stringify(outcome));
+    assert.deepEqual(ticket.coveredSeqs, [0, 1, 2]);
+    assert.equal(calls.length, 1);
+    assert.equal(engine.sessionMemory.matchForSpan(session, ticket.coveredSeqs, spec.policy)?.mode, 'exact');
+    assert.deepEqual(session.surface.nodes, [0, 1, 2, 3]);
+  }));
+
+for (const [label, window, config] of [
+  ['native', 256000, {}],
+  ['mapped', 1000000, { windowProviderMap: { 'p/m': 256000 } }],
+  ['soft cap', 1000000, { largeWindowSoftCapTokens: 256000 }],
+]) {
+  await test('#75 JIT and pressure share the last completed answer without a checkpoint, ' + label, async (root) => {
+    const events = Array.from({ length: 21 }, () => [user('u'.repeat(2048)), assistant('a'.repeat(30720))]).flat();
+    events.push(user('u'.repeat(104000)), assistant('a'.repeat(24000)));
+    await withHarness(root, events, { id: 'jit-answer-' + window + '-' + label, window, config }, async (fixture) => {
+      const { engine, agent, session } = fixture;
+      const { spec, measurement } = await resolveBudget(fixture);
+      assert.deepEqual([measurement.totalTokens, spec.thresholdTokens, spec.retainTokens], [204032, 204800, 39649]);
+      const manager = engine.sessionMemory;
+      // Hold the refresh until foreground admission so the actual wait and cancellation paths run.
+      const release = Promise.withResolvers();
+      const runRefresh = manager.runRefresh.bind(manager);
+      manager.runRefresh = plan => release.promise.then(() => runRefresh(plan));
+      const waitForWithin = manager.waitForWithin.bind(manager);
+      let outcome;
+      manager.waitForWithin = async (...args) => {
+        const pending = waitForWithin(...args);
+        release.resolve();
+        outcome = await pending;
+        return outcome;
+      };
+      const ticket = await manager.maybeSchedule({ agent, measurement, policy: spec.policy, triggerSource: 'turn-end' });
+      assert.ok(ticket.scheduled, JSON.stringify(ticket));
+      const { controller } = manager.inFlight.get(session.id);
+      try {
+        session.append('turn/start', { turn: 23 });
+        applyEvents(session, [user('u'.repeat(4000))]);
+        const runSignal = signal();
+        const admission = await prepareAutoCompaction(engine, agent, session, 'pressure', runSignal);
+        assert.equal(admission?.measurement.totalTokens, 205032);
+        const prep = await planAdmittedAutoCompaction(engine, agent, session, 'pressure', runSignal, admission);
+        const { planned } = await planRegionForCommit(engine, {
+          ...prep.initialTargetRange, agent, session, signal: runSignal, options: {},
+          policy: prep.spec.policy, budgetSpec: prep.spec,
+        });
+        await runAutoStage1Masking(engine, {
+          ...prep, ...prep.preHookResult, agent, session, trigger: 'pressure', currentMeasurement: prep.measurement, runSignal,
+        });
+        assert.deepEqual([planned.start, planned.end, planned.softWaveToleranceApplied], [0, 39, true]);
+        assert.deepEqual([ticket.range.start, ticket.range.end, outcome?.status, outcome?.reason, controller.signal.aborted],
+          [planned.start, planned.end, 'completed', undefined, false]);
+        assert.ok(outcome.result.ok, JSON.stringify(outcome.result));
+        assert.equal(manager.matchForSpan(session, prep.initialTargetSeqs, prep.spec.policy)?.mode, 'exact');
+      } finally {
+        engine._busy.delete(session);
+        release.resolve();
+        await ticket.promise;
+      }
+    });
+  });
+}
+
+await test('failed live lookup keeps the raw reserve after mapping a locked 1M route to 200K', (root) =>
+  withHarness(root, longTurn, { id: 'mapped-lookup-failure', window: 1000000, maxTokens: 128000 }, async (fixture) => {
+    const { engine, agent, session } = fixture;
+    assert.equal((await resolveBudget(fixture)).spec.lockedWindow, 1000000);
+    engine.config = resolveConfig({ windowProviderMap: { 'p/m': 200000 }, archiveDir: engine.config.archiveDir }).config;
+    engine.ctx.llm.resolveModelInfo = async () => { throw new Error('metadata unavailable'); };
+    const { spec, measurement } = await resolveBudget(fixture);
+    const policy = mergePolicy(engine.config, spec.policy);
+    const resolveBackgroundRetain = (effective, candidate) =>
+      resolveRetainTokens(engine, session, agent, measurement, effective, candidate);
+    assert.equal(engine.sessionState.read(session.id).window.adapterCeiling, 1000000);
+    assert.deepEqual([spec.adapterWindow, spec.safetyWindow, spec.rawReservedCompletionTokens], [null, 200000, 128000]);
+    assert.deepEqual([spec.retainTokens, resolveBackgroundRetain(policy, spec), resolveBackgroundRetain(policy)],
+      [11520, 11520, 11520]);
+    // An equivalent clone can reuse a resolved zero. A different ratio must recompute without the stale ceiling.
+    assert.equal(resolveBackgroundRetain(policy, { ...spec, retainTokens: 0 }), 0);
+    assert.equal(resolveBackgroundRetain({ ...policy, retainRatio: 0.25 }, spec), 18000);
+  }));
+
+const shortTailHistory = [
+  ...Array.from({ length: 9 }, (_, i) => [user('Inspect record ' + i), assistant('a'.repeat(70584))]).flat(),
+  user('u'.repeat(400)), assistant('b'.repeat(600)),
+];
+
+await test('#75 merges a small final exchange that cannot shrink on its own', () => {
+  const session = createSession(shortTailHistory);
+  const capacity = buildWaveCapacity();
+  const options = { boundedWave: true, language: 'en' };
+  const range = { start: 0, end: 19 };
+  const standard = planSummaryRange(session, range, capacity, { ...options, maxChunkTokens: 160000 });
+  assert.equal(standard.end, 17);
+  const tail = measureSummaryRange(session, { start: 18, end: 19 }, options);
+  assert.ok(tail.minimumCheckpointBytes >= tail.sourceBytes && tail.sourceBytes < 2048);
+  const merged = planSummaryRange(session, range, capacity, options);
+  assert.deepEqual([merged.end, merged.limited, merged.softWaveToleranceApplied], [19, false, true]);
+  assert.ok(merged.inputTokens > 160000 && merged.inputTokens <= 176000);
+  assert.ok(merged.minimumCheckpointBytes < merged.sourceBytes);
+});
+
+await test('#75 leaves three physical chunks of 5K, 156K and 5K separate', () => {
+  const session = createSession([5000, 156000, 5000].map(tokens => assistant('x'.repeat(tokens * 4))));
+  const range = { start: 0, end: 2 };
+  const options = { boundedWave: true, language: 'en' };
+  const capacity = buildWaveCapacity();
+  const whole = measureSummaryRange(session, range, options);
+  assert.ok(whole.inputTokens > 160000 && whole.inputTokens <= 176000);
+  assert.ok(measureSummaryRange(session, { start: 1, end: 2 }, options).inputTokens > 160000);
+  const standard = planSummaryRange(session, range, capacity, { ...options, maxChunkTokens: 160000 });
+  assert.equal(standard.end, 0);
+  assert.deepEqual(planSummaryRange(session, range, capacity, options), standard);
+});
+
+await test('#75 full fold includes the small final exchange in a single checkpoint', (root) =>
+  withHarness(root, shortTailHistory, {
+    id: 'short-tail-full', window: 1000000, config: { language: 'en' },
+  }, async ({ engine, agent, session, calls }) => {
+    const expected = [...session.surface.nodes];
+    const result = await engine.compactNow(agent, signal(), '', false, { fullFold: true });
+    assert.deepEqual(result.shadowedSeqs, expected);
+    assert.deepEqual(session.surface.nodes, [result.replacementSeq]);
+    assert.equal(calls.length, 1);
+  }));
+
+await test('#75 JIT covers the small final exchange before the retained turn', (root) =>
+  withHarness(root, [...shortTailHistory, user('v'.repeat(4000)), assistant('r'.repeat(156000))], {
+    id: 'short-tail-jit', window: 256000, config: { language: 'en', sessionMemoryMode: 'jit' },
+  }, async (fixture) => {
+    const { engine, agent, session, calls } = fixture;
+    const { spec, measurement } = await resolveBudget(fixture);
+    const expected = session.surface.nodes.slice(0, shortTailHistory.length);
+    const ticket = await engine.sessionMemory.maybeSchedule({ agent, measurement, policy: spec.policy, triggerSource: 'turn-end' });
+    assert.ok(ticket.scheduled, JSON.stringify(ticket));
+    const outcome = await ticket.promise;
+    assert.ok(outcome.ok, JSON.stringify(outcome));
+    assert.deepEqual(ticket.coveredSeqs, expected);
+    assert.equal(engine.sessionMemory.matchForSpan(session, expected, spec.policy)?.mode, 'exact');
+    assert.equal(calls.length, 1);
+  }));
+
+await test('a locked 1M route invalidates retention when an equal-sized mapping is added or removed', (root) =>
+  withHarness(root, longTurn, { id: 'hot-map-retention', window: 1000000 }, async (fixture) => {
+    const { engine, session, agent } = fixture;
+    const initial = await resolveBudget(fixture);
+    const { spec, measurement } = await resolveBudget(fixture);
+    assert.deepEqual([initial.spec.windowSource, spec.windowSource], ['adapter', 'locked']);
+    const resolveBackgroundRetain = (policy, candidate) =>
+      resolveRetainTokens(engine, session, agent, measurement, policy, candidate);
+    const archiveDir = engine.config.archiveDir;
+    engine.config = resolveConfig({ archiveDir, windowProviderMap: { 'p/m': 1000000 } }).config;
+    const mappedRetain = resolveBackgroundRetain(engine.config, spec);
+    const mapped = (await resolveBudget(fixture)).spec;
+    engine.config = resolveConfig({ archiveDir }).config;
+    const unmappedRetain = resolveBackgroundRetain(engine.config);
+    assert.deepEqual([spec.safetyWindow, mapped.safetyWindow, mapped.windowSource], [1000000, 1000000, 'locked']);
+    assert.deepEqual([mapped.retainTokens, spec.retainTokens], [158689, 78689]);
+    assert.deepEqual([mappedRetain, unmappedRetain], [mapped.retainTokens, spec.retainTokens]);
+    assert.equal(resolveBackgroundRetain(spec.policy, { ...initial.spec, retainTokens: 0 }), spec.retainTokens);
+  }));
+
 const failed = results.filter((r) => !r.pass).length;
 console.log(JSON.stringify({ passed: results.length - failed, failed, hosts, results }, null, 2));
 if (failed) process.exitCode = 1;

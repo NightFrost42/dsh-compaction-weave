@@ -9,7 +9,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { computeBundleSourceSha256 } from '../../scripts/build-bundles.mjs';
 import { approxTokens, blocksToText } from '../../lib/meter.js';
-import { planSummaryRange, measureSummaryRange } from '../../lib/summary-budget.js';
+import { DEFAULT_MAX_WAVE_CHUNK_TOKENS, planSummaryRange, measureSummaryRange } from '../../lib/summary-budget.js';
 import { collectWorkReport, renderWorkReport } from '../../lib/work-report.js';
 import { selectCachePreservingRange } from '../../lib/cache-policy.js';
 import { computePrefix } from './metrics.mjs';
@@ -26,7 +26,6 @@ import {
   resolveBudget,
 } from './session.mjs';
 
-const verdict = '暂不进默认';
 const sum = (values) => values.reduce((a, b) => a + b, 0);
 const signal = () => new AbortController().signal;
 const visibleBytes = (messages) => sum(messages.map((m) => Buffer.byteLength(blocksToText(m.content))));
@@ -143,19 +142,19 @@ async function computeGrowth() {
   return { rows, fixed, natural };
 }
 
-// Use the same 1M adapter and fixed history price in both automatic runs.
-async function runDepth(minimumReductionRatio) {
+// Compare full-window depths against the production defaults on the same 1M route.
+async function runDepth(config) {
   await using scratch = await mkdtempDisposable(join(tmpdir(), 'weave-depth-'));
   const session = createSession(
     [
       buildMessage('system', 'log'),
       buildMessage('user', draft, { kind: 'compact-checkpoint', preserved: [], memorySources: [], compactionId: 'initial' }),
     ],
-    { id: 'depth-' + minimumReductionRatio },
+    { id: 'depth-' + (config.minimumReductionRatio ?? 'default') },
   );
   const { engine, agent, calls } = createHarness(scratch.path, session, {
     window: 1000000,
-    config: { language: 'en', minimumReductionRatio },
+    config: { language: 'en', ...config },
     respond: () => draft,
   });
   engine.ctx.tokenMeter.measure = (target) => {
@@ -190,7 +189,9 @@ async function runDepth(minimumReductionRatio) {
     }
     assert.ok(compactions.length);
     return {
-      minimumReductionRatio,
+      workingWindow: spec.workingWindow,
+      thresholdTokens: spec.thresholdTokens,
+      minimumReductionRatio: spec.effectiveMinimumReductionRatio,
       messageBudgetTokens: spec.messageBudgetTokens,
       cumulativeOccupiedTokens,
       naturalCompactions: compactions.length,
@@ -214,23 +215,20 @@ function compareWaveLimit(price, users, hardLimit) {
   options.pricedInput = (seqs) => Math.round(((price - overhead) * seqs.length) / events.length);
   const measure = (span) => measureSummaryRange(session, span, options).inputTokens;
   assert.equal(measure(range), price);
-  const plan = (limit) => {
+  const capacity = { targets: [{ window: hardLimit, output: 0, margin: 0, scale: 1, inputRatio: 1 }], shrinkLimit: Infinity };
+  const plan = (planning) => {
     const chunks = [];
     let start = 0;
     while (start <= range.end) {
-      const chunk = planSummaryRange(session, { start, end: range.end }, null, {
-        ...options,
-        maxChunkTokens: Math.min(limit, hardLimit),
-      });
+      const chunk = planSummaryRange(session, { start, end: range.end }, capacity, planning);
       assert.ok(measure(chunk) <= hardLimit);
       chunks.push(chunk);
       start = chunk.end + 1;
     }
     return chunks;
   };
-  const hard = plan(160000);
-  const candidate = hard.length === 2 && price > 160000 && price <= 176000 && price <= hardLimit ? plan(176000) : hard;
-  const soft = candidate.length === 1 ? candidate : hard;
+  const hard = plan({ ...options, maxChunkTokens: DEFAULT_MAX_WAVE_CHUNK_TOKENS });
+  const soft = plan(options);
   const firstRequest = (chunks) => getMessages(session, session.surface.nodes.slice(0, chunks[0].end + 1));
   return {
     price,
@@ -463,7 +461,7 @@ function renderReport(report) {
     '',
   );
   table([report.jit]);
-  lines.push('三项策略均' + verdict + '。固定输入无法证明跨场景净收益，真实摘要质量与缓存成本尚未测量。');
+  lines.push('大窗与分波使用生产默认策略，#38 B 仅作离线观察。固定输入无法证明跨场景净收益，真实摘要质量与缓存成本尚未测量。');
   return lines.join('\n') + '\n';
 }
 
@@ -496,12 +494,16 @@ async function runExperiments() {
     usage: 'not_measured',
     bill: 'not_measured',
     growth: await computeGrowth(),
-    depth: [await runDepth(0.2), await runDepth(0.35)],
+    depth: [
+      await runDepth({ minimumReductionRatio: 0.2, largeWindowSoftCapTokens: 0 }),
+      await runDepth({ minimumReductionRatio: 0.35, largeWindowSoftCapTokens: 0 }),
+      await runDepth({}),
+    ],
     waves,
     mergeRate: waves.filter((r) => r.merged).length + '/' + waves.filter((r) => r.hard === 2).length,
     stock,
     jit: await compareRecompilation(),
-    decisions: { depth: verdict, waves: verdict, stock: verdict },
+    decisions: { depth: '大窗默认 0.35', waves: '已知容量下 2→1 软容忍', stock: '暂不进默认' },
   };
   assert.equal(computeBundleSourceSha256(), sourceSha256);
   const root = resolve('.local/m4-verify');

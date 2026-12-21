@@ -353,15 +353,16 @@ await test('mapped-reserve-never-hides-unknown-or-impossible-physical-budgets', 
 await test('unmapped-reserves-are-unchanged-and-mapped-reserves-must-exceed-half', async () => {
   const root = await mkdtemp(join(testBaseRoot, 'weave-reserve-baseline-'));
   try {
-    for (const [contextWindow, defaultMaxTokens, budget, threshold, cap] of [
+    for (const [contextWindow, defaultMaxTokens, budget, threshold, cap, largeWindowSoftCapTokens] of [
       [128000, 8192, 119808, 86808], [200000, 8192, 191808, 158808],
-      [1048576, 8192, 1040384, 838860], [1048576, 256000, 792576, 759576],
+      [1048576, 8192, 1040384, 838860, undefined, 0], [1048576, 256000, 792576, 759576, undefined, 0],
+      [1048576, 8192, 1040384, 400000], [1048576, 256000, 792576, 342000],
       [1048576, 100000, 100000, 67000, 200000], [1048576, 100001, 150000, 117000, 200000],
       [200000, 120000, 80000, 56500, 200000],
     ]) {
       const h = makeSessionHarness(root, {
         resolveModelInfo: async () => ({ contextWindow, defaultMaxTokens }),
-        extraConfig: { windowProviderMap: cap ? { 'p/m': cap } : {} },
+        extraConfig: { largeWindowSoftCapTokens, windowProviderMap: cap ? { 'p/m': cap } : {} },
       });
       h.session.requestHeader = () => ({ config: { provider: 'p', model: 'm' } });
       const spec = await h.engine._resolveSpec(h.agent, null);
