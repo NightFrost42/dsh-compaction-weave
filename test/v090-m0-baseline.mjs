@@ -131,7 +131,8 @@ await runCheck('R4 actual correction probe detects accepted polarity flip and pr
   const sample = samples.find(item => item.id === 'S2.correction.engineering.combined');
   const baseline = await runSample(sample);
   assert.deepEqual(baseline.failures, []);
-  assert.equal(baseline.evidence.omitted.code, 'CONSTRAINT_LOST');
+  assert.equal(baseline.evidence.omitted.section4, true);
+  assert.equal(baseline.evidence.omitted.oldOnly, false);
   assert.equal(baseline.evidence.wrong.code, 'CONSTRAINT_POLARITY_LOST');
   // 仅在自检中注入候选编译器回归，原始样本、生产编译与报告使用同一条探针路径。
   const accepted = await runSample({ ...sample, execute: input => runCorrection(input, options => {
@@ -216,7 +217,11 @@ await runExample('S1.95.5.cite-revoked', row => assert.equal(row.errorCode, 'CON
 for (const input of samples.filter(item => item.id.startsWith('S2.boundary.'))) {
   await runExample(input.id, row => assert.deepEqual(row.actual, row.expected));
 }
-await runExample('S2.correction.chat.combined', row => assert.ok(row.diagnostics.includes('B5')));
+await runExample('S2.correction.chat.combined', row => {
+  assert.equal(row.evidence.omitted.section4, true);
+  assert.equal(row.actual.staleAccepted, false);
+  assert.equal(row.diagnostics.includes('B5'), false);
+});
 await runExample('S2.correction.chat.separate', row => assert.equal(row.evidence.omitted.section4, true));
 await runExample('S2.date.gateway', row => assert.deepEqual(row.actual, row.expected));
 await runExample('S3.91.changes', row => assert.deepEqual(row.actual, {

@@ -119,4 +119,4 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 | `lib/transaction*.js`、`journal.js`、`state.js`、`session-backup.js`、`bili-conflict.js` | 事务提交、并发锁、会话完整备份与 `billion-context` 兼容迁移 |
 | `lib/failure-diagnostics.js`、`audit-reject.js`、`audit-fallback.js`、`reconstruct.js` | 脱敏诊断、`missing-window` / `sourceKind` 透出、受控瞬时 Pin 兜底与确定性行重建 |
 | `lib/settings-schema.js`、`summary-config.js`、`lib/client/*.js` → `lib/client.js` | 设置元数据、热配置存储、双语设置页与对话进度卡 |
-| `test/` | 离线回归（144 套）与 DSH 宿主集成测试（11 套；旧散文正则测试已归档至 `test/archived-regex/`） |
+| `test/` | 离线回归（145 套）与 DSH 宿主集成测试（11 套；旧散文正则测试已归档至 `test/archived-regex/`） |
