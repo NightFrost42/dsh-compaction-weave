@@ -63,9 +63,13 @@ The transaction adapter checks both raw and comment/whitespace-normalized finger
 
 `cordis.patch.yml` registers the configuration gate and orders five agent presets after it. Using `hasReplaceableEngine`, Weave yields automatically when third-party presets mount their own engine, and queries `ctx.agentPresets.presetForSession(session)` before consulting header defaults.
 
-To eliminate in-place HMR upgrade collisions inside DSH's Plugin Manager, `scripts/build-bundles.mjs` bundles all internal relative modules into two self-contained single-file ESM entry points—**`lib/bundle-index.mjs`** and **`lib/bundle-engine.mjs`** (verified for SHA-256 parity by `scripts/check.mjs`)—while sharing live locks, active transactions, and session busy state across reloads and dual entries via `globalThis[Symbol.for('dsh-compaction-weave.sharedState.v1')]`.
+`scripts/build-bundles.mjs` builds three single-file entries with esbuild. DSH loads the self-contained ESM bundles `lib/bundle-index.mjs` and `lib/bundle-engine.mjs` via `main` and `exports["./engine"]`. Both share active transactions, locks and session busy state across hot reloads through `globalThis[Symbol.for('dsh-compaction-weave.sharedState.v1')]`.
 
-`index.js` bridges the host RPC endpoint (with `webserver/index-inject` process-level `x-weave-rpc-token`, `timingSafeEqual`, `hostPeer` admission, same-origin validation, and non-owner `403` enforcement) and `hookBus`; `client.js` (single-file browser bundle with zero imports and zero `setInterval`) renders the declarative Settings page (`settings-schema.js` SSOT, 3 hot-savable experience presets, plus the `engineActive` takeover banner rendered on both the Settings page and the conversation composer Dock) and the composer-dock live progress card plus `ReactDOM.createPortal` migration/takeover confirmation modals.
+The browser entry `lib/client/entry.js` assembles `lib/client/*.js` into `lib/client.js` for `window.__ModuleLoader__`. Startup requires only React. Modals load React DOM on demand. The composer card polls with adaptive, chained `setTimeout` calls. `scripts/check.mjs` verifies all three entry headers, versions, source SHA-256 digests, absence of relative imports and byte-for-byte freshness. It also checks that the browser output has no top-level ESM statements. The source digest excludes all generated bundles.
+
+Settings and the conversation dock both use `engineActive` to flag takeover conflicts. Settings keeps the model, three presets and compression sliders visible. Four collapsed groups cover window capacity, preheat and idle compaction, summary execution and retention, and archive storage and media limits. `settings-state.js` reuses the budget guard in `window.js`. `index-status.js` evaluates legacy lock trust before redacting the route. Balanced clears the minimum reduction override unless the slider is edited afterward. The large-window soft cap and non-human idle wakeup are independent live settings. The latter defaults to off, only triggers 0-LLM compaction and grants no message authority.
+
+`index.js` bridges the host RPC endpoint and `hookBus`. RPC admission uses a process-level `x-weave-rpc-token` injected through `webserver/index-inject`, `timingSafeEqual`, `hostPeer`, a same-origin check and a `403` response for non-owners.
 
 > **Third-party accounting / audit plugin contract (`surfaceOp: replace` vs append-only JSONL)**: Every Weave compaction updates the visible conversation view through DSH `surfaceOp: replace` while leaving the underlying JSONL log strictly append-only. External accounting or auditing plugins must subscribe to `surface` replacement events (or read the active `surface` snapshot) instead of assuming incremental 1:1 raw JSONL line appends.
 
@@ -83,7 +87,7 @@ The [port contract suite](../../test/v090-m5-port-contracts.mjs) uses local doub
 
 ## Code navigation
 
-The `lib/` runtime comprises `110` `lib/**/*.js` source files (**`109` non-client ESM modules enforced at 0 cycles** by `scripts/check.mjs`) compiled into `2` self-contained single-file entry bundles (`bundle-index.mjs`, `bundle-engine.mjs`):
+The `119` files matching `lib/**/*.js` comprise `118` ESM source modules and the generated `lib/client.js`. `scripts/check.mjs` enforces a **zero-cycle DAG** across all source modules, including the `9` in `lib/client/`. The three runtime bundles are `bundle-index.mjs`, `bundle-engine.mjs` and `client.js`.
 
 | Module | Responsibility |
 | --- | --- |
@@ -109,5 +113,5 @@ The `lib/` runtime comprises `110` `lib/**/*.js` source files (**`109` non-clien
 | `persisted-output.js`, `microcompact.js`, `snip.js`, `context-collapse.js` | Tail persistence, 0-LLM microcompact (`cwd` dedup), Snip emergency rescue, and collapse |
 | `transaction*.js`, `journal.js`, `state.js`, `session-backup.js`, `bili-conflict.js` | Transactions, worker-safe locks, full backups, and `billion-context` migration |
 | `failure-diagnostics.js`, `audit-reject.js`, `audit-fallback.js`, `reconstruct.js` | Redacted diagnostics, `missing-window` / `sourceKind` surfacing, instant pinned fallback, and deterministic line repair |
-| `settings-schema.js`, `summary-config.js`, `client.js` | Settings SSOT, hot storage, and localized UI |
-| `test/` | Offline regression suites (`142`; legacy prose regex specs archived in `test/archived-regex/`) and DSH host integration suites (`11`) |
+| `settings-schema.js`, `summary-config.js`, `lib/client/*.js` → `lib/client.js` | Settings metadata, hot storage, bilingual Settings UI and composer progress card |
+| `test/` | Offline regression suites (`143`; legacy prose regex specs archived in `test/archived-regex/`) and DSH host integration suites (`11`) |

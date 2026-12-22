@@ -68,9 +68,13 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 
 `cordis.patch.yml` 注册配置入口，并让五种 preset 在入口就绪后加载。入口通过 `hasReplaceableEngine` 检查仅在预设内存在 `@deepseek-ai/dsh-compaction-basic` 时才替换压缩引擎与 `/compact` 命令（自带压缩引擎的第三方预设在双模式下均自动退让），并在按会话查询生效引擎时优先校验 `ctx.agentPresets.presetForSession(session)`。
 
-为根治 DSH 插件管理器原地热更新（HMR）并发加载冲突，`scripts/build-bundles.mjs` 将全部内部相对模块打包为双入口单文件自包含 ESM 产物 **`lib/bundle-index.mjs`** 与 **`lib/bundle-engine.mjs`**（由 `package.json` `main` 与 `exports["./engine"]` 指向，并通过 `scripts/check.mjs` 强制校验 SHA-256 哈希一致）；同时利用 `globalThis[Symbol.for('dsh-compaction-weave.sharedState.v1')]` 在双入口与跨热重载边界之间共享活跃事务、锁与会话忙态。
+`scripts/build-bundles.mjs` 用 esbuild 构建三个单文件入口。DSH 插件管理器通过 `package.json` 的 `main` 和 `exports["./engine"]` 加载两个自包含 ESM 入口 `lib/bundle-index.mjs` 和 `lib/bundle-engine.mjs`。两者通过 `globalThis[Symbol.for('dsh-compaction-weave.sharedState.v1')]` 在热更新前后共享活跃事务、锁与会话忙态。
 
-`client.js`（单文件无外部 ESM 导入、无 `setInterval`）基于 `settings-schema.js` 的元数据驱动声明式渲染设置页（含在设置页与对话 Dock 展示的 `engineActive` 接管冲突横幅与 3 档热保存体验预设）与对话页按需实时进度卡片及 `ReactDOM.createPortal` 兼容转换/接管确认弹窗；`index.js` 通过 `webserver/index-inject` 注入进程级 `x-weave-rpc-token`（`timingSafeEqual` + `hostPeer` / 非 `owner` 角色 `403` 拦截 + 同源校验）；`summary-config.js` 负责读取、校验和保存设置；`command-compact.js` 接入手动命令并兼容无前缀 `rawInput`。
+浏览器入口由 `lib/client/*.js` 中的 `entry.js` 组装，打包为 `lib/client.js`。DSH 通过 `window.__ModuleLoader__` 加载，启动只请求 React，弹窗按需加载 React DOM。进度卡通过串联的 `setTimeout` 自适应轮询。`scripts/check.mjs` 检查三个产物的入口、版本、源码 SHA-256、相对导入和逐字节新鲜度，并检查浏览器产物无顶层 ESM 语句。计算源码哈希时排除全部生成物。
+
+设置页与对话 Dock 都会在 `engineActive` 为 `false` 时提示引擎接管冲突。设置页把模型、三档预设和压缩滑块放在顶层，窗口与容量、预热与闲置、摘要与保留、归档与媒体四组默认折叠。`settings-state.js` 复用 `window.js` 的预算校验，旧锁的信任结论由 `index-status.js` 在隐藏路由前计算。选择均衡预设会清除最小缩减比例覆盖，随后拖动滑块可重新指定比例。大窗软限和非真人闲置唤醒分别热保存，后者默认关闭，只允许 0-LLM 轻压缩，不授予消息任何权限。
+
+`index.js` 通过 `webserver/index-inject` 注入进程级 `x-weave-rpc-token`（`timingSafeEqual`、`hostPeer`、非 `owner` 角色 `403` 拦截与同源校验）。`summary-config.js` 负责读取、校验和保存设置。`command-compact.js` 接入手动命令并兼容无前缀 `rawInput`。
 
 > **第三方记账/审计插件契约（`surfaceOp: replace` vs 原始 JSONL）**：Weave 每次压缩都通过 DSH `surfaceOp: replace` 整表替换可见消息视图（`surface`），而磁盘原始 JSONL 会话日志仍保持只追加（append-only）。因此，统计当前上下文或按轮计费的第三方插件必须订阅 `surface` 变更事件（或读取当前 `surface` 快照），切勿假设历史 JSONL 行与可见窗口 1:1 增量累加，否则会在压缩后出现重复记账或行号错位。
 
@@ -88,7 +92,7 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 
 ## 代码导航
 
-Run-time 源码共 `110` 个 `lib/**/*.js` 模块（除独立打包的单文件 `client.js` 外，其余 **`109` 个非客户端 ESM 模块**由 `scripts/check.mjs` 强制执行 **`0` 环 DAG** 拓扑校验），以及 `2` 个由 `scripts/build-bundles.mjs` 构建的自包含单文件运行入口（`bundle-index.mjs`、`bundle-engine.mjs`）：
+`lib/**/*.js` 共 `119` 个文件，包含 `118` 个 ESM 源模块和生成的 `lib/client.js`。`scripts/check.mjs` 将全部源模块（含 `lib/client/` 的 `9` 个模块）纳入 **0 环 DAG** 校验。三个运行入口为 `bundle-index.mjs`、`bundle-engine.mjs` 和 `client.js`。
 
 | 目录或模块 | 职责 |
 | --- | --- |
@@ -114,5 +118,5 @@ Run-time 源码共 `110` 个 `lib/**/*.js` 模块（除独立打包的单文件 
 | `lib/persisted-output.js`、`microcompact.js`、`snip.js`、`context-collapse.js` | 分级溢出拦截、闲置 0-LLM 轻压缩（含 `cwd` 去重）、Snip 急救与上下文折叠 |
 | `lib/transaction*.js`、`journal.js`、`state.js`、`session-backup.js`、`bili-conflict.js` | 事务提交、并发锁、会话完整备份与 `billion-context` 兼容迁移 |
 | `lib/failure-diagnostics.js`、`audit-reject.js`、`audit-fallback.js`、`reconstruct.js` | 脱敏诊断、`missing-window` / `sourceKind` 透出、受控瞬时 Pin 兜底与确定性行重建 |
-| `lib/settings-schema.js`、`summary-config.js`、`client.js` | 设置元表 SSOT、热配置存储与单文件 WebUI |
-| `test/` | 离线回归（142 套）与 DSH 宿主集成测试（11 套；旧散文正则测试已归档至 `test/archived-regex/`） |
+| `lib/settings-schema.js`、`summary-config.js`、`lib/client/*.js` → `lib/client.js` | 设置元数据、热配置存储、双语设置页与对话进度卡 |
+| `test/` | 离线回归（143 套）与 DSH 宿主集成测试（11 套；旧散文正则测试已归档至 `test/archived-regex/`） |

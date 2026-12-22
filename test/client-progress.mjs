@@ -2683,63 +2683,50 @@ await test('dsh-go-island-idle-bar-and-plugins-detail-label', async () => {
   }
 });
 
-await test('settings-ui-collapses-advanced-and-archive-groups-by-default-while-preserving-all-ids', async () => {
+await test('settings-ui-keeps-common-controls-visible-and-four-groups-collapsed-with-stable-ids', async () => {
+  const groups = {
+    'window-governance': ['windowGroupSummary', [
+      'large-window-soft-cap-mode', 'large-window-soft-cap-custom', 'window-fallback',
+      'window-provider-map', 'window-clear-overrides',
+    ]],
+    'preheat-idle': ['preheatGroupSummary', [
+      'session-memory-mode', 'session-memory-max-calls', 'idle-preset', 'idle-compaction',
+      'idle-custom', 'idle-custom-minutes', 'idle-non-human-wakeup', 'microcompact',
+    ]],
+    'advanced-summary-policy': ['advancedSummaryPolicySummary', [
+      'summary-max-tokens', 'summary-retry-count', 'summary-retry-delay', 'summary-timeout',
+      'summary-concurrency', 'summary-reasoning-effort', 'summary-cjk-tokens-per-char',
+      'audit-block-on-loss', 'cache-preserve-prefix', 'cache-preserve-prefix-clear',
+      'audit-coverage-scope', 'audit-exhaustion-policy', 'pressure-breaker-action',
+      'post-compact-reinject', 'observation-masking', 'persisted-output', 'snip',
+      'reinject-exclude-globs', 'reinject-workspace-overrides', 'context-collapse-enabled',
+    ]],
+    'archive-storage': ['archiveStorageSummary', [
+      'archive-warn-mb', 'max-visible-attachment-mb', 'max-visible-images',
+    ]],
+  };
   for (const language of ['zh', 'en']) {
     const h = await mountSettingsSection({ language });
-    const tree = h.render();
-    const detailsNodes = findAll(tree, node => node.type === 'details' && Boolean(node.props?.['data-settings-group']));
-    assert.equal(detailsNodes.length, 2, 'Settings page must group secondary controls into 2 <details> sections');
-    for (const details of detailsNodes) {
-      assert.ok(!details.props.open, 'Collapsible <details> section must stay collapsed by default');
+    const tree = h.change('weave-idle-compaction', 'custom');
+    const details = findAll(tree, n => n.type === 'details' && Boolean(n.props?.['data-settings-group']));
+    assert.deepEqual(details.map(n => n.props['data-settings-group']), Object.keys(groups));
+    for (const node of details) {
+      const group = node.props['data-settings-group'];
+      const [title, ids] = groups[group];
+      assert.ok(!node.props.open, group);
+      assert.equal(textOf(find(node, n => n.type === 'summary')), h.dictionaries[language][title]);
+      for (const suffix of ids) {
+        const matches = n => n.props?.id === 'weave-' + suffix;
+        assert.ok(find(node, matches), 'Missing ' + suffix + ' in ' + group);
+        assert.equal(findAll(tree, matches).length, 1, suffix);
+      }
     }
-
-    const advDetails = find(tree, node => node.type === 'details' && node.props?.['data-settings-group'] === 'advanced-summary-policy');
-    const archDetails = find(tree, node => node.type === 'details' && node.props?.['data-settings-group'] === 'archive-window-governance');
-    assert.ok(advDetails, 'Missing advanced-summary-policy <details> group');
-    assert.ok(archDetails, 'Missing archive-window-governance <details> group');
-    assert.equal(textOf(find(advDetails, n => n.type === 'summary')), h.dictionaries[language].advancedSummaryPolicySummary);
-    assert.equal(textOf(find(archDetails, n => n.type === 'summary')), h.dictionaries[language].archiveWindowGovernanceSummary);
-
-    // Top-level core controls remain outside <details>
-    for (const coreId of ['weave-summary-provider', 'weave-summary-model', 'weave-summary-threshold', 'weave-minimum-reduction']) {
-      assert.ok(h.field(coreId), `Missing top-level control #${coreId}`);
-      assert.equal(find(advDetails, n => n.props?.id === coreId), null, `#${coreId} must stay outside advanced <details>`);
-      assert.equal(find(archDetails, n => n.props?.id === coreId), null, `#${coreId} must stay outside archive <details>`);
-    }
-
-    // All advanced/policy controls remain present in advanced <details>
-    for (const advId of [
-      'weave-summary-max-tokens',
-      'weave-summary-retry-count',
-      'weave-summary-retry-delay',
-      'weave-summary-timeout',
-      'weave-summary-concurrency',
-      'weave-summary-reasoning-effort',
-      'weave-summary-cjk-tokens-per-char',
-      'weave-audit-block-on-loss',
-      'weave-cache-preserve-prefix',
-      'weave-audit-coverage-scope',
-      'weave-audit-exhaustion-policy',
-      'weave-pressure-breaker-action',
-      'weave-post-compact-reinject',
-      'weave-observation-masking',
-      'weave-persisted-output',
-      'weave-microcompact',
-      'weave-snip',
-      'weave-reinject-exclude-globs',
-      'weave-reinject-workspace-overrides',
-      'weave-session-memory-mode',
-      'weave-session-memory-max-calls',
-      'weave-context-collapse-enabled',
-    ]) {
-      assert.ok(find(advDetails, n => n.props?.id === advId), `Missing #${advId} inside advanced <details>`);
-    }
-
-    // Archive and window governance controls remain present in archive/window <details>
-    assert.ok(find(archDetails, n => n.props?.['data-settings-archive-storage'] === 'true'));
-    assert.ok(find(archDetails, n => n.props?.['data-window-governance-section'] === 'true'));
-    for (const archId of ['weave-archive-warn-mb', 'weave-max-visible-attachment-mb', 'weave-max-visible-images', 'weave-window-fallback', 'weave-window-provider-map']) {
-      assert.ok(find(archDetails, n => n.props?.id === archId), `Missing #${archId} inside archive/window <details>`);
+    assert.ok(find(details[0], n => n.props?.['data-window-governance-section'] === 'true'));
+    assert.ok(find(details[3], n => n.props?.['data-settings-archive-storage'] === 'true'));
+    for (const id of ['weave-summary-provider', 'weave-summary-model', 'weave-summary-threshold',
+      'weave-minimum-reduction', 'weave-lightweight-model-tip']) {
+      assert.ok(h.field(id), id);
+      assert.ok(!details.some(node => find(node, n => n.props?.id === id)), id);
     }
   }
 });

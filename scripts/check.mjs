@@ -283,8 +283,14 @@ for (const relative of libJsFiles) {
   }
   const deps = [];
   for (const spec of imports) {
+    if (relative.startsWith('lib/client/') && spec.startsWith('node:')) {
+      errors.push(`${relative}: browser module imports ${spec}`);
+    }
     if (!spec.startsWith('.')) continue;
     const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(relative), spec));
+    if (resolved === 'lib/client.js' || resolved === 'lib/client/entry.js') {
+      errors.push(`${relative}: unexpected reverse dependency on ${resolved}`);
+    }
     if (libJsSet.has(resolved) && !deps.includes(resolved)) deps.push(resolved);
   }
   esmGraph.set(relative, deps);
@@ -319,13 +325,11 @@ for (const { entry, outfile } of BUNDLE_TARGETS) {
     errors.push(`${outfile}: bundle version mismatch (run npm run build:bundles)`);
   }
 }
-if (fs.existsSync(path.join(projectRoot, 'node_modules/esbuild'))) {
-  try {
-    await generateBundles({ root: projectRoot, checkOnly: true });
-  } catch (err) {
-    errors.push(err?.message ?? String(err));
-  }
+try {
+  await generateBundles({ root: projectRoot, checkOnly: true });
+} catch (err) {
+  errors.push(err?.message ?? String(err));
 }
 
 if(errors.length)throw new Error(errors.join('\n'));
-console.log(`Checked ${files.length} release source files; package ${pkg.version}, syntax, links, content, single-file bundles, and 0-cycle ESM DAG (${esmGraph.size} modules) checks passed.`);
+console.log(`Checked ${files.length} release source files; package ${pkg.version}, syntax, links, content, ${BUNDLE_TARGETS.length} single-file bundles, and 0-cycle ESM DAG (${esmGraph.size} modules) checks passed.`);
