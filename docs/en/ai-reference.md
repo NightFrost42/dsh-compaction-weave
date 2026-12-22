@@ -44,8 +44,8 @@ Neither `extraReferenceSourceKinds` nor `extraReferencePrefixes` appears in the 
       # Option A: plugin uses a distinct source.kind (never hardcoded into built-in allowlist; never add "user" or "compact-checkpoint")
       extraReferenceSourceKinds:
         - memory-surface
-      - dsh-mnemon
-      - plugin:hindsight
+        - dsh-mnemon
+        - plugin:hindsight
       # Option B: only when source.kind is empty/"user" AND memory owns an entire text block (trimmed.startsWith, 2-200 chars, max 64)
       extraReferencePrefixes:
         - "[MemX Retrieved Context]"

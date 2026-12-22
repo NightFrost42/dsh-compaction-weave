@@ -9,7 +9,7 @@
 **检查升级和接管情况**
 
 1. 打开设置页的 **Weave 运行状态**。这里分别显示当前入口的构建版本、该副本安装目录中的版本，以及宿主挂载的引擎数量和版本。读不到的版本显示未知。若版本不一致，请完全退出并重启 DSH，再打开页面核对。此项不会查询 npm 或扫描其他安装目录。
-2. 在目标会话单独输入 `/weave-status`。确认绑定后，回执显示该会话的 Weave 引擎版本及自动压缩开关。`auto=false` 表示已绑定但关闭了自动压缩。服务或会话身份未能核实时显示未知。旧版本或使用其他引擎的预设可能没有这条命令。`/compact status` 仍会把 status 当作聚焦指令，可能调用模型。
+2. 在目标会话单独输入 `/weave-status`（或 `/compact status`）。确认绑定后，回执显示该会话的 Weave 引擎版本、工作窗口、触发线、摘要路由、熔断与挂起状态及自动压缩开关。`auto=false` 表示已绑定但关闭了自动压缩。服务或会话身份未能核实时显示未知。旧版本或使用其他引擎的预设可能没有这条命令。
 3. 请他人协助排查升级问题时，可用 **复制运行状态** 分享插件版本与挂载统计。复制内容不含会话 ID、对话、路径或模型配置。若还需确认会话绑定，请另附该会话的命令回执。
 
 展开 **查看生效配置、来源和请求统计** 可核对下次操作使用的基础值。每项会注明默认值、引擎继承或设置页覆盖。不同引擎的值或来源不一致时会标明差异。模型策略可能进一步覆盖这些值，正在执行的操作仍使用原快照。继承值可超出设置页滑块的范围，保存其他字段不会把它改写成滑块边界。若与保留比例等规则冲突，设置不会落盘。
@@ -22,12 +22,13 @@
 
 | 设置 | 配置字段 | 默认值 | 可设置范围 |
 | --- | --- | --- | --- |
-| 摘要供应商 | `summarizationProvider` | 跟随会话 | 已配置供应商 |
+| 摘要模型供应商 | `summarizationProvider` | 跟随会话 | 已配置供应商 |
 | 摘要模型 | `summarizationModel` | 跟随会话 | 供应商提供的模型 |
+| 备用摘要路由 | `summarizationFallbacks` | `[]` | 最多 4 条 `{ provider, model }` 顺延路由（默认仅单目标调用，显式配置后仅在硬不可用时按顺序切换） |
 | 输出上限 | `maxTokens` | 8192 | 1–1000000 |
 | 触发比例 | `thresholdRatio` | 0.8 | 0.5–0.95 |
 | 闲置后先压缩 | `idleCompactionMinutes` | 0（关闭） | 0 表示关闭；非后台定时执行，仅在离开超期后**回来发下一条消息前**先做 0-LLM 轻压缩 / 可选闲置摘要；1–43200 整数分钟，最长 30 天 |
-| 最小压缩幅度 | `minimumReductionRatio` | 0.2 | 0.05–0.9 |
+| 最小压缩幅度 | `minimumReductionRatio` | `0.2`（512K+ 大窗默认 `0.25`） | 0.05–0.9 |
 | 额外重试次数 | `summaryRetryCount` | 2 | 0–4 |
 | 重试基础间隔 | `summaryRetryDelayMs` | 1000 | 0–30000 毫秒 |
 | 每次等待上限 | `summaryTimeoutMs` | 180000 | 5000–3600000 毫秒 |
@@ -60,7 +61,7 @@
 
 ### 体验预设（3 档快速配置）
 
-设置页顶部提供 3 档纯热保存体验预设，覆盖可热生效的触发阈值、并发、推理强度、闲置轻压及 Opt-In 后台预热参数；切换预设**绝不会改动已选摘要模型/路由**，也**绝不放宽来源与要求审计门禁**；手动修改任意高级参数后状态自动切回「自定义」而不覆盖您的精细配置：
+设置页顶部提供 3 档纯热保存体验预设，覆盖可热生效的触发阈值、并发、推理强度、闲置轻压及默认开启的后台 `jit` 预热参数（可切为 `'off'` 关闭）；切换预设**绝不会改动已选摘要模型/路由**，也**绝不放宽来源与要求审计检查**；手动修改任意高级参数后状态自动切回「自定义」而不覆盖您的精细配置：
 
 | 预设档位 | `thresholdRatio` / `minimumReductionRatio` | `summaryConcurrency` / `summaryReasoningEffort` | `idleCompactionMinutes` / `postCompactReinjectEnabled` | `sessionMemoryMode`（`sessionMemoryEnabled`） / `sessionMemoryMaxCallsPerSession` |
 | --- | --- | --- | --- | --- |
@@ -73,8 +74,9 @@
 ### 要求保留审计、断点续传、斜杠命令与实时进度卡片
 
 - **`auditBlockOnLoss`（默认开启）与 `auditExhaustionPolicy`（默认 `'fallback'`）**：在摘要或分页接续漏掉有效用户约束时自动重试并阻止提交。插件已自动识别并过滤 `<system-reminder>`、`AGENTS.md` 以及宿主第一方上下文注入（保留同一消息中的真实用户正文），自 `0.8.0` 起将审计收敛为 A1 确定性机器级红线（开关、`--flag`、精确标量/单位、硬极性、授权溯源），并在重试阶段按需执行局部行重构；若存在可恢复的纯 `coverage` 或软 `missing-source` 缺口且残余项不超过 3 处、全部可逐字回溯至纯用户原话、总开销 ≤ 2048 字节且仍严格缩小 token 与字节数，默认 `auditExhaustionPolicy: 'fallback'` 会即时将经核验的用户原话外挂于 `<pinned-source-rules priority="verbatim-user-override">`（在 `<compacted-summary>` 外前置，二次压缩时自动剥离不滚雪球）并记录在 `auditFallback` 与进度卡片“受控兜底”提示中；硬极性反转（`CONSTRAINT_POLARITY_LOST`）、`untrusted-source`/`revoked` 硬来源、开关/`--flag`/精确标量硬冲突、结构/体积校验失败、`PROGRESS_FACT_CONFLICT` 与 `RETIRED_MEMORY_REINTRODUCED` 永久严格拦截，永不兜底放行（如需直接阻断可设为 `'block'`）。
-- **单次聚焦压缩、全量折叠与熔断重置命令（`/compact <focus>`、`/compact --all`、`/compact -- <focus>`、`/compact reset`）**：
-  - `/compact <focus>`（如 `/compact 保留 API 鉴权细节和报错行号`）可在手动压缩时传入单次聚焦指令（自动去除控制字符并压缩空白，最长 500 字符），在不漏掉用户约束或虚构事实的前提下优先保留指定上下文；仅精确保留以下 7 个内建子命令：`migrate`、`backups`、`restore [backupId]`、`resume`、`cancel`、`discard`、`reset`，其余任意非空文本均解析为聚焦指令。若聚焦内容恰好以保留关键字开头（如 `-- resume notes` 或 `-- reset`），可使用 `/compact -- <focus>` 强制按聚焦指令解析。**`/compact --all`**（自 `0.8.1` 起）或 `/compact --all <focus>` 会在该次手动压缩中一次性跳过尾部保留，全量折叠全部可压历史；无参数的 `/compact` 则遵循统一手动留尾规则与断点续传行为。
+- **单次聚焦压缩、全量折叠、跳过与状态命令（`/compact <focus>`、`/compact --all`、`/compact -- <focus>`、`/compact skip-once`、`/compact reset-window`、`/compact status`、`/compact help`、`/compact reset`）**：
+  - `/compact <focus>`（如 `/compact 保留 API 鉴权细节和报错行号`）可在手动压缩时传入单次聚焦指令（自动去除控制字符并压缩空白，最长 500 字符），在不漏掉用户约束或虚构事实的前提下优先保留指定上下文；内置保留子命令包括 `migrate`、`backups`、`restore [backupId]`、`resume`、`cancel`、`discard`、`reset`、`skip-once`、`reset-window`、`status`、`help`（及 `?`/`-h`/`--help`），其余任意非空文本解析为聚焦指令。若聚焦内容恰好以保留关键字开头（如 `-- resume notes` 或 `-- status`），可使用 `/compact -- <focus>` 强制按聚焦指令解析。**`/compact --all`**（自 `0.8.1` 起）或 `/compact --all <focus>` 会在该次手动压缩中一次性跳过尾部保留，全量折叠全部可压历史；无参数的 `/compact` 则遵循统一手动留尾规则与断点续传行为。
+  - `/compact skip-once` 仅在下一次发送时跳过软压力自动压缩（存在待续传断点或超出硬预算时仍会拦截）；`/compact reset-window` 清除当前会话窗口锁并在下次请求重新探测；`/compact status`（与 `/weave-status` 同效）及 `/compact help` / `?` 均为零模型调用；`/compact resume` 统一接管当前会话未完成的压缩或迁移断点。
   - `/compact --all` 可以折叠最后一条已完成的助手回复。待答的用户消息和未完成的工具调用仍保留。若回执说明本次只完成了旧断点，需再次执行命令才能处理新消息。
   - **长任务与自动压缩**　在消息预算内，如果普通自动压缩尚未提交任何分段，且只遇到可延期的摘要问题（如空摘要），Weave 会保留原文并允许下一步继续，包括 `/goal` 生成的回合。相同选区先冷却。选区随对话增长时，同一代历史、摘要路由和预算下的延期重试受 `failureThreshold` 限制。一次压缩仍可能包含多次模型调用。真正超出预算、上游额度不足和已有的熔断状态仍须处理。
   - **续传与备份**　`/compact resume` 如提示剩余消息数，说明只提交了部分历史。再次执行可从断点继续。用 `/compact backups` 核对当前会话的还原能力。宿主将会话导入 SQLite 后，磁盘上保留的旧 JSONL 备份无法原地覆盖该会话，重启也不会使旧备份自动生效。
@@ -238,7 +240,8 @@ Weave 按缓存友好与零额外计费优先的顺序分层缩减上下文：
 
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |
-| `archiveEnabled` | `true` | 替换选区历史前归档原文与附件（默认使用无损 `zstd` 压缩，写入前执行凭据脱敏与 `32 MiB` 未压缩字节预检，检索超过 `8 MiB` 时采用带全局统计的候选流式归约并保留跨 span 最新更新锚点与 2-hop 关联；`index.jsonl` 维持 `startSeq = min(seq)` / `endSeq = max(seq)` 不变，并向后兼容记录表面序字段 `firstSurfaceSeq`、`lastSurfaceSeq` 及非单调标记 `nonMonotonicSeqs: true`；目录/文件按 `0o700`/`0o600` 权限落盘——适用于 POSIX 的 macOS/Linux，Windows 下受 Node.js 文件权限语义限制；绝不自动删除） |
+| `archiveEnabled` | `true` | 替换选区历史前归档原文与附件（默认使用无损 `zstd` 压缩，写入前执行凭据脱敏与 `32 MiB` 未压缩字节预检，检索超过 `maxSearchCacheSessionBytes` 默认 `16 MiB` 时采用带全局统计的候选流式归约并保留跨 span 最新更新锚点与 2-hop 关联；`index.jsonl` 维持 `startSeq = min(seq)` / `endSeq = max(seq)` 不变，并向后兼容记录表面序字段 `firstSurfaceSeq`、`lastSurfaceSeq` 及非单调标记 `nonMonotonicSeqs: true`；目录/文件按 `0o700`/`0o600` 权限落盘——适用于 POSIX 的 macOS/Linux，Windows 下受 Node.js 文件权限语义限制；绝不自动删除） |
+| `maxSearchCacheSessionBytes` | `16777216`（16 MiB） | 单会话历史检索缓存字节上限（`1048576–134217728` 整数，即 `1–128 MiB`） |
 | `archiveDir` | 自动 | 自定义历史归档目录 |
 | `archiveWarnBytes` | `536870912`（512 MiB） | 本地归档（`sessions/`）占用超过阈值时仅触发卡片温和提醒（`0` 关闭提醒；`0–102400 MiB` 对应字节范围，提供设置页手动无损压缩旧段与确认清理孤儿归档入口） |
 | `maxVisibleAttachmentBytes` | `16777216`（16 MiB） | 可见表面未卸载图片字节高水位阈值（`0` 关闭字节触发；超过阈值时采用高低双水位迟滞策略，单批原生 `image/offload` 卸载较早图片并保留最新 6 张热点图片以维持 KV 缓存稳定，不重置周期会话记忆计数） |
@@ -286,7 +289,12 @@ Weave 按缓存友好与零额外计费优先的顺序分层缩减上下文：
 | --- | --- | --- |
 | `windowFallback` | `200000` | 未知窗口时的 Fail-Safe 安全回退下限（tokens；支持在「设置 → 上下文压缩 → 上下文窗口与回退」填写 `4096–10000000` 整数覆盖并热生效，留空或清空即恢复继承而不物化写入 `200000`）；当适配器未返回窗口、查询失败或缺失 `resolveModelInfo` 时，会在诊断 `windowLookupFailure`（`missing-window` / `missing-resolver` / `lookup-error`）及本地容量拒载报错（`CONTEXT_WINDOW_EXCEEDED` / `SUMMARY_GROUP_TOO_LARGE`）中显式透出 |
 | `windowClampMin` | `65536` | 回退窗口的最小钳制下限（仅在命中显式可信小窗口时豁免） |
-| `windowProviderMap` | `{}` | 覆写主会话或摘要模型上下文窗口（支持在 `cordis.patch.yml` 或「设置 → 上下文压缩 → 上下文窗口与回退」中热编辑并与继承配置同键浅合并 `{ ...inherited, ...saved }`；设置页上限 128 项、键长 ≤ 160、值 `4096–10000000` 整数），仅支持精确键 `"provider/model"` 与显式前缀通配 `"provider/*"`（含 `"openrouter/us/*"` 等多级前缀），**严格拒绝** `"*"`、`"*/*"`、`/*`、`*/model`、`anthropic/claude-*` 局部 glob 或裸 `"provider"` 键。优先级为精确键 > 适配器声明 > `provider/*` > `windowFallback`，同时对已知映射值与适配器值保守取小（`Math.min`）防止高估安全上界 |
+| `windowProviderMap` | `{}` | 覆写主会话或摘要模型上下文窗口（支持在 `cordis.patch.yml` 或「设置 → 上下文压缩 → 上下文窗口与回退」中热编辑并与继承配置同键浅合并 `{ ...inherited, ...saved }`；设置页上限 128 项、键长 ≤ 160、值 `4096–10000000` 整数），仅支持精确键 `"provider/model"` 与显式前缀通配 `"provider/*"`（含 `"openrouter/us/*"` 等多级前缀），**严格拒绝** `"*"`、`"*/*"`、`/*`、`*/model`、`anthropic/claude-*` 局部 glob 或裸 `"provider"` 键。优先级为精确键 > 适配器声明 > `provider/*` > `windowFallback`，默认对已知映射值与适配器值保守取小（`Math.min`）防止高估安全上界 |
+| `largeWindowSoftCapTokens` | `600000` | 针对 `>= 512000` token 大窗口模型的软工作窗口上限（整数 `65536–4000000`，填 `0` 关闭）；仅用于计算常规压力触发线与保留量，不修改原始硬窗口或主回答输出上限（大窗默认最小释放比例为 `0.25`） |
+| `allowWindowMapAboveAdapter` | `false` | 是否允许精确 `provider/model` 映射高于偏小的适配器上报窗口（默认关闭，通配键 `provider/*` 永远受适配器上限约束） |
+| `modelPolicies` | `[]` | 按精确 `provider/model` 覆盖配置；设置页行编辑器直接可编辑 8 个字段（`provider`、`model`、`thresholdRatio`、`headroomTokens`、`retainRatio`、`retainTokens`、`summarizationProvider`、`summarizationModel`），编辑已有行时无损保留 `largeWindowSoftCapTokens`、`summarizationFallbacks` 等仅配置文件字段（全局大窗软上限在窗口治理区编辑）；未改动时继续继承 `cordis.patch.yml` |
+| `summarizationFallbacks` | `[]` | 最多 4 条备用摘要路由数组（默认空，仅单目标调用；主摘要目标不可用时按顺序切换） |
+| `idleNonHumanWakeupEnabled` | `false` | 是否允许非真人消息在闲置超期后触发零模型调用的轻压缩（默认关闭，且绝不赋予此类消息任何指令权限） |
 | `maxOverflowRetries` | `1` | 单轮对话命中宿主/上游上下文溢出后的最大自动接续重试次数 |
 | `reactiveStep` | `1` | 响应式上下文缩减的步进系数（用于宿主兼容接口契约对齐） |
 | `debug` | `false` | 开启调试模式，输出更细粒度的压缩与窗口决策日志 |

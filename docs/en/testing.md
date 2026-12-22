@@ -2,7 +2,9 @@
 
 # DSH Compaction Weave Testing Record (0.8.26)
 
-## 0.8.26 Engineering Test Baseline (2026-12-19)
+## 0.8.26 Archived Snapshot vs `v0.9.0` Candidate Baseline
+
+[test-results.json](../test-results.json) preserves the published **`v0.8.26` archived snapshot** (`414` release files, `95` non-client ESM modules with `0` cycles, `136` offline suites / `2,095` checks, `147` full suites / `2,242` checks on `0.3.0-rc.4`). The table below records that archived `v0.8.26` snapshot; the unreleased **`v0.9.0` candidate** runs `473` release files, `120` ESM modules with `0` cycles, `146` offline suites, and `157` full suites across all 6 local hosts (exact counts recorded alongside [CHANGELOG.md](../../CHANGELOG.md)).
 
 The `v0.8.26` release was tested on Windows with Node.js `v24.19.0`.
 
@@ -17,14 +19,19 @@ Each host run includes the offline suites. The [machine-readable report](../test
 
 ---
 
-## 0.8.1 Dual-Regime 7/8-Arm Same-Run Dual-Model Open Benchmarks (2026-12-05, agent-compaction-bench)
+## 0.8.1 Dual-Regime 7/8-Arm Open Benchmarks (2026-12-05, agent-compaction-bench; GPT control re-run, DeepSeek control cross-batch)
 
-Completed full same-harness dual-regime evaluation on [**agent-compaction-bench**](https://github.com/NightFrost42/agent-compaction-bench) (MIT; spun out from this repo's early `benchmarks/` scaffold and independently maintained by the same author `NightFrost42`—full upstream dataset URLs, licenses, and reproduction commands are listed in [Open Reproducible Benchmark Harness & Upstream Dataset Provenance](#open-reproducible-benchmark-harness--upstream-dataset-provenance-agent-compaction-bench)) for **`v0.8.1` (release baseline `b469113`)** across **strict small-window stress (`full`, 7 arms)** and **100K long-horizon chained multi-task runs (`long-100k`, all 8 arms)**. All reports enforce `--strict-window` and Metrics v2 common-denominator accounting (failed tasks scored as `0`, total USD includes every failed/retried attempt):
+Completed dual-regime evaluation on [**agent-compaction-bench**](https://github.com/NightFrost42/agent-compaction-bench) (MIT; spun out from this repo's early `benchmarks/` scaffold and independently maintained by the same author `NightFrost42`—full upstream dataset URLs, licenses, and reproduction commands are listed in [Open Reproducible Benchmark Harness & Upstream Dataset Provenance](#open-reproducible-benchmark-harness--upstream-dataset-provenance-agent-compaction-bench)) for **`v0.8.1` (release baseline `b469113`)** across **strict small-window stress (`full`, 7 arms)** and **100K long-horizon chained multi-task runs (`long-100k`, all 8 arms)**. **Full open-benchmark scores remain frozen at `v0.8.1` (`b469113`)**; later releases use offline regression and host tests without re-running full paid benchmarks. All reports enforce `--strict-window` and Metrics v2 common-denominator accounting (failed tasks scored as `0`, total USD includes every failed/retried attempt):
 
-> **Fair-Evaluation & Zero-Tuning Guarantee (Author's Pledge · Open Audit & Blind Testing Welcome)**:
-> 1. **Zero benchmark-specific tuning or cheating**: Backed by the **100% open-source codebases and complete Git commit histories** of both `dsh-compaction-weave` and `agent-compaction-bench`, the author guarantees that `lib/` runtime code, `lib/prompt.js` prompts, `lib/audit/` deterministic redlines, and `history_search` selection contain **no dataset branches, task-ID special cases, answer-format shortcuts, or overfitting heuristics** (any experiment that regressed guardrails, such as the Wave 3 tail-slice hint, was openly reverted).
-> 2. **Aligned defaults & zero cherry-picking**: All arms run out-of-the-box defaults in strictly isolated worker subprocesses (`PLUGIN_COEXISTENCE_FORBIDDEN`) under identical `--strict-window` budgets—with zero cherry-picking, every timeout/overflow/rejection scored as `0`, and all failures/retries disclosed verbatim.
-> 3. **Open source accountability · Independent testing welcome**: Community reviewers are warmly invited to audit both repositories, run `--sampling random --seed <seed>` blind tests, or evaluate Weave on any third-party harness, model, or real-world workload; please open a public [GitHub Issue](https://github.com/NightFrost42/dsh-compaction-weave/issues/new/choose) to challenge or verify any result.
+> **Fair-Evaluation Summary**:
+> 1. Full source and Git histories of both repositories are public, with zero benchmark-specific task-ID branches or answer-format shortcuts in `lib/`, prompts, or audit rules (unhelpful experiments such as the Wave 3 tail-slice hint were reverted).
+> 2. All arms ran default settings (except `long-100k` explicitly overrode `retainRatio=0.10`, not the plugin default `0.16`) in isolated subprocesses (`PLUGIN_COEXISTENCE_FORBIDDEN`) under aligned `--strict-window` budgets, scoring failures as `0`. Code audits and `--sampling random --seed <seed>` blind runs are welcome; open a [GitHub Issue](https://github.com/NightFrost42/dsh-compaction-weave/issues/new/choose) for questions.
+
+> **Important Honesty & Caveat Disclosures**:
+> 1. **Cross-batch concurrency (DeepSeek wall time)**: `v0.8.1` ran at concurrency `24`, while the historical `v0.8.0` control batch ran at concurrency `64` and was not re-run; accordingly, DeepSeek wall-time deltas (such as `-49.0%` / `-36.0%`) are **cross-batch** comparisons and cannot be attributed directly to compaction.
+> 2. **Small-window cost & latency vs `uncompressed`**: On `full`, `v0.8.1` vs `uncompressed` shows **GPT E2E `+67.2%` / Cost `+110.2%`** and **DeepSeek E2E `+102.9%` / Cost `+319.9%`** (real small-window models cannot fit uncompressed history; this reflects summarization and recall overhead).
+> 3. **Aggregate audit rejection totals**: Earlier truncated first-100 `AUDIT_RETRY` line counts (`26 vs 37`) are replaced by `summary.json` aggregate `auditRejects`: small window **`168` vs `186`** (`v0.8.1` vs `v0.8.0`; `retries` `20` vs `44`), large window **`90` vs `93`** (`retries` `4` vs `1`).
+> 4. **`long-100k` retention setting & JIT sample size**: `long-100k` ran with **`retainRatio=0.10`** (not default `0.16`). The default-on `jit` pre-warm's original sample was small (`8` tasks, `0` hits in that run). A later isolated single-session mechanism check recorded only variance-free facts (`90%` pre-warm stopped breaking prefixes `3→0`, peak held at `416.9K` with `0` steps `>500K`, `0` errors / `0` retries) and makes no cross-period cost or wall-time claim.
 
 ![v0.8.1 Dual-Regime Benchmark Overview (Small-Window 15 Suites × 100K Chained 12 Suites)](../benchmarks/v0.8.1-full-small-window/charts-en/hero-benchmark-en.svg)
 
@@ -34,7 +41,7 @@ Completed full same-harness dual-regime evaluation on [**agent-compaction-bench*
 
 - **Run metadata & independent verification**:
   - Generated at `2026-12-05T10:09:01.546Z` | Pre-report checks: **`[SELF-CHECK PASS]` (390 paired assertions)** | **`0` missing baseline tasks / `0` drift alerts**
-  - Profile: `full` (**15 suites `P0 + B01–B14`**, `--strict-window`, `reasoningEffort: high`, `concurrency: 24`, `weighting: task-count`), **7 same-harness arms** (including re-evaluated `compaction-weave-v080` and `compaction-weave-v071`)
+  - Profile: `full` (**15 suites `P0 + B01–B14`**, `--strict-window`, `reasoningEffort: high`, `concurrency: 24`, `weighting: task-count`), **7 arms** (**GPT `compaction-weave-v080` control was re-run in-batch**; DeepSeek `v0.8.0` control was not re-run—wall-time rows `90/90` and `84/84` reuse historical concurrency-`64` data and are cross-batch)
   - Verbatim report & sanitized summary: [Full Verbatim Report `../benchmarks/v0.8.1-full-small-window/report.md`](../benchmarks/v0.8.1-full-small-window/report.md) · [Sanitized Summary JSON `../benchmarks/v0.8.1-full-small-window/summary.json`](../benchmarks/v0.8.1-full-small-window/summary.json)
 
 | Capability Profile (`v0.8.1` · `full`) | 2D Pareto Frontier (`v0.8.1` · `full`) |
@@ -67,12 +74,13 @@ Completed full same-harness dual-regime evaluation on [**agent-compaction-bench*
 | 5 | `naive-summary` `[Below Viability]` | — | 100.00% | 49.50% | 61.65% | 60.76% | 77.63% | 4.05× (9.10×) | 5.2k | 140.8 s | 190.8 s | \$3.08 |
 | 6 | `sliding-window` `[Below Viability]` | — | 100.00% | 19.22% | 23.93% | 24.37% | 26.94% | **10.52×** (23.26×) | 2.6k | 5 ms | 37.8 s | \$0.44 |
 
-- **Head-to-Head vs `dsh-basic`**: Bench **`8W-5T-1L`** (Official-Only **`8W-5T-0L`**, Task **`43W-55T-12L`**), **ΔAcc `+28.43 pp`** (Official-Only **`+29.21 pp`**), ΔComp **`-31.9 s`**, E2E **`-35.7 s (-36.0%)`**, ΔCache **`+3.39 pp`**, Total Cost `+4.2%` (steps `+32.5%`, ΔR `-0.36×`).
-- **vs same-run `v0.8.0`**: **`+7.89 pp`** retention, **`-29.1%`** compaction wall, **`-30.4%`** E2E wall, **`-9.7%`** total cost (`$2.14` vs `$2.37`).
+- **Head-to-Head vs `dsh-basic`**: Bench **`8W-5T-1L`** (Official-Only **`8W-5T-0L`**, Task **`43W-55T-12L`**), **ΔAcc `+28.43 pp`** (Official-Only **`+29.21 pp`**), ΔComp `-31.9 s`, E2E `-35.7 s (-36.0%)` (note: comparisons involving un-rerun historical `v0.8.0` controls are cross-batch at concurrency `24` vs `64` and must not be credited directly to compaction), ΔCache `+3.39 pp`, Total Cost `+4.2%` (steps `+32.5%`, ΔR `-0.36×`).
+- **vs `uncompressed` overhead (both models)**: GPT E2E `+67.2%` / Cost `+110.2%`; DeepSeek E2E `+102.9%` / Cost `+319.9%` (real small windows cannot fit uncompressed history).
+- **vs historical `v0.8.0` (cross-batch concurrency `24` vs `64`)**: `+7.89 pp` retention, `-29.1%` compaction wall, `-30.4%` E2E wall, `-9.7%` total cost (`$2.14` vs `$2.37`); wall-time rows reuse the un-rerun historical batch and must not be credited directly to compaction.
 
-> **Small-Window Failure & Audit-Retry Disclosure**:
-> - `compaction-weave-v081` finished **`0` failures** on GPT and hit only **`1` failure** on DeepSeek (`B12 / P20-CASE-001/d45`, `CONTEXT_LENGTH_EXCEEDED` `11,773 > 10,000` in the ultra-tight 10K window)—down from `2` on `v0.8.0`, `4` on `dsh-basic`, and `12` on `v0.7.1`.
-> - Informational completed `AUDIT_RETRY` notices: `26` on `v0.8.1` (`13` GPT + `13` DeepSeek) vs `37` on `v0.8.0` and `37` on `v0.7.1`.
+> **Small-Window Failure & Aggregate Audit Totals**:
+> - `compaction-weave-v081` finished `0` failures on GPT and hit `1` failure on DeepSeek (`B12 / P20-CASE-001/d45`, `CONTEXT_LENGTH_EXCEEDED` `11,773 > 10,000` in the ultra-tight 10K window)—vs `2` on `v0.8.0`, `4` on `dsh-basic`, and `12` on `v0.7.1`.
+> - **Aggregate `summary.json` totals**: small-window `auditRejects` are **`168` (`v0.8.1`: GPT `86` + DS `82`; `retries` `20`) vs `186` (`v0.8.0`: GPT `90` + DS `96`; `retries` `44`)**, compared with `392` (`retries` `140`) on `v0.7.1` (replacing the truncated first-100 `AUDIT_RETRY` line counts `26 vs 37` from `report.md`).
 
 ---
 
@@ -114,11 +122,11 @@ Completed full same-harness dual-regime evaluation on [**agent-compaction-bench*
 | 6 | `sliding-window` `[Below Viability]` | — | 100.00% | 44.57% | 56.12% | 56.27% | 59.69% | 10.96× (17.12×) | 7.8k | 17 ms | 543.1 s (-3.9%) | \$2.40 |
 | 7 | `billion-context` `[Below Viability]` | — | 78.24% (19 failed) | 41.59% | 52.37% | 50.59% | 62.55% | 2.08× (5.03×) | 27.1k | N/A (inline) | 730.0 s (-5.0%) | \$4.53 |
 
-- **Head-to-Head vs `dsh-basic`**: Bench **`7W-2T-3L`** (Official-Only **`7W-1T-3L`**, Task **`39W-18T-13L`**), **ΔAcc `+24.60 pp`** (Official-Only **`+25.32 pp`**), ΔComp **`-7.5 s`**, E2E **`-245.8 s (-46.0%)`**, ΔCache **`+3.96 pp`**; trade-offs: ΔR `-1.88×`, Total Cost `+21.4%` (steps `+8.8%`).
+- **Head-to-Head vs `dsh-basic`**: Bench **`7W-2T-3L`** (Official-Only **`7W-1T-3L`**, Task **`39W-18T-13L`**), **ΔAcc `+24.60 pp`** (Official-Only **`+25.32 pp`**), ΔComp `-7.5 s`, E2E `-245.8 s (-46.0%)` (note: comparisons involving historical `v0.8.0` batches are cross-batch at concurrency `24` vs `64`; do not credit `-49.0%` E2E deltas directly to compaction), ΔCache `+3.96 pp`; trade-offs: ΔR `-1.88×`, Total Cost `+21.4%` (steps `+8.8%`).
 
 > **100K Reliability & Version Trade-Off Disclosure**:
-> - `compaction-weave-v081` completed **140 / 140 chains (`100.00%`, `0` failures, `0` drift alerts)** across both models—compared with **`38` failures** on `v0.7.1` and **`38` `CONTEXT_LENGTH_EXCEEDED` failures** on `billion-context`.
-> - **vs same-run `v0.8.0`**: `v0.8.1` runs **21.6% faster on GPT** (`406.9s` vs `519.1s`) with **5.0% lower cost** (`$29.98` vs `$31.55`, beating uncompressed by `-3.4%`) and **46.3% faster on DeepSeek** (`288.3s` vs `537.1s`) at slightly higher `R=5.23×`, trading `0.40–0.72 pp` run variance while staying at `92.79%` / `98.76%` frontier retention. Completed `AUDIT_RETRY` notices: `31` (`14` GPT + `17` DeepSeek) vs `36` on `v0.8.0` and `33` on `v0.7.1`.
+> - `compaction-weave-v081` completed **140 / 140 chains (`retainRatio=0.10`, not default `0.16`, `0` failures, `0` drift alerts)** across both models—compared with `38` failures on `v0.7.1` and `38` `CONTEXT_LENGTH_EXCEEDED` failures on `billion-context`.
+> - **vs `v0.8.0` & aggregate audit totals**: `v0.8.1` recorded `406.9s` vs `519.1s` and `$29.98` vs `$31.55` on GPT (`-3.4%` vs uncompressed), and `288.3s` vs `537.1s` on DeepSeek (cross-batch concurrency `24` vs `64`, not credited as compaction speedup) at `R=5.23×`, with `-0.72 pp / -0.40 pp` retention variance (`92.79%` / `98.76%`). **Aggregate `summary.json` totals**: large-window `auditRejects` are **`90` (`v0.8.1`: GPT `35` + DS `55`; `retries` `4`) vs `93` (`v0.8.0`: GPT `39` + DS `54`; `retries` `1`)**, vs `71` (`retries` `23`) on `v0.7.1` (replacing the truncated `AUDIT_RETRY` line counts `31 vs 36`).
 
 ---
 

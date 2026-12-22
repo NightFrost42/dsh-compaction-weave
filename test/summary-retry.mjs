@@ -437,4 +437,92 @@ await test('p2-non-thinking-model-clamps-truncation-escalation-to-declared-maxOu
   assert.equal(noCapCalls[1].maxTokens, 8192, 'retry without capacity must still clamp to resolveModelInfo.maxOutputTokens=8192');
 });
 
+await test('reconstruct-queued-abort-preserves-baseline-microtask-timing', async () => {
+  const controller = new AbortController();
+  const abortReason = Object.assign(new Error('cancelled-during-reconstruct'), { code: 'ABORTED' });
+  const extraGenerationBudget = { used: 0, max: 2 };
+  const attemptErrors = [];
+  let calls = 0;
+  const res = await summarizeWithChain({
+    ctx: {
+      llm: {
+        async *stream() {
+          calls++;
+          yield { type: 'text-delta', text: 'draft-invalid' };
+          yield { type: 'finish', kind: 'stop', usage: { outputTokens: 12 } };
+        },
+      },
+    },
+    agent: { session: { id: 'sess-abort-reconstruct' } },
+    input: { messages: [{ role: 'user', content: [{ type: 'text', text: 'Keep rule Z.' }] }], tools: [] },
+    chain: { targets: [{ provider: 'fixture', model: 'm1' }] },
+    options: {
+      maxTokens: 2048,
+      timeoutMs: 5000,
+      retryCount: 2,
+      retryDelayMs: 0,
+      language: 'en',
+      extraGenerationBudget,
+      validate: () => ({ ok: false, code: 'CONSTRAINT_LOST', message: 'missing rule' }),
+      reconstruct: () => {
+        queueMicrotask(() => controller.abort(abortReason));
+        return null;
+      },
+      onAttemptError: (error) => attemptErrors.push(error?.code),
+    },
+    signal: controller.signal,
+  }).then(
+    () => ({ ok: true }),
+    (error) => ({ ok: false, error }),
+  );
+  assert.equal(res.ok, false);
+  assert.equal(res.error, abortReason, 'queued abort must propagate signal.reason verbatim');
+  assert.equal(res.error?.code, 'ABORTED');
+  assert.equal(calls, 1, 'must not dispatch a second LLM attempt after queued abort');
+  assert.equal(extraGenerationBudget.used, 1, 'matches a9c1bee microtask order where catch runs before queued abort');
+  assert.deepEqual(attemptErrors, ['CONSTRAINT_LOST', 'ABORTED']);
+});
+
+await test('async-validate-rejection-abort-preserves-signal-reason-and-budget', async () => {
+  const controller = new AbortController();
+  const abortReason = Object.assign(new Error('cancelled-during-async-validate'), { code: 'ABORTED' });
+  const extraGenerationBudget = { used: 0, max: 2 };
+  let calls = 0;
+  const res = await summarizeWithChain({
+    ctx: {
+      llm: {
+        async *stream() {
+          calls++;
+          yield { type: 'text-delta', text: 'draft-async-reject' };
+          yield { type: 'finish', kind: 'stop', usage: { outputTokens: 10 } };
+        },
+      },
+    },
+    agent: { session: { id: 'sess-abort-async-validate' } },
+    input: { messages: [{ role: 'user', content: [{ type: 'text', text: 'Keep rule W.' }] }], tools: [] },
+    chain: { targets: [{ provider: 'fixture', model: 'm1' }] },
+    options: {
+      maxTokens: 2048,
+      timeoutMs: 5000,
+      retryCount: 2,
+      retryDelayMs: 0,
+      language: 'en',
+      extraGenerationBudget,
+      validate: async () => {
+        controller.abort(abortReason);
+        throw abortReason;
+      },
+    },
+    signal: controller.signal,
+  }).then(
+    () => ({ ok: true }),
+    (error) => ({ ok: false, error }),
+  );
+  assert.equal(res.ok, false);
+  assert.equal(res.error, abortReason, 'async validate abort must rethrow signal.reason verbatim');
+  assert.equal(res.error?.code, 'ABORTED');
+  assert.equal(calls, 1, 'must not retry after async validate abort');
+  assert.equal(extraGenerationBudget.used, 0, 'abort during async validate must not consume extraGenerationBudget');
+});
+
 console.log(JSON.stringify({passed:results.filter(x=>x.pass).length,failed:results.filter(x=>!x.pass).length,results},null,2));if(results.some(x=>!x.pass))process.exitCode=1;

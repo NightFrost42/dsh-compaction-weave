@@ -5,8 +5,8 @@
 ## 环境
 
 - Node.js 24.9+ 与 npm。
-- 插件兼容声明为 DSH `>=0.2.2-rc.1 <1.0.0-0`（覆盖 `0.2.x–0.x`）；本地宿主集成测试使用 DSH `0.2.2-rc.5`、`0.2.3-alpha.4` 和 `0.3.0-alpha.1` 的运行依赖。
-- 源码使用 JavaScript ES modules（`95` 个源文件，零外部运行依赖），并提供基于 `scripts/build-bundles.mjs` 构建的**单文件自包含运行入口**（`lib/bundle-index.mjs`、`lib/bundle-engine.mjs`）消除 DSH 插件管理器原地 HMR 升级冲突。
+- 插件兼容声明为 DSH `>=0.2.2-rc.1 <1.0.0-0`（覆盖 `0.2.x–0.x`）；本地宿主集成测试覆盖 6 套 DSH 运行时：`0.2.2-rc.5`、`0.2.3-alpha.4`、`0.3.0-alpha.1`、`0.3.0-rc.1`、`0.3.0-rc.2` 与 `0.3.0-rc.4`。
+- 源码使用 JavaScript ES modules（`473` 个发布源文件，`lib/` 下 `120` 个 ESM 源模块加生成物 `lib/client.js`，零外部运行依赖），并提供基于 `scripts/build-bundles.mjs` 构建的**单文件自包含运行入口**（`lib/bundle-index.mjs`、`lib/bundle-engine.mjs`、`lib/client.js`）消除 DSH 插件管理器原地 HMR 升级冲突。
 
 ## 常用命令
 
@@ -21,7 +21,7 @@ npm run pack:release
 
 `npm test` 自动发现 `test/` 的测试套件，用独立进程和临时 `DSH_HOME` 执行（旧散文正则测试已统一归档至 `test/archived-regex/` 并退出默认运行）。单个套件有时间上限，失败日志和汇总保存在 `.local/test-results/`。
 
-`npm run check` 检查 JavaScript 语法、JSON、包入口、文档链接、发布版本、发布文件中的敏感信息模式、`lib/bundle-*.mjs` 与源码的 **SHA-256 一致性**，以及非客户端 `lib/` ESM 模块拓扑的 **`0` 环 DAG 门禁**（当前覆盖 `94` 个非客户端模块）。
+`npm run check` 检查 JavaScript 语法、JSON、包入口、文档链接、发布版本、发布文件中的敏感信息模式、`lib/bundle-*.mjs` 与源码的 **SHA-256 一致性**，以及 `lib/` 全量 ESM 模块拓扑的 **`0` 环 DAG 检查**（当前覆盖 `120` 个模块）。
 
 > 若需接入只读历史或计费统计插件，请留意 `surfaceOp: replace` 与原始只追加 JSONL 的差异，详见 [架构说明](architecture.md#插件入口与单文件自包含产物)。
 

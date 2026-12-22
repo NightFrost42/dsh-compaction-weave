@@ -4,7 +4,7 @@
 
 ## Environment
 
-Use Node.js 24.9+ and npm. The plugin declares DSH compatibility as `>=0.2.2-rc.1 <1.0.0-0` (`0.2.x–0.x`). Local integration tests use DSH `0.2.2-rc.5`, `0.2.3-alpha.4` and `0.3.0-alpha.1`. The plugin uses JavaScript ES modules (`95` source files, zero external runtime dependencies), and builds self-contained single-file HMR entry bundles (`lib/bundle-index.mjs`, `lib/bundle-engine.mjs`) via `scripts/build-bundles.mjs` to eliminate in-place Plugin Manager reload races.
+Use Node.js 24.9+ and npm. The plugin declares DSH compatibility as `>=0.2.2-rc.1 <1.0.0-0` (`0.2.x–0.x`). Local integration tests run across 6 DSH host runtimes: `0.2.2-rc.5`, `0.2.3-alpha.4`, `0.3.0-alpha.1`, `0.3.0-rc.1`, `0.3.0-rc.2`, and `0.3.0-rc.4`. The plugin uses JavaScript ES modules (`473` release source files, `120` ESM source modules under `lib/` plus generated `lib/client.js`, zero external runtime dependencies), and builds self-contained single-file HMR entry bundles (`lib/bundle-index.mjs`, `lib/bundle-engine.mjs`, `lib/client.js`) via `scripts/build-bundles.mjs` to eliminate in-place Plugin Manager reload races.
 
 ```bash
 npm run build:bundles
@@ -17,7 +17,7 @@ npm run pack:release
 
 `npm test` discovers suites in `test/` and runs them in separate processes with temporary `DSH_HOME` directories (retired prose-regex specs live in `test/archived-regex/` outside default runs). Each suite has a timeout. Logs and summaries are saved under `.local/test-results/`.
 
-`npm run check` validates syntax, JSON, package exports, documentation links, versioned installation examples, sensitive-content patterns in release sources, **SHA-256 parity between `lib/bundle-*.mjs` and `lib/*.js` sources**, and the **0-cycle ESM DAG** across all non-client `lib/` modules (`94` modules).
+`npm run check` validates syntax, JSON, package exports, documentation links, versioned installation examples, sensitive-content patterns in release sources, **SHA-256 parity between `lib/bundle-*.mjs` and `lib/*.js` sources**, and the **0-cycle ESM DAG** across all `lib/` ESM modules (`120` modules).
 
 > External accounting or audit plugins reading session transcripts should subscribe to `surface` replacement updates (`surfaceOp: replace`) rather than assuming append-only JSONL parity; see [Architecture](architecture.md#entry-points--single-file-self-contained-artifacts).
 

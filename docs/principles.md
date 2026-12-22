@@ -30,7 +30,7 @@ DSH Compaction Weave 用来解决长对话“越聊越长、旧要求容易忘�
 如上图所示，一次常规检查点压缩提交后，当前可见上下文由三部分组成：
 
 1. **保留前缀（Preserved Prefix）**：包含系统提示词、运行指令框架以及此前已提交的旧检查点。在增量压缩模式下，这部分内容按原字节保留，维持上下文前缀稳定。
-2. **v2 四节检查点（Compact Checkpoint）**：替换选定历史跨度的单条用户侧结构化消息。由 [checkpoint-compile.js](../lib/checkpoint-compile.js) 统一编译模型生成的紧凑摘要（第 1–3 节）与引擎确定性填入的**第 4 节近期关键原话锚点**（默认最多 `4` 条 / `960` tokens / `6144 B` 总上限 / `2304 B` 单条上限）、来源事件序号与 SHA-256 校验值、结构化进度事实、该跨度内最新助手工作报告（不超过 `3072` 字节且未被同作用域新进度取代时附原文与来源序号，否则改为来源序号提示，并在元数据登记 SHA-256），以及一行归档定位指针（`History archive: <compactionId> (seq start-end)` + 最多 `8` 个 `Archived files: ...`；若导致未严格缩小则自动裁掉文件清单乃至指针行）。
+2. **v2 四节检查点（Compact Checkpoint）**：替换选定历史跨度的单条用户侧结构化消息。由 [checkpoint-compile.js](../lib/checkpoint-compile.js) 统一编译模型生成的紧凑摘要（第 1–3 节；单跨度超过 `100K` shadowed tokens 时摘要目标字数由 `2000` 平滑放宽至 `3200`）与引擎确定性填入的**第 4 节近期关键原话锚点**（默认最多 `4` 条 / `960` tokens / `6144 B` 总上限 / `2304 B` 单条上限；对超长活跃用户原话保留有界首尾摘录）、来源事件序号与 SHA-256 校验值、结构化进度事实、该跨度内最新助手工作报告（不超过 `3072` 字节且未被同作用域新进度取代时附原文与来源序号，否则改为来源序号提示，并在元数据登记 SHA-256），以及一行归档定位指针（`History archive: <compactionId> (seq start-end)` + 最多 `8` 个 `Archived files: ...`；若导致未严格缩小则自动裁掉文件清单乃至指针行）。
 3. **近期尾部（Preserved Recent Tail）**：对话末尾最近的一段原始交互，在自动路径下默认保留消息预算的 16%，原样留在检查点之后，让主模型自然衔接当前步骤。
 
 ---
@@ -82,7 +82,7 @@ $$D = \min(T - 1,\ \lfloor \text{currentInput} \times 0.8 \rfloor)$$
 4. 近期尾部保留量：$R = \lfloor 191808 \times 0.16 \rfloor = 30689$ tokens。
 5. 自动压缩目标总输入：当 `currentInput = 170000` 超过 $T$ 时，$D = \min(158807,\ \lfloor 170000 \times 0.8 \rfloor) = 136000$ tokens，即本次自动压缩以至少释放 20% 的输入空间为规划目标。
 
-**虚拟封顶示例。** 设适配器上报的真实窗口为 `A`，主回答原始预留为 `O₀`。当命中的 `windowProviderMap` 值等于 `W`、`A` 有限、`A > W`、`A > O₀` 且 `O₀ > W / 2` 时，压缩按 `O = min(O₀, floor(W / 4))` 计算。其他情况沿用 `O₀`。取 `A = 1048576`、`O₀ = 256000`，其余设置保持默认。
+**虚拟封顶与 1M 默认软工作窗。** 针对 `>= 512000` token 的大窗口模型，默认启用 `largeWindowSoftCapTokens: 600000`（填 `0` 关闭，大窗口默认最小释放比例 `0.25`），仅将常规压力触发线与保留量收紧到软工作窗范围而不改动真实硬窗口与输出上限；也可通过 `allowWindowMapAboveAdapter: true`（默认 `false`）仅允许精确 `provider/model` 键高于偏小的适配器上报值。设适配器上报的真实窗口为 `A`，主回答原始预留为 `O₀`。当命中的 `windowProviderMap` 值（或软上限）等于 `W`、`A` 有限、`A > W`、`A > O₀` 且 `O₀ > W / 2` 时，压缩按 `O = min(O₀, floor(W / 4))` 计算。其他情况沿用 `O₀`。取 `A = 1048576`、`O₀ = 256000`，其余设置保持默认。
 
 | 封顶 W | 生效预留 O | 消息预算 M | 触发线 T |
 | ---: | ---: | ---: | ---: |
@@ -166,7 +166,7 @@ $$D = \min(T - 1,\ \lfloor \text{currentInput} \times 0.8 \rfloor)$$
 - **主会话未开思考**：不强行开启推理参数；
 - **显式指定与阶梯回退**：若用户显式配置了 `low` / `minimal` / `medium` / `high` / `xhigh` / `max` 而模型返回不支持（`UNSUPPORTED_REASONING_EFFORT`），会沿 `max → xhigh → high → medium → low → minimal → none → 省略` 自动向下回退并按路由缓存兼容档位。
 
-实际请求固定使用 `singleTarget: true`，即**只向解析出的第一个摘要目标发起调用，不在失败时自动跨供应商或跨模型兜底切换**。每个候选摘要或接续分页默认拥有 **1 次初始请求 + 最多 2 次重试**（`summaryRetryCount: 2`，共 3 次尝试），单次超时 `summaryTimeoutMs = 180000`（180 秒），重试间隔按 `1s`、`2s` 指数退避，上限 `30s`。网络可重试错误与校验失败触发的带反馈重生成共用这一重试额度；收到取消信号 `AbortSignal` 时立即终止。
+实际请求默认使用 `singleTarget: true`：未配置备选路由时**锁死解析出的单一目标，绝不静默切回主会话模型**；仅当显式配置 `summarizationFallbacks`（最多 4 条）且主目标遇到硬不可用（如 `HTTP 402`）时，才按顺序切换到已配置的备选目标。每个候选摘要或接续分页默认拥有 **1 次初始请求 + 最多 2 次重试**（`summaryRetryCount: 2`，共 3 次尝试），单次超时 `summaryTimeoutMs = 180000`（180 秒），重试间隔按 `1s`、`2s` 指数退避，上限 `30s`。网络可重试错误与校验失败触发的带反馈重生成共用这一重试额度；收到取消信号 `AbortSignal` 时立即终止。
 
 ### 4.3 并发分片按序提交、断点续传与后台分页接续
 
@@ -195,7 +195,7 @@ $$D = \min(T - 1,\ \lfloor \text{currentInput} \times 0.8 \rfloor)$$
 
 ### 5.2 A1 确定性红线审计、授权出处核对、瞬时固定兜底与批查护栏
 
-- **A1 确定性机器级要求审计（移除散文正则闭包与 `audit-verifier.js`）**：自 `0.8.0` 起，插件彻底物理移除脆弱的自由散文自然语言正则闭包，并移除多此一举的 LLM 二审模块 `lib/audit-verifier.js` 与 `auditSemanticVerifier` 配置项（核心审计与策略簇减重 `70%+`），专注于**高信噪比确定性机器级红线**——布尔开关（`key=true|false` 等）、CLI `--flag` / `--no-flag`、精确标量/同族单位、简短硬禁止项极性对称，以及与近期原话锚点配合的覆盖核对（`auditCoverageScope` 默认 `'recent'` 聚焦近期窗口与本跨度新增要求，同时在全部三档下全局执行硬语义与硬溯源红线）。这一瘦身配合 `compact-compile` 顺带清零了超长老会话历史叙述误报问题（Issue `#37`）。当目标重试耗尽或符合瞬时兜底条件时，对于非硬红线缺口，引擎直接触发**受控瞬时原话固定兜底**（`<= 2048 B` `<pinned-source-rules priority="verbatim-user-override">`）免除无谓重生成；而极性反转（`CONSTRAINT_POLARITY_LOST`）、硬溯源冲突（`untrusted-source`/`revoked`）与退役约束复燃（`RETIRED_MEMORY_REINTRODUCED`）**100% 严守绝不兜底**。
+- **A1 确定性机器级要求审计（已移除散文正则闭包与 `audit-verifier.js`）**：自 `0.8.0` 起，插件移除脆弱的自由散文自然语言正则闭包，并移除额外的 LLM 二审模块 `lib/audit-verifier.js` 与 `auditSemanticVerifier` 配置项，专注于**确定性机器级规则**——布尔开关（`key=true|false` 等）、CLI `--flag` / `--no-flag`、精确标量/同族单位、简短硬禁止项极性对称，以及与近期原话锚点配合的覆盖核对（`auditCoverageScope` 默认 `'recent'` 聚焦近期窗口与本跨度新增要求，同时在全部三档下全局执行硬语义与硬溯源规则）。这一瘦身配合 `compact-compile` 消除了超长老会话历史叙述误报问题（Issue `#37`）。当目标重试耗尽或符合瞬时回退条件时，对于非硬规则缺口，引擎触发**受控瞬时原话固定**（`<= 2048 B` `<pinned-source-rules priority="verbatim-user-override">`）避免无谓重生成；而极性反转（`CONSTRAINT_POLARITY_LOST`）、硬溯源冲突（`untrusted-source`/`revoked`）与退役约束复燃（`RETIRED_MEMORY_REINTRODUCED`）**始终严格拦截、绝不绕过**。
 - **授权与批准出处核对**：只要**候选摘要正文**中出现“用户已批准/允许/同意执行某操作”的声明（含 Markdown 标题或孤立 `[seq N]` 引用句），引擎就会按真实用户消息的时间顺序重放真实的授权与撤回记录，逐条比对动作、范围、数值、传输方向与例外对象（先批准后撤回的操作不再算作有效授权，且按操作或特定编号撤回时互不误伤），无法追溯到真实用户授权的伪造批准声明会被 `CONSTRAINT_LOST` 拦截。
 - **显式 `key: value` 结构化进度校验（Progress Validation）**：聚焦代码块与引用块之外的显式结构化键值事实（键名后缀为 `Count`、`Completed`、`Generated`、`Passed`、`Failed`、`Path`、`State`、`Status` 以及 `nextAction`，按 `batch` / `批次` 工作作用域分别比对并用 SHA-256 防篡改）。改动已知值或凭空篡改 `null` 状态会触发 `PROGRESS_FACT_CONFLICT`（带明确单一历史 `seq=N` 标注且无“当前/最新”误导的客观历史转述允许）。同时保留跨度内最新助手 `work-report`（`<= 3072 B` 或来源序号提示）、`date-grounding.js` 相对日期锚定（并保护显式历史日期头不被系统时钟覆写）与 `postCompactReinjectEnabled` 工作区文件脱敏重注入（支持 `postCompactReinjectExcludeGlobs` 与 `postCompactReinjectWorkspaceOverrides`）。
 - **确定性要求行重建**：当候选摘要仅因局部要求冲突未通过且符合安全边界时，[reconstruct.js](../lib/reconstruct.js) 可基于原始用户句在本地确定性替换争议行（并保证既有 `<pinned-source-rules>` / `> ` 原文引用块在多轮折叠中不被破坏），随后重跑完整结构、进度、出处与双重缩小校验。
@@ -235,7 +235,7 @@ $$D = \min(T - 1,\ \lfloor \text{currentInput} \times 0.8 \rfloor)$$
 - **宿主兼容范围与私有方法指纹边界**：插件声明兼容 `dsh >=0.2.2-rc.1 <1.0.0-0`（覆盖 `0.2.2-rc.1` 起的 `0.2.x` 至 `0.x` 系列版本；按 npm semver 规则不含 `1.0.0`），并已在 `DSH 0.2.2-rc.1`、`0.2.2-rc.2`、`0.2.2-rc.3` 与 `0.2.3-alpha.2` 上完成原生 `.rollback` 原子事务验证（早期基线记录见 [benchmarks/rc3-host-compatibility.json](benchmarks/rc3-host-compatibility.json)，`0.7.0` 双宿主验证见 [测试记录](testing.md)）。由于默认启用了兼容模式（`strictHostFingerprints: false`），后续不影响核心语义的 `0.x` 小版本若调整宿主私有持久化方法实现，只要磁盘上没有遗留未恢复的 `.rollback`/`.tail` 原子日志，引擎会在保留前置本地归档的前提下发出一次提醒并平顺降级为宿主公开替换 API（`Session.append(replace)` + `sessions.flush()`）；仅当配置开启 `strictHostFingerprints: true` 时，才对未入白名单的方法体改动硬性拒绝压缩。
 - **多块提交与故障恢复边界**：后台分页接续在全部页面完成前不会替换主历史；常规多块压缩若中途失败或被取消，已落盘提交的分块会保留以支持后续断点续压（用户取消路径保持 `error.code === 'cancelled'`）。调用方应通过报错与诊断对象上的结构化字段（`partialCommit`、`committedChunks`、`compactionIds`、`remainingSeqsCount`、`retryable`、`causeCode`）判定状态，无需解析报错文本；磁盘持久提交后的内存发布失败可通过重新打开会话对齐磁盘状态；若 `.rollback` 原子恢复本身失败，会话写入会被隔离并保留现场恢复文件供排查。
 - **有界确定性防线契约**：`lib/redact.js` 的凭据/私钥脱敏、`lib/file-reinject.js` 的工作区敏感路径黑名单与 `lib/audit/*` 的确定性机器级红线（参数/开关/极性/精确标量与 `[seq N]` 授权溯源）均为面向真实工程配置、边界约束及 DSH 原生输出的有界确定性防线，有意停止追逐易误杀自然语言的散文正则堆叠；详见 [代码导航](architecture.md)。
-- **Token 缩减与实际 API 费用边界**：减少单次输入 tokens 与总账单变化受不同因素支配。即使第一级工具折叠免除摘要调用、同路由前缀复用与默认 `jit` 步末预热提升了缓存命中与响应速度，总费用仍取决于校验重生成、压缩后工作上下文留存规模与供应商计费规则。基于由同一作者 `NightFrost42` 独立维护、从本仓库早期 `benchmarks/` 脚手架拆出的 MIT 开源评测台 [**agent-compaction-bench**](https://github.com/NightFrost42/agent-compaction-bench)（运行时原样拉取 13 项 HuggingFace / GitHub 官方数据集 + 2 项内置合成校准器）完成的 **`v0.8.1` 双工况全谱系实盘评测（极限小窗 15 题库 7 臂 `full`：GPT `86.63% / 101.71% Ret / $13.84`、DS `78.12% / 97.29% Ret / $2.14` 双榜 #1；100K 长程 12 题库 8 臂 `long-100k`：GPT `81.43% / 5.12× / $29.98 (-3.4% vs 裸跑)`、DS `78.43% / 98.76% Ret / 5.23×` 双模型 `70/70` 零失败）** 已全部完成，完整对比表与异常披露见 [测试记录](testing.md)。
+- **Token 缩减与实际 API 费用边界**：减少单次输入 tokens 与总账单变化受不同因素支配。即使第一级工具折叠免除摘要调用、同路由前缀复用与默认 `jit` 步末预热提升了缓存命中，总费用仍取决于校验重生成、压缩后工作上下文留存规模与供应商计费规则。基于开源评测台 [**agent-compaction-bench**](https://github.com/NightFrost42/agent-compaction-bench) 完成的全量双工况评测仍**冻结于 `v0.8.1`（`b469113`）**（`full` 极限小窗 15 题库 7 臂、`long-100k` 12 题库 8 臂且实测 `retainRatio=0.10`）；跨批次并发差异、小窗相对裸跑成本、汇总审核拒绝实值及 JIT 样本量说明详见 [测试记录](testing.md)。
 
 ---
 
