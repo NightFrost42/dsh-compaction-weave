@@ -343,6 +343,7 @@ export async function compareRecompilation() {
   const config = {
     language: 'en',
     sessionMemoryMode: 'jit',
+    cachePreservePrefix: false,
     retainTokens: 0,
     thresholdRatio: 0.18,
     observationMaskingEnabled: false,
@@ -503,7 +504,7 @@ async function runExperiments() {
     mergeRate: waves.filter((r) => r.merged).length + '/' + waves.filter((r) => r.hard === 2).length,
     stock,
     jit: await compareRecompilation(),
-    decisions: { depth: '大窗默认 0.35', waves: '已知容量下 2→1 软容忍', stock: '暂不进默认' },
+    decisions: { depth: '大窗默认 0.25', waves: '已知容量下 2→1 软容忍', stock: '暂不进默认' },
   };
   assert.equal(computeBundleSourceSha256(), sourceSha256);
   const root = resolve('.local/m4-verify');

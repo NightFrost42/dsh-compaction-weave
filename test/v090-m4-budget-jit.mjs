@@ -788,11 +788,11 @@ await test('expansion permits ordinary fold with prior source provenance and rea
 await test('large routes share hard capacity, soft pressure and cold background range', async (root) => {
   const events = Array.from({ length: 40 }, (_, i) => assistant('step ' + i));
   for (const [window, maxTokens, hard, threshold, retain] of [
-    [1000000, 8192, 991808, 400000, 78689],
-    [1000000, 64000, 936000, 400000, 69760],
-    [1000000, 128000, 872000, 339000, 59520],
-    [1000000, 384000, 616000, 342000, 60000],
-    [512000, 8192, 503808, 400000, 78689],
+    [1000000, 8192, 991808, 480000, 94689],
+    [1000000, 65536, 934464, 480000, 85514],
+    [1000000, 131072, 868928, 435928, 75028],
+    [1000000, 384000, 616000, 417000, 72000],
+    [512000, 8192, 503808, 409600, 80609],
     [511999, 8192, 503807, 409599, 80609],
   ]) {
     const options = { id: 'large-' + window + '-' + maxTokens, window, maxTokens, unitCost: 10000 };
@@ -800,13 +800,14 @@ await test('large routes share hard capacity, soft pressure and cold background 
       const { engine, session, agent } = fixture;
       const { spec, measurement } = await resolveBudget(fixture);
       const large = window >= 512000;
+      const soft = large && window > 600000;
       assert.deepEqual([spec.contextWindow, spec.safetyWindow, spec.lockedWindow], [window, window, window]);
-      assert.deepEqual([spec.workingWindow, spec.largeWindowSoftCapApplied], [large ? 500000 : window, large]);
+      assert.deepEqual([spec.workingWindow, spec.largeWindowSoftCapApplied], [soft ? 600000 : window, soft]);
       assert.deepEqual([spec.messageBudgetTokens, spec.thresholdTokens, spec.retainTokens], [hard, threshold, retain]);
-      assert.equal(spec.effectiveMinimumReductionRatio, large ? 0.35 : 0.2);
+      assert.equal(spec.effectiveMinimumReductionRatio, large ? 0.25 : 0.2);
       assert.equal((await engine._resolveSpec(agent, measurement, signal(), { budgetOnly: true })).messageBudgetTokens, hard);
       assert.equal(engine.sessionState.read(session.id).window.safetyWindow, window);
-      if (maxTokens === 384000) assert.equal(spec.pressureBudgetTokens, 342000);
+      if (maxTokens === 384000) assert.equal(spec.pressureBudgetTokens, 417000);
       engine._lastSpec.delete(session);
       const background = resolveRetainTokens(engine, session, agent, measurement, spec.policy);
       assert.equal(background, retain);
@@ -826,14 +827,14 @@ await test('soft window respects mapped locks, global and model overrides, and h
     [{ largeWindowSoftCapTokens: 300000 }, 300000, 240000],
     [{ largeWindowSoftCapTokens: 0, modelPolicies: [{ ...model, largeWindowSoftCapTokens: 600000 }] }, 600000, 480000],
     [{ modelPolicies: [{ ...model, largeWindowSoftCapTokens: 0 }] }, 1000000, 800000],
-    [{ retainTokens: 450000 }, 1000000, 800000],
+    [{ retainTokens: 490000 }, 1000000, 800000],
   ].entries()) {
     await withHarness(root, longTurn, { id: 'override-' + index, window: 1000000, config }, async (fixture) => {
       const { engine, session, agent } = fixture;
       const { spec, measurement } = await resolveBudget(fixture);
       assert.deepEqual([spec.workingWindow, spec.thresholdTokens], [working, threshold]);
       assert.equal(spec.largeWindowSoftCapApplied, working < spec.safetyWindow);
-      assert.equal(spec.effectiveMinimumReductionRatio, 0.35);
+      assert.equal(spec.effectiveMinimumReductionRatio, 0.25);
       engine._lastSpec.delete(session);
       assert.equal(resolveRetainTokens(engine, session, agent, measurement, spec.policy), spec.retainTokens);
       assert.equal((await resolveBudget(fixture)).spec.thresholdTokens, threshold);
@@ -861,14 +862,14 @@ await test('advanced window settings validate both levels and preserve explicit 
     assert.ok(config[EXPLICIT_CONFIG_KEYS].has('largeWindowSoftCapTokens'));
   }
   assert.throws(() => resolveConfig({ modelPolicies: [{ ...route, minimumReductionRatio: 1 }] }), /minimumReductionRatio/);
-  const spec = { contextWindow: 1000000, workingWindow: 500000 };
+  const spec = { contextWindow: 1000000, workingWindow: 600000 };
   const policy = resolveTargetPolicy(resolveConfig({ modelPolicies: [
-    { ...route, minimumReductionRatio: 0.2, largeWindowSoftCapTokens: 500000 },
+    { ...route, minimumReductionRatio: 0.2, largeWindowSoftCapTokens: 600000 },
   ] }).config, 'p', 'm');
   assert.ok(policy[EXPLICIT_CONFIG_KEYS].has('largeWindowSoftCapTokens'));
   assert.ok(policy[EXPLICIT_CONFIG_KEYS].has('minimumReductionRatio'));
   assert.equal(resolveEffectiveMinimumReductionRatio(policy, spec), 0.2);
-  assert.equal(resolveEffectiveMinimumReductionRatio(DEFAULT_CONFIG, spec), 0.35);
+  assert.equal(resolveEffectiveMinimumReductionRatio(DEFAULT_CONFIG, spec), 0.25);
   assert.equal(resolveEffectiveMinimumReductionRatio(DEFAULT_CONFIG, { ...spec, safetyWindow: 511999 }), 0.2);
   assert.equal(resolveEffectiveMinimumReductionRatio({ minimumReductionRatio: 0.42 }, spec), 0.42);
 });
@@ -900,7 +901,7 @@ await test('weave-status appends only a verified soft budget and keeps the origi
       const lines = (await status()).split('\n');
       assert.equal(lines.length, 2);
       assert.equal(lines[0], first);
-      for (const part of ['500,000', '400,000', '35%', 'windowProviderMap', 'largeWindowSoftCapTokens: 0']) {
+      for (const part of ['600,000', '480,000', '25%', 'windowProviderMap', 'largeWindowSoftCapTokens: 0']) {
         assert.ok(lines[1].includes(part), part);
       }
       assert.ok(!lines[1].includes(session.id));
@@ -913,9 +914,9 @@ await test('weave-status appends only a verified soft budget and keeps the origi
   }));
 
 for (const [label, overrides, ratio, target] of [
-  ['default', {}, 0.35, 260000],
-  ['global', { minimumReductionRatio: 0.2 }, 0.2, 320000],
-  ['model', { modelPolicies: [{ provider: 'p', model: 'm', minimumReductionRatio: 0.2 }] }, 0.2, 320000],
+  ['default', {}, 0.25, 360000],
+  ['global', { minimumReductionRatio: 0.2 }, 0.2, 384000],
+  ['model', { modelPolicies: [{ provider: 'p', model: 'm', minimumReductionRatio: 0.2 }] }, 0.2, 384000],
 ]) {
   await test('pressure, cache, JIT and diagnostics agree on ' + label + ' large-window depth', async (root) => {
     const events = [
@@ -923,7 +924,7 @@ for (const [label, overrides, ratio, target] of [
       ...Array.from({ length: 19 }, (_, i) => assistant('private evidence ' + i)),
     ];
     const config = { language: 'en', sessionMemoryMode: 'jit', ...overrides };
-    await withHarness(root, events, { id: 'depth-' + label, window: 1000000, unitCost: 20000, config }, async (fixture) => {
+    await withHarness(root, events, { id: 'depth-' + label, window: 1000000, unitCost: 24000, config }, async (fixture) => {
       const { engine, agent, session, calls } = fixture;
       const { spec, measurement } = await resolveBudget(fixture);
       assert.equal(spec.effectiveMinimumReductionRatio, ratio);
@@ -932,7 +933,7 @@ for (const [label, overrides, ratio, target] of [
       const range = withStageTraceContext({ enabled: true, onEvent: event => trace.push(event) }, () =>
         selectCachePreservingRange(session, measurement, spec.retainTokens, spec.policy, undefined, { spec }));
       assert.ok(range);
-      assert.equal(trace.findLast(e => e.stage === 'selectCachePreservingRange').savingNeededTokens, 400000 - target);
+      assert.equal(trace.findLast(e => e.stage === 'selectCachePreservingRange').savingNeededTokens, 480000 - target);
       const refresh = engine.sessionMemory.selectRefreshRange({
         targetSession: session, effectiveAgent: agent, resolvedSpec: spec, capacityMeasurement: measurement,
         effectivePolicy: mergePolicy(engine.config, spec.policy), mode: 'jit',
@@ -950,9 +951,9 @@ for (const [label, overrides, ratio, target] of [
       await assert.rejects(engine.compactIfNeeded(agent, 'pressure', signal()), error);
       assert.deepEqual(admitted, range);
       const report = JSON.parse(await readFile(diagnosticFor(error).path, 'utf8'));
-      assert.equal(report.context.settings.largeWindowSoftCapTokens, 500000);
+      assert.equal(report.context.settings.largeWindowSoftCapTokens, 600000);
       assert.equal(report.measurements.before.effectiveMinimumReductionRatio, ratio);
-      assert.equal(report.measurements.before.thresholdTokens, 400000);
+      assert.equal(report.measurements.before.thresholdTokens, 480000);
       assert.equal(report.measurements.before.targetTokens, target);
       assert.equal(report.errors[0].minimumReductionRatio, ratio);
       assert.ok(!JSON.stringify(report).includes('private evidence'));
@@ -1077,8 +1078,8 @@ await test('#75 JIT summarizes and stores the complete two-chunk prefix in one r
     const { engine, agent, session, calls } = fixture;
     engine.ctx.tokenMeter.measure = target => {
       const measurement = computeMeasurement(target, 55000);
-      measurement.nodes.at(-1).tokens = 205000;
-      measurement.totalTokens = 370000;
+      measurement.nodes.at(-1).tokens = 285000;
+      measurement.totalTokens = 450000;
       return measurement;
     };
     const { spec, measurement } = await resolveBudget(fixture);
@@ -1242,10 +1243,86 @@ await test('a locked 1M route invalidates retention when an equal-sized mapping 
     engine.config = resolveConfig({ archiveDir }).config;
     const unmappedRetain = resolveBackgroundRetain(engine.config);
     assert.deepEqual([spec.safetyWindow, mapped.safetyWindow, mapped.windowSource], [1000000, 1000000, 'locked']);
-    assert.deepEqual([mapped.retainTokens, spec.retainTokens], [158689, 78689]);
+    assert.deepEqual([mapped.retainTokens, spec.retainTokens], [158689, 94689]);
     assert.deepEqual([mappedRetain, unmappedRetain], [mapped.retainTokens, spec.retainTokens]);
     assert.equal(resolveBackgroundRetain(spec.policy, { ...initial.spec, retainTokens: 0 }), spec.retainTokens);
   }));
+
+await test('W1-1 JIT defers full-prefix fallback while checkpoints are below cacheMaxCheckpoints and keeps valid fallbacks', async (root) => {
+  const checkpointNode = (id) => user(draft, { kind: 'compact-checkpoint', compactionId: id, preserved: [], memorySources: [] });
+  const tail = [assistant('small incremental work 1 '.repeat(1200)), assistant('small incremental work 2')];
+  const makeEvents = (cpCount) => [
+    ...Array.from({ length: cpCount }, (_, i) => checkpointNode('cp-' + i)),
+    ...tail,
+  ];
+  // 1) Existing checkpoint (< cacheMaxCheckpoints) + insufficient post-checkpoint delta -> prefix-cache-deferred, 0 LLM calls.
+  await withHarness(root, makeEvents(1), {
+    id: 'w1-1-defer', window: 200000, unitCost: 55000, config: { language: 'en', sessionMemoryMode: 'jit' },
+  }, async (fixture) => {
+    const { engine, agent, session, calls } = fixture;
+    engine.ctx.tokenMeter.measure = (target) => {
+      const prices = [102000, 15000, 38000];
+      const nodes = target.surface.nodes.map((seq, idx) => ({ seq, tokens: prices[idx] ?? 2500 }));
+      return { nodes, totalTokens: 155000 };
+    };
+    const { spec, measurement } = await resolveBudget(fixture);
+    assert.equal(selectCachePreservingRange(session, measurement, spec.retainTokens, spec.policy, undefined, { spec }), null);
+    assert.ok(selectCompactableRange(session, measurement, spec.retainTokens, {
+      alignToCompletedAssistantBoundary: true,
+      protectOpenTurn: true,
+      currentTotalTokens: measurement.totalTokens,
+      minimumReductionRatio: spec.effectiveMinimumReductionRatio,
+    }), 'precondition: legacy selectCompactableRange fallback would have swallowed checkpoint #1');
+    const beforeNodes = [...session.surface.nodes];
+    const ticket = await engine.sessionMemory.maybeSchedule({ agent, measurement, policy: spec.policy, triggerSource: 'turn-end' });
+    assert.deepEqual(ticket, { scheduled: false, reason: 'prefix-cache-deferred' });
+    assert.equal(calls.length, 0);
+    assert.deepEqual(session.surface.nodes, beforeNodes);
+  });
+
+  // 2) Zero checkpoints -> initial JIT warmup still schedules cleanly.
+  await withHarness(root, [
+    user('Start task.'), assistant('initial turn 1 '.repeat(1200)),
+    user('Next step.'), assistant('initial turn 2 '.repeat(1200)),
+    user('Tail question.'), assistant('tail'),
+  ], {
+    id: 'w1-1-zero-cp', window: 200000, unitCost: 30000, config: { language: 'en', sessionMemoryMode: 'jit' },
+  }, async (fixture) => {
+    const { engine, agent, calls } = fixture;
+    const { spec, measurement } = await resolveBudget(fixture);
+    const ticket = await engine.sessionMemory.maybeSchedule({ agent, measurement, policy: spec.policy, triggerSource: 'turn-end' });
+    assert.equal(ticket.scheduled, true, JSON.stringify(ticket));
+    const outcome = await ticket.promise;
+    assert.equal(outcome.ok, true);
+    assert.equal(calls.length, 1);
+  });
+
+  // 3) checkpoints >= cacheMaxCheckpoints -> allows checkpoint consolidation fallback.
+  await withHarness(root, makeEvents(4), {
+    id: 'w1-1-cap-reached', window: 200000, unitCost: 30000, config: { language: 'en', sessionMemoryMode: 'jit', cacheMaxCheckpoints: 4 },
+  }, async (fixture) => {
+    const { engine, agent, calls } = fixture;
+    const { spec, measurement } = await resolveBudget(fixture);
+    const ticket = await engine.sessionMemory.maybeSchedule({ agent, measurement, policy: spec.policy, triggerSource: 'turn-end' });
+    assert.equal(ticket.scheduled, true, JSON.stringify(ticket));
+    const outcome = await ticket.promise;
+    assert.equal(outcome.ok, true);
+    assert.equal(calls.length, 1);
+  });
+
+  // 4) cachePreservePrefix === false -> allows full-range fallback even with 1 checkpoint.
+  await withHarness(root, makeEvents(1), {
+    id: 'w1-1-preserve-off', window: 200000, unitCost: 55000, config: { language: 'en', sessionMemoryMode: 'jit', cachePreservePrefix: false },
+  }, async (fixture) => {
+    const { engine, agent, calls } = fixture;
+    const { spec, measurement } = await resolveBudget(fixture);
+    const ticket = await engine.sessionMemory.maybeSchedule({ agent, measurement, policy: spec.policy, triggerSource: 'turn-end' });
+    assert.equal(ticket.scheduled, true, JSON.stringify(ticket));
+    const outcome = await ticket.promise;
+    assert.equal(outcome.ok, true);
+    assert.equal(calls.length, 1);
+  });
+});
 
 const failed = results.filter((r) => !r.pass).length;
 console.log(JSON.stringify({ passed: results.length - failed, failed, hosts, results }, null, 2));

@@ -691,7 +691,7 @@ await runCheck('P3 / capacity await uses the replacement surface for candidate s
 await runCheck('P3 / debug output scales reserve inside the soft working window', async root => {
   const session = createSession([buildMessage('user', 'pressure')], { id: 'pressure', maxTokens: 384000 });
   const { engine, agent, calls } = createHarness(root, session, {
-    window: 1000000, unitCost: 342000, config: { debug: true, minGrowthTokens: 1000 },
+    window: 1000000, unitCost: 417000, config: { debug: true, minGrowthTokens: 1000 },
   });
   const logs = [];
   try {
@@ -702,10 +702,10 @@ await runCheck('P3 / debug output scales reserve inside the soft working window'
         ...await resolveSpec(...args), rawReservedCompletionTokens: undefined,
       });
       logs.length = 0;
-      engine._lastTotal.set(session, 341999);
+      engine._lastTotal.set(session, 416999);
       await engine.compactIfNeeded(agent, 'pressure', new AbortController().signal);
       const line = logs.find(text => text.startsWith('capacity:'));
-      assert.ok(line?.includes('working window 500000 (soft cap), reserved output 125000, message budget 375000, headroom 33000'),
+      assert.ok(line?.includes('working window 600000 (soft cap), reserved output 150000, message budget 450000, headroom 33000'),
         JSON.stringify(logs));
     }
     assert.deepEqual(calls, []);
@@ -717,10 +717,10 @@ await runCheck('P3 / debug output scales reserve inside the soft working window'
 await runCheck('P3 / stale provider or model hides only the retired route budget', async () => {
   const gate = createGate(entry);
   try {
-    gate.engine._lastSpec.set(gate.session, { ...target, workingWindow: 500000, thresholdTokens: 400000,
-      largeWindowSoftCapApplied: true, effectiveMinimumReductionRatio: 0.35 });
+    gate.engine._lastSpec.set(gate.session, { ...target, workingWindow: 600000, thresholdTokens: 480000,
+      largeWindowSoftCapApplied: true, effectiveMinimumReductionRatio: 0.25 });
     const inspect = async () => (await gate.rpc('self-check')).value;
-    assert.equal((await inspect()).workingWindow, 500000);
+    assert.equal((await inspect()).workingWindow, 600000);
     for (const key of ['provider', 'model']) {
       gate.config[key] = 'switched';
       const view = await inspect();

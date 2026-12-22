@@ -297,7 +297,7 @@ for (const language of ['zh', 'en']) {
     const status = nodes(ui.render()).filter(n => n.props['data-soft-cap-status']);
     assert.equal(status.length, 2);
     for (const key of ['workingWindow', 'thresholdTokens']) assert.ok(textOf(status[0]).includes(before.windowStatus[key]));
-    assert.ok(textOf(status[0]).includes('35%'));
+    assert.ok(textOf(status[0]).includes('25%'));
     const untouched = await ui.save();
     for (const key of [cap, wake, ratio]) assert.equal(Object.hasOwn(untouched, key), false);
     ui.change(mode, 'custom');
@@ -330,7 +330,7 @@ for (const language of ['zh', 'en']) {
     const reset = await ui.save();
     assert.deepEqual(reset.clear, [cap]);
     assert.equal(Object.hasOwn(reset, cap), false);
-    assert.equal(host.engine.config[cap], 500000);
+    assert.equal(host.engine.config[cap], 600000);
     assert.equal(ui.field(mode).props.value, 'default');
     ui.dispose();
   });
@@ -351,10 +351,10 @@ for (const language of ['zh', 'en']) {
     assert.equal(Object.hasOwn(automatic, ratio), false);
     assert.equal(readSummaryConfig(file)[ratio], undefined);
     const effective = safetyWindow => resolveEffectiveMinimumReductionRatio(host.engine.config, { safetyWindow });
-    assert.deepEqual([effective(511999), effective(512000), effective(1000000)], [0.2, 0.35, 0.35]);
-    assert.equal(ui.field('minimum-reduction').props.value, 35);
+    assert.deepEqual([effective(511999), effective(512000), effective(1000000)], [0.2, 0.25, 0.25]);
+    assert.equal(ui.field('minimum-reduction').props.value, 25);
     const text = textOf(ui.render());
-    for (const label of ['20%', '≥512K', '35%', dictionaries[language].reductionAutomatic]) assert.ok(text.includes(label));
+    for (const label of ['20%', '≥512K', '25%', dictionaries[language].reductionAutomatic]) assert.ok(text.includes(label));
     const repeat = await ui.save();
     assert.equal(Object.hasOwn(repeat, ratio), false);
     assert.equal(repeat.clear, undefined);
@@ -366,7 +366,7 @@ for (const language of ['zh', 'en']) {
     assert.equal(effective(1000000), 0.2);
     ui.preset('balanced');
     assert.deepEqual((await ui.save()).clear, [ratio]);
-    assert.equal(effective(1000000), 0.35);
+    assert.equal(effective(1000000), 0.25);
     ui.preset('cost-control');
     assert.equal((await ui.save())[ratio], 0.25);
     ui.dispose();
@@ -438,17 +438,17 @@ function assertPresetView(ui, language, active, percent, chip, override = false)
 
 for (const language of ['zh', 'en']) {
   for (const [action, expected] of [
-    ['off', [1000000, 800000, false, 0.35]],
-    ['custom', [700000, 560000, true, 0.35]],
-    ['balanced', [500000, 400000, true, 0.35]],
-    ['threshold', [500000, 375000, true, 0.35]],
+    ['off', [1000000, 800000, false, 0.25]],
+    ['custom', [700000, 560000, true, 0.25]],
+    ['balanced', [600000, 480000, true, 0.25]],
+    ['threshold', [600000, 450000, true, 0.25]],
   ]) {
     await test(language + ' / hot budget before next resolveSpec / ' + action, async file => {
       const host = createSettingsHost(file);
       if (action === 'balanced') await host.set({ [ratio]: 0.2 });
       await host.resolveSpec();
       const ui = await mountSettings(host, language);
-      assertBudgetView(ui, language, [500000, 400000, true, action === 'balanced' ? 0.2 : 0.35]);
+      assertBudgetView(ui, language, [600000, 480000, true, action === 'balanced' ? 0.2 : 0.25]);
       if (action === 'balanced') ui.preset('balanced');
       else if (action === 'threshold') ui.change('summary-threshold', 75);
       else ui.change('large-window-soft-cap-mode', action);
@@ -458,9 +458,9 @@ for (const language of ['zh', 'en']) {
   }
 
   for (const [size, preset, edit, active, percent, chip, override] of [
-    [1000000, 'balanced', null, 'balanced', 35, false],
+    [1000000, 'balanced', null, 'balanced', 25, false],
     [1000000, 'balanced', 20, 'custom', 20, true],
-    [1000000, 'balanced', 35, 'custom', 35, true, true],
+    [1000000, 'balanced', 25, 'custom', 25, true, true],
     [1000000, 'balanced', 42, 'custom', 42, true],
     [1000000, 'fast-long', null, 'fast-long', 20, true],
     [511999, 'balanced', null, 'balanced', 20, false],
@@ -475,7 +475,7 @@ for (const language of ['zh', 'en']) {
       ui.preset(preset);
       const large = size === 1000000;
       const fast = preset === 'fast-long';
-      assertPresetView(ui, language, preset, large && !fast ? 35 : 20, large && fast);
+      assertPresetView(ui, language, preset, large && !fast ? 25 : 20, large && fast);
       if (edit !== null) {
         ui.change('minimum-reduction', 41);
         ui.change('minimum-reduction', edit);
@@ -498,9 +498,9 @@ await test('hot route map suppresses the cap and removal restores it', async fil
   await host.resolveSpec();
   for (const [mapping, expected] of [
     ['p/m=450000', [450000, 360000, false, 0.2]],
-    ['', [500000, 400000, true, 0.35]],
-    ['p/*=900000', [900000, 720000, false, 0.35]],
-    ['', [500000, 400000, true, 0.35]],
+    ['', [600000, 480000, true, 0.25]],
+    ['p/*=900000', [900000, 720000, false, 0.25]],
+    ['', [600000, 480000, true, 0.25]],
   ]) {
     const ui = await mountSettings(host, 'en');
     ui.change('window-provider-map', mapping);

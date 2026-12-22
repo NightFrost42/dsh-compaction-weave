@@ -41,7 +41,7 @@ const heavy = buildWorkload('1M 解锁', 1000000, 520000, 400000, true);
 const separate = buildWorkload('独立摘要', 1000000, 120000, 0);
 const small = buildWorkload('200K 常规', 200000, 100000, 40000);
 assert.deepEqual([hour, limit, soft.workingWindow, soft.thresholdTokens, soft.minimumReductionRatio],
-  [3600000, 1500000, 500000, 400000, 0.35]);
+  [3600000, 1500000, 600000, 480000, 0.25]);
 assert.equal(heavy.workingWindow, 1000000);
 
 function computeCharges(candidate, work) {
@@ -126,7 +126,7 @@ function buildReport() {
     '| offline_estimate | provider_usage | actual_bill |', '|---|---|---|',
     '| 下表全部为合成请求与模拟对账 | not_measured | not_measured |', '',
     '每个工况和候选独立创建 SessionMemoryManager。滚动 60 分钟上限 1,500,000 tokens、24 次。仅测实例级准入，不模拟单会话冷却、每轮次数限制或真实模型。',
-    '1M 默认工作窗 500K、触发 400K、释放比例 0.35。解锁设 largeWindowSoftCapTokens = 0。两者保留前缀，折叠 120K，完整输入与模拟缓存读分别为 340K / 220K、520K / 400K。独立摘要不保前缀，输入 120K。',
+    '1M 默认工作窗 600K、触发 480K、释放比例 0.25。解锁设 largeWindowSoftCapTokens = 0。两者保留前缀，折叠 120K，完整输入与模拟缓存读分别为 340K / 220K、520K / 400K。独立摘要不保前缀，输入 120K。',
     '候选①按折叠量预占，再用模拟 inputTokens 对账。②统一按完整输入。③按未缓存量加缓存读乘假设权重统一计量。所有缓存读和权重均为离线假设。',
     '每分钟每会话一次，整批拒绝即停止。双会话前两分钟各发一次解锁请求，之后每分钟先重后轻同时预占，再一起对账。200K 会话假设输入 100K，其中缓存读 40K。首次拒绝按跨会话总序号记录。同批重请求拒绝后，小请求仍可通过。',
     '余额单位为候选口径的 token，负值代表对账超出额度。60 分钟处只释放第 0 分钟记录，最后一条到期后余额均恢复到 1,500,000。', '',
