@@ -509,7 +509,7 @@ await test('dedup-fallback-log-and-compact-receipt-footnote', async () => {
     );
     const fallbackRes = await decorated.handler({ agent: h.agent, signal: new AbortController().signal, commandId: 'cmd-fb' });
     assert.equal(fallbackRes.kind, 'success', fallbackRes.text);
-    assert.match(fallbackRes.text, /窗口来源：回退上限 200000/);
+    assert.match(fallbackRes.text, /window source: fallback 200000|窗口来源：回退上限 200000/);
     assert.match(fallbackRes.text, /cordis\.patch\.yml/);
 
     // Known adapter window produces ZERO fallback footnote and ZERO windowSource telemetry

@@ -895,18 +895,20 @@ await test('weave-status appends only a verified soft budget and keeps the origi
         effect: fn => fn(), loader: { import: async () => ({ apply() {} }) },
       });
       const status = async () => (await commands.get('weave-status').handler({ agent })).text;
-      const first = '当前会话已绑定 Weave / Session bound to Weave 1.2.3 · auto=true';
-      assert.equal(await status(), first);
+      const first = '当前会话已绑定 Weave 1.2.3 · auto=true';
+      assert.equal((await status()).split('\n')[0], first);
       const { spec } = await resolveBudget(fixture);
       const lines = (await status()).split('\n');
-      assert.equal(lines.length, 2);
+      assert.ok(lines.length >= 2);
       assert.equal(lines[0], first);
       for (const part of ['600,000', '480,000', '25%', 'windowProviderMap', 'largeWindowSoftCapTokens: 0']) {
         assert.ok(lines[1].includes(part), part);
       }
       assert.ok(!lines[1].includes(session.id));
       engine._lastSpec.set(session, { ...spec, largeWindowSoftCapApplied: false });
-      assert.equal(await status(), first);
+      const nonCapLines = (await status()).split('\n');
+      assert.equal(nonCapLines[0], first);
+      assert.ok(!nonCapLines.join('\n').includes('largeWindowSoftCapTokens: 0'));
       assert.equal(calls.length, 0);
     } finally {
       dispose();

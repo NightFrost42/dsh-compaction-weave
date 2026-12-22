@@ -67,7 +67,7 @@ if (['dsh-commands', 'dsh-command-compact'].every(name => fs.existsSync(hostModu
       assert.match((await run('/weave-status')).text, /auto=false/);
       assert.equal((await run('/weave-status other-session')).kind, 'error');
       agents.clear();
-      assert.match((await run('/weave-status')).text, /unknown/i);
+      assert.match((await run('/weave-status')).text, /尚未确认|unknown/i);
       assert.deepEqual(events.map(e => e.type), Array(3).fill(['command/run', 'command/done']).flat());
       assert(!JSON.stringify(events).includes(target.id));
       assert(!JSON.stringify(events).includes('other-session'));

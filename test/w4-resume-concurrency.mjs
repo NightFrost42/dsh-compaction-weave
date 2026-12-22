@@ -416,7 +416,7 @@ await test('full-fold-reports-resume-instead-of-claiming-new-tail-was-folded', a
     const result = await cmd.handler({ rawInput: '/compact --all', agent: f.agent, signal: new AbortController().signal });
     assert.equal(result.kind, 'success', result.text);
     assert.ok(f.session.surface.nodes.includes(tail));
-    assert.match(result.text, /断点/);
+    assert.match(result.text, /Resumed saved range|断点/);
     assert.doesNotMatch(result.text, /已折叠尾部保留区/);
   } finally {
     await f.dispose();

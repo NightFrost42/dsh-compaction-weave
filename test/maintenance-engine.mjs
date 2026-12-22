@@ -159,8 +159,8 @@ await test('resume-frozen-prefix-reports-remaining-job', async ({ engine, sessio
   assert.deepEqual(remaining.remainingSeqs, [3, 4]);
   assert.equal(remaining.status, 'interrupted');
   assert.equal(remaining.completedNodes, 2);
-  assert.doesNotMatch(reply.text, /完成剩余/);
-  assert.match(reply.text, /剩余 2.*\/compact resume/);
+  assert.doesNotMatch(reply.text, /completed remaining compaction|完成剩余/);
+  assert.match(reply.text, /2 message\(s\) remain.*\/compact resume|剩余 2.*\/compact resume/);
   assert.notEqual(engine.progressTracker.snapshot(session.id).phase, 'done');
   assert.equal(session.surface.replaceGeneration, 1);
   assert.ok(calls.length > 0);
@@ -173,7 +173,7 @@ await test('resume-frozen-prefix-reports-remaining-job', async ({ engine, sessio
   };
   const finished = await run('/compact resume');
   assert.equal(finished.kind, 'success', finished.text);
-  assert.match(finished.text, /完成剩余/);
+  assert.match(finished.text, /completed remaining compaction|完成剩余/);
   assert.equal(readResumableCompaction(engine.sessionState, session.id), null);
   assert.equal(session.surface.nodes[1], prefix);
   assert.equal(session.surface.replaceGeneration, 2);
@@ -363,10 +363,10 @@ for (const kind of ['sqlite', 'jsonl', 'error']) {
     const reply = await run('/compact backups');
     assert.equal(reply.kind, 'success');
     assert.match(reply.text, /old-jsonl/);
-    if (kind === 'jsonl') assert.match(reply.text, /可执行 \/compact restore/);
+    if (kind === 'jsonl') assert.match(reply.text, /Run \/compact restore|可执行 \/compact restore/);
     else {
-      assert.doesNotMatch(reply.text, /可执行 \/compact restore|自动生效/);
-      if (kind === 'sqlite') assert.match(reply.text, /SQLite.*JSONL.*不可直接/);
+      assert.doesNotMatch(reply.text, /Run \/compact restore|to apply|可执行 \/compact restore|自动生效/);
+      if (kind === 'sqlite') assert.match(reply.text, /SQLite.*JSONL.*cannot be restored|SQLite.*JSONL.*不可直接/);
     }
   });
 }

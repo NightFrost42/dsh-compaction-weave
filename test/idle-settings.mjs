@@ -534,7 +534,7 @@ for (const language of ['zh', 'en']) {
       auditBlockOnLoss: false,
     };
     await h.click('save');
-    assert.deepEqual(h.requests.filter(request => request.method === 'set').at(-1).params, savedValues);
+    assert.deepEqual(h.requests.filter(request => request.method === 'set').at(-1).params, { ...savedValues, locale: language });
     assert.deepEqual(readSummaryConfig(h.file), savedValues);
     assert.equal(h.responses.filter(response => response.method === 'set').at(-1).value.restartRequired, false);
     assert.match(h.status(), language === 'zh' ? /已保存，无需重启 DSH.*后续压缩或请求边界/ : /Saved\. No DSH restart needed.*subsequent compaction or request boundaries/);
@@ -557,7 +557,7 @@ for (const language of ['zh', 'en']) {
       idleCompactionMinutes: 43199,
       auditBlockOnLoss: true,
     };
-    assert.deepEqual(h.requests.filter(request => request.method === 'set').at(-1).params, clearedValues);
+    assert.deepEqual(h.requests.filter(request => request.method === 'set').at(-1).params, { ...clearedValues, locale: language });
     assert.deepEqual(readSummaryConfig(h.file), clearedValues);
     const response = h.responses.filter(response => response.method === 'set').at(-1).value;
     assert.equal(response.restartRequired, false);

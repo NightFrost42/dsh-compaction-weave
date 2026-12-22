@@ -70,7 +70,7 @@ await test('resume-null-distinguishes-retained-job-pending-pages-and-no-job', as
   };
   for (const [record, expected] of [
     [{ resumableCompaction:{ status:'interrupted', lastErrorMessage:'private-text' } }, /断点.*保留.*\/compact resume/],
-    [{ continuationPending:{ id:'private-pages' } }, /分页.*\/compact/],
+    [{ continuationPending:{ id:'private-pages' } }, /CONTINUATION_PENDING_INVALID.*\/compact/],
   ]) {
     state = Object.freeze(record);
     const reply = await runMaintenanceCommand('resume', engine);
@@ -142,7 +142,7 @@ await test('weave-status-inspects-only-the-invoking-session-and-keeps-focus', as
   assert.equal((await cmd.handler({ agent, rawInput:'another-session' })).kind, 'error');
   assert.equal(checks, 1);
   assert.equal(f.calls(), 0);
-  assert.deepEqual(parseCompactSubcommand('status'), { kind:'focus', focusInstruction:'status' });
+  assert.deepEqual(parseCompactSubcommand('status'), { kind:'status' });
   assert.deepEqual(parseCompactSubcommand('weave-status'), { kind:'focus', focusInstruction:'weave-status' });
   f.dispose();
   assert.equal(f.commands.has('weave-status'), false);
@@ -154,7 +154,7 @@ await test('weave-status-does-not-guess-or-impair-compact-on-registration-confli
     {inspectSession(){return {binding:'unknown', reason:'private-error'};}}]) {
     f.engine._runtime = runtime;
     const result = await f.commands.get('weave-status').handler(invocation);
-    assert.match(result.text, /unknown/i);
+    assert.match(result.text, /尚未确认|unknown/i);
     assert.doesNotMatch(result.text, /private|auto=true/);
   }
   assert.equal(f.calls(), 0);

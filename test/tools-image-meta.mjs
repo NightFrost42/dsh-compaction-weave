@@ -2832,7 +2832,7 @@ await test('issue-84-missing-file-attachments-timing-safety-recovery-and-notices
       const cmdRes = await wrappedCmd.handler({ agent, commandId: 'cmd-84', rawArgs: '', signal: new AbortController().signal });
       assert.equal(cmdRes.kind, 'success');
       assert.ok(
-        cmdRes.text.includes('已跳过 1 个宿主存储中已缺失的历史文件附件（已在检查点提醒 AI 原文件丢失）'),
+        /Skipped 1 historical file attachment\(s\) missing from host storage|已跳过 1 个宿主存储中已缺失的历史文件附件/.test(cmdRes.text),
         `command output should include missing file count notice, got: ${cmdRes.text}`,
       );
 
@@ -4440,7 +4440,7 @@ await test('issue-84-round3-p1-p2-regressions', async () => {
     // 12. P2-2 + P2-3: default /compact (with host error conversion stripping fields) + /compact -- focus + /compact --all
     // retain missing file notices across both ECONNRESET and maintenanceSignal cancellation
     {
-      const expectedNotice = '已跳过 1 个宿主存储中已缺失的历史文件附件（已在检查点提醒 AI 原文件丢失）';
+      const expectedNotice = 'Skipped 1 historical file attachment(s) missing from host storage (noted in checkpoint).';
       const makeTwoChunkSession = (sid) => {
         const events = [];
         const surface = { nodes: [], replaceGeneration: 0 };

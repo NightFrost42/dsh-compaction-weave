@@ -751,7 +751,7 @@ await test('C2-compact-reset-clears-breaker-preserves-window-and-resumable-and-r
     });
     assert.equal(out1.kind, 'success');
     assert.match(out1.text, /清零/);
-    assert.match(out1.text, /stopped/);
+    assert.match(out1.text, /已解除熔断锁定/);
 
     const afterState = engine.sessionState.read(f.session.id);
     assert.equal(afterState.failures, 0);

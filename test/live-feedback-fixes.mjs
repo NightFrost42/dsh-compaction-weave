@@ -984,7 +984,7 @@ await test('retry-backup-preserves-original-baseline-reuses-identical-sha-and-re
       signal: new AbortController().signal,
     });
     assert.equal(backupsOut.kind, 'success');
-    assert.match(backupsOut.text, /\[原始基线\]/);
+    assert.match(backupsOut.text, /\[baseline\]|\[原始基线\]/);
     assert.ok(backupsOut.text.includes(b1Id));
 
     // Cold restore WITHOUT explicit backupId MUST default to originalBackupId (Backup #1 -> originalSha)!

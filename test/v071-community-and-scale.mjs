@@ -1026,7 +1026,8 @@ await test('m7-compact-telemetry-receipt-and-diagnostic-json-zero-prose', async 
     assert.match(defaultRes.text, /路径：s2-llm/);
     assert.match(defaultRes.text, /输入：compact/);
     assert.match(defaultRes.text, /审计重试：1 次/);
-    assert.match(defaultRes.text, /构成：散文 \d+ B \/ 原话 \d+ B \/ 重注入 \d+ B \/ 元数据 \d+ B/);
+    assert.equal(defaultRes.text.includes('构成：散文'), false);
+    assert.equal(defaultRes.text.includes('受控兜底：是'), false);
     assert.equal(defaultRes.text.includes('CONFIDENTIAL_RECEIPT_PROSE_771122'), false);
 
     // Focus command receipt includes telemetry too
@@ -1045,7 +1046,7 @@ await test('m7-compact-telemetry-receipt-and-diagnostic-json-zero-prose', async 
     });
     assert.equal(focusRes.kind, 'success');
     assert.match(focusRes.text, /路径：s2-llm/);
-    assert.match(focusRes.text, /构成：散文 \d+ B/);
+    assert.equal(focusRes.text.includes('构成：散文'), false);
 
     // Missing telemetry preserves exact object identity ===
     const untouchedRef = { kind: 'success', text: 'ok' };

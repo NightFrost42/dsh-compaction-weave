@@ -466,7 +466,7 @@ await test('idle-non-bili-session-renders-null-and-polls-at-3000ms', async () =>
   const tree = await h.settle();
   assert.equal(tree, null, 'Idle non-bili session must render null');
   assert.equal(h.requests.length, 1);
-  assert.deepEqual(h.requests[0], { method: 'status', params: { sessionId: 'sess-normal' } });
+  assert.deepEqual(h.requests[0], { method: 'status', params: { sessionId: 'sess-normal', locale: 'zh' } });
   assert.equal(h.scheduledDelays.at(-1), 3000);
   h.unmount();
 });
@@ -570,7 +570,7 @@ await test('indeterminate-planning-and-paged-continuation-and-session-owner-fall
   // Pass session via InputZone owner shape `{ session: { id } }` instead of `sessionId`.
   h.render({ session: { id: 'sess-owner' } });
   let tree = await h.settle();
-  assert.deepEqual(h.requests[0], { method: 'status', params: { sessionId: 'sess-owner' } });
+  assert.deepEqual(h.requests[0], { method: 'status', params: { sessionId: 'sess-owner', locale: 'zh' } });
   const bar1 = find(tree, n => n.props?.role === 'progressbar');
   assert.equal(bar1.props['data-progress-mode'], 'indeterminate');
   assert.match(textOf(tree), /正在规划压缩范围/);
@@ -665,7 +665,7 @@ for (const language of ['zh', 'en']) {
           };
         }
         if (payload.method === 'bili-migrate') {
-          assert.deepEqual(payload.params, { sessionId: 'sess-bili', confirmIrreversible: true });
+          assert.deepEqual(payload.params, { sessionId: 'sess-bili', confirmIrreversible: true, locale: language });
           migrated = true;
           return {
             accepted: true,
@@ -799,7 +799,7 @@ await test('backup-restore-2step-confirm-armed-requiresReopen-and-cold-restored'
         };
       }
       if (payload.method === 'backup-restore') {
-        assert.deepEqual(payload.params, { sessionId: 'sess-restore', backupId, confirmRestore: true });
+        assert.deepEqual(payload.params, { sessionId: 'sess-restore', backupId, confirmRestore: true, locale: 'zh' });
         if (restoreMode === 'armed') {
           armed = true;
           return { status: 'armed', requiresReopen: true, backupId, backupPath, targetPath: '/home/user/.dsh/sessions/s.v4.jsonl.zstd' };
@@ -824,7 +824,7 @@ await test('backup-restore-2step-confirm-armed-requiresReopen-and-cold-restored'
   assert.equal(h.requests.filter(r => r.method === 'backup-restore').length, 1);
   const pendingBanner = find(tree, n => n.props?.['data-backup-pending-restore'] === backupId);
   assert.ok(pendingBanner);
-  assert.match(textOf(pendingBanner), /请完全重启 DSH 以加载还原后的历史/);
+  assert.match(textOf(pendingBanner), /请关闭并重新打开当前会话（或重载 DSH）以加载还原后的历史/);
   h.unmount();
 
   // Cold restored path (requiresReopen: false)
@@ -1352,7 +1352,7 @@ for (const language of ['zh', 'en']) {
       language,
       handler: payload => {
         if (payload.method === 'cancel-compaction') {
-          assert.deepEqual(payload.params, { sessionId: 'sess-cancel' });
+          assert.deepEqual(payload.params, { sessionId: 'sess-cancel', locale: language });
           if (failNextCancel) {
             return { __error: { code: 'CANCEL_BUSY', message: 'Cancel channel busy' } };
           }
@@ -1474,13 +1474,13 @@ for (const language of ['zh', 'en']) {
       language,
       handler: payload => {
         if (payload.method === 'resume-compaction') {
-          assert.deepEqual(payload.params, { sessionId: 'sess-res' });
+          assert.deepEqual(payload.params, { sessionId: 'sess-res', locale: language });
           if (failResume) return { __error: { code: 'BUSY', message: 'Resume blocked' } };
           active = true;
           return { accepted: true, runId: 'run-res-2' };
         }
         if (payload.method === 'discard-resume') {
-          assert.deepEqual(payload.params, { sessionId: 'sess-res', confirmDiscard: true });
+          assert.deepEqual(payload.params, { sessionId: 'sess-res', confirmDiscard: true, locale: language });
           resumable = null;
           return { discarded: true };
         }
@@ -1786,7 +1786,7 @@ for (const language of ['zh', 'en']) {
       language,
       handler: payload => {
         if (payload.method === 'discard-resume') {
-          assert.deepEqual(payload.params, { sessionId: 'sess-orphan', confirmDiscard: true });
+          assert.deepEqual(payload.params, { sessionId: 'sess-orphan', confirmDiscard: true, locale: language });
           resumable = null;
           return { discarded: false, clearedContinuation: true };
         }
@@ -1936,7 +1936,7 @@ for (const language of ['zh', 'en']) {
     assert.ok(armedBanner);
     assert.match(
       textOf(armedBanner),
-      language === 'zh' ? /请完全重启 DSH 以加载还原后的历史/ : /Fully restart DSH to load the restored history/,
+      language === 'zh' ? /请关闭并重新打开当前会话（或重载 DSH）以加载还原后的历史/ : /Close and reopen the session \(or reload DSH\) to load the restored history/,
     );
     assert.ok(h.byAction(armedBanner, 'copy-backup-path'));
     h.unmount();

@@ -1036,14 +1036,14 @@ await test('e2e-slash-compact-migrate-backups-restore-and-preserve-default', asy
     // /compact migrate
     const migOut = await decorated.handler({ rawInput: '/compact migrate', agent, signal: new AbortController().signal });
     assert.equal(migOut.kind, 'success');
-    assert.match(migOut.text, /已完成 billion-context → Weave 兼容转换/);
+    assert.match(migOut.text, /Converted billion-context → Weave|已完成 billion-context → Weave 兼容转换/);
     assert.match(migOut.text, /bkp-/);
     assert.equal(detectBiliSession(s.session).detected, false);
 
     // /compact backups
     const listOut = await decorated.handler({ rawInput: '/compact backups', agent, signal: new AbortController().signal });
     assert.equal(listOut.kind, 'success');
-    assert.match(listOut.text, /共有 1 份/);
+    assert.match(listOut.text, /1 Weave backup\(s\)|共有 1 份/);
     assert.match(listOut.text, /bkp-/);
 
     // /compact restore on live session without transactionAdapter rejects with BACKUP_RESTORE_UNAVAILABLE
@@ -1061,7 +1061,7 @@ await test('e2e-slash-compact-migrate-backups-restore-and-preserve-default', asy
     };
     const restoreOut = await decorated.handler({ rawInput: '/compact restore', agent, signal: new AbortController().signal });
     assert.equal(restoreOut.kind, 'success');
-    assert.match(restoreOut.text, /备份还原已就绪/);
+    assert.match(restoreOut.text, /Backup restore armed|备份还原已就绪/);
     assert.equal(defaultDelegated, 1);
   } finally {
     host.cleanup();

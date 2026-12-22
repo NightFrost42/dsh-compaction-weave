@@ -604,7 +604,7 @@ await test('issue5-runtime-finish-chunk-downgrade-single-billing-cache-and-abort
 
   // failureExplanation handles UNSUPPORTED_REASONING_EFFORT
   const exp = failureExplanation(Object.assign(new Error('bad effort'), { code: 'UNSUPPORTED_REASONING_EFFORT' }));
-  assert.match(exp, /设置\s*→\s*摘要模型\s*→\s*摘要推理强度/);
+  assert.match(exp, /设置\s*→\s*上下文压缩（Weave）\s*→\s*摘要执行与保留保护/);
   assert.match(exp, /none/);
 });
 
