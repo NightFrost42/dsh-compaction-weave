@@ -276,8 +276,8 @@ await test('m1-history-read-batch-seqs-and-cross-span-cache', async () => {
     );
 
     const readDef = HISTORY_TOOLS.find((t) => t.name === 'history_read');
-    assert.equal(readDef.parameters.properties.limit.maximum, 40);
-    assert.equal(readDef.parameters.properties.charLimit.maximum, 24000);
+    assert.equal(readDef.parameters.properties.limit.description, 'Limit (1-40).');
+    assert.equal(readDef.parameters.properties.charLimit.description, 'Char limit (1-24000).');
     assert.ok(readDef.parameters.properties.seqs);
   } finally {
     await rmWithRetry(root);

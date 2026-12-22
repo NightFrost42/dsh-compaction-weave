@@ -528,7 +528,7 @@ await test('group5-history-search-batch-queries-dedup-and-guidance', async () =>
   const hs = HISTORY_TOOLS.find((t) => t.name === 'history_search');
   assert.match(hl?.description ?? '', /skip if compactionId is already shown/i);
   assert.ok(hs?.parameters?.properties?.queries);
-  assert.equal(hs.parameters.properties.queries.maxItems, 6);
+  assert.equal(hs.parameters.properties.queries.description, '1-6 queries.');
   assert.equal(hs.parameters.required, undefined);
   assert.match(hs.description, /Batch up to 6 topics in queries/i);
 
