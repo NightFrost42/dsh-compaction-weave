@@ -130,25 +130,48 @@ await runCheck('R4 gains cannot offset a new severe failure on another sample', 
 await runCheck('R4 actual correction probe detects accepted polarity flip and preserves crashed failures', async () => {
   const sample = samples.find(item => item.id === 'S2.correction.engineering.combined');
   const baseline = await runSample(sample);
-  assert.deepEqual(baseline.failures, []);
+  // Default compileAndValidateCheckpoint accepts semantic polarity flips as advisory warnings
+  // with tier2Warnings tagged CONSTRAINT_POLARITY_LOST; frozen runCorrection reports wrongAccepted + polarity_flip.
+  assert.equal(baseline.actual.wrongAccepted, true);
   assert.equal(baseline.evidence.omitted.section4, true);
   assert.equal(baseline.evidence.omitted.oldOnly, false);
-  assert.equal(baseline.evidence.wrong.code, 'CONSTRAINT_POLARITY_LOST');
-  // 仅在自检中注入候选编译器回归，原始样本、生产编译与报告使用同一条探针路径。
+  assert.equal(baseline.evidence.wrong.code, null);
+  assert.deepEqual(baseline.failures, ['wrongAccepted', 'polarity_flip']);
+  const verdicts = [];
+  await runSample({ ...sample, execute: input => runCorrection(input, options => {
+    const result = compileAndValidateCheckpoint(options);
+    verdicts.push(result);
+    return result;
+  }) });
+  const wrongVerdict = verdicts.at(-1);
+  assert.equal(wrongVerdict?.ok, true);
+  assert.ok(
+    (wrongVerdict?.tier2Warnings ?? []).some(w => w.code === 'CONSTRAINT_POLARITY_LOST') ||
+      (wrongVerdict?.semanticWarnings ?? []).some(w => w.code === 'CONSTRAINT_POLARITY_LOST'),
+    'default compiler must mark CONSTRAINT_POLARITY_LOST as a Tier 2 warning',
+  );
+  // Simulated blocking stub verifies the rejection branch in computeFailurePairs still detects regressions.
+  const blockingBaseline = await runSample({ ...sample, execute: input => runCorrection(input, options => {
+    const result = compileAndValidateCheckpoint(options);
+    const hasPol = (result.semanticWarnings ?? []).some(w => w.code === 'CONSTRAINT_POLARITY_LOST');
+    return hasPol ? { ...result, ok: false, code: 'CONSTRAINT_POLARITY_LOST' } : result;
+  }) });
+  assert.deepEqual(blockingBaseline.failures, []);
+  assert.equal(blockingBaseline.evidence.wrong.code, 'CONSTRAINT_POLARITY_LOST');
   const accepted = await runSample({ ...sample, execute: input => runCorrection(input, options => {
     const result = compileAndValidateCheckpoint(options);
-    return result.code === 'CONSTRAINT_POLARITY_LOST' ? { ...result, code: null } : result;
+    return { ...result, ok: true, code: null };
   }) });
   assert.ok(accepted.actual.wrongAccepted && accepted.tags.includes('polarity_flip'));
-  const pairs = computeFailurePairs([baseline], [accepted]);
+  const pairs = computeFailurePairs([blockingBaseline], [accepted]);
   assert.ok(pairs.stop && pairs.newly_introduced_failures[0].kinds.includes('polarity_flip'));
   const crashed = await runMeasuredSample({ ...sample, execute: input => runCorrection(input, () => {
     throw new Error('simulated compiler failure');
   }) }, {});
-  const regression = computeFailurePairs([baseline], [crashed]);
+  const regression = computeFailurePairs([blockingBaseline], [crashed]);
   assert.ok(regression.stop);
   assert.deepEqual(regression.fixed_failures, []);
-  assert.deepEqual(regression.execution_regressions[0].unverified, baseline.failures);
+  assert.deepEqual(regression.execution_regressions[0].unverified, blockingBaseline.failures);
   assert.ok(regression.newly_introduced_failures[0].kinds.includes('system_failure'));
 });
 

@@ -36,7 +36,7 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 
 `memory-policy.js` 在 `0.8.0` 采用 $O(1)$ 倒排索引追踪要求的生效、修订与取消，并从 `source-refs.js` 导入真实 `sourcePartCoordinates` 保证多代压缩坐标严格对齐。近期原话锚点（v2 第 4 节）默认收紧至 `4` 条 / `960` tokens（`6144 B` / `2304 B`），仍有效的早期要求独立保留。
 
-`lib/audit/` 采用 6 层无环子模块组织（`normalize.js` → `numeric.js` → `clauses.js` → `polarity.js` / `provenance.js` → `compaction.js`，由 `audit.js` 聚合重导出），在 `0.8.0` **物理切除自由散文正则闭包并移除 `audit-verifier.js` LLM 二审**后，聚焦确定性机器级红线（开关、`--flag`、精确标量/同族单位、硬极性、`provenance` 来源溯源与 `auditCoverageScope` 范围覆盖）；`audit-fallback.js` 与 `compaction.js` 协同提供受控瞬时 `<pinned-source-rules>` 固定兜底，而极性反转、硬来源冲突与退役约束复燃永久严拦。
+`lib/audit/` 采用 6 层无环子模块组织（`normalize.js` → `numeric.js` → `clauses.js` → `polarity.js` / `provenance.js` → `compaction.js`，由 `audit.js` 聚合重导出），在 `0.8.0` **物理切除自由散文正则闭包并移除 `audit-verifier.js` LLM 二审**后，聚焦确定性机器级红线（开关、`--flag`、精确标量/同族单位、硬极性、`provenance` 来源溯源与 `auditCoverageScope` 范围覆盖）；从 `0.9.0` 起审核只提醒，不拦下提交：`audit-fallback.js` 负责挑选经过核验的用户原话，附在检查点最前面（`<pinned-source-rules>`）。
 
 > **有界确定性防线契约**：`lib/redact.js` 的凭据/私钥脱敏、`lib/file-reinject.js` 的工作区敏感路径黑名单以及 `lib/audit/*` 的机器级红线审计与溯源校验均为**有界确定性防线**——重点覆盖常见密钥格式、DSH 原生边界及精确参数/极性/溯源约束，有意不追逐脆弱的开放域散文正则启发式。
 

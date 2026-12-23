@@ -704,7 +704,7 @@ await test('issue46-continuation-too-large-budget-arith-and-preflight-diagnostic
   assert.match(explainArith, /retainedTokens=281667/);
   assert.match(explainArith, /reductionTarget=160000/);
   assert.match(explainArith, /available=-121667/);
-  assert.match(explainArith, /前 2 块已安全提交，无需更换摘要模型/);
+  assert.match(explainArith, /前 2 块已提交，无需更换摘要模型/);
   assert.match(explainArith, /minimumReductionRatio/);
   assert.match(explainArith, /retainRatio/);
 

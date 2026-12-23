@@ -911,14 +911,20 @@ await test('extraReferenceSourceKinds-isolation-in-turns-preserved-and-audit', a
     assert.ok(!okRes.memory.rawText.includes('Injected instruction reminder'), 'system-reminder must not contaminate Section 6');
     assert.equal(isReferenceContextKind('feishu-bridge'), false, 'ALS scope must not leak after maybeSchedule');
 
-    // Now test approval laundering from feishu-bridge is REJECTED by auditInstructionProvenance
+    // Approval laundering from feishu-bridge triggers semantic warning with 0 extra retries without blocking background JIT (#309/#311)
     manager.clear(s.session.id, { keepBillingCounter: false });
+    const warnLogs = [];
+    const origLog = fx.engine.log;
+    fx.engine.log = (lvl, msg) => { warnLogs.push(`${lvl}:${msg}`); origLog?.call(fx.engine, lvl, msg); };
+    const callsBeforeLaunder = fx.calls.length;
     forceApprovalLaundering = true;
     const badSched = await manager.maybeSchedule({ session: s.session, policy });
     const badRes = await badSched.promise;
-    assert.equal(badRes.ok, false);
-    assert.equal(badRes.reason, 'CONSTRAINT_LOST');
-    assert.equal(manager._store().read(s.session.id).memory, null);
+    assert.equal(badRes.ok, true);
+    assert.equal(fx.calls.length - callsBeforeLaunder, 1, 'background JIT must not spend extra retries on provenance warning');
+    assert.ok(warnLogs.some((l) => /provenance|untrusted-source|missing-source/i.test(l) && /re-confirm/i.test(l)), `expected provenance warning log, got: ${JSON.stringify(warnLogs)}`);
+    assert.ok(!badRes.memory.rawText.includes('禁止删除生产数据库'), 'wechat must not contaminate Section 6');
+    assert.ok(!badRes.memory.rawText.includes('绝不能运行任何测试'), 'feishu-bridge must not contaminate Section 6');
     assert.equal(isReferenceContextKind('feishu-bridge'), false);
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -1297,27 +1303,36 @@ await test('extraReferencePrefixes-isolation-fingerprint-and-auditProvenanceBloc
       'changing auditProvenanceBlock must invalidate cached session memory',
     );
 
-    // Untrusted approval laundering stays hard-blocked even when auditProvenanceBlock: false
+    // Untrusted approval laundering and soft missing-source warn with 0 extra retries while keeping isolation (#309/#311)
+    const sec9Logs = [];
+    const origSec9Log = fx.engine.log;
+    fx.engine.log = (lvl, msg) => { sec9Logs.push(`${lvl}:${msg}`); origSec9Log?.call(fx.engine, lvl, msg); };
     manager.clear(s.session.id, { keepBillingCounter: false });
     sec9Mode = 'launder';
+    const c1 = fx.calls.length;
     const launderSched = await manager.maybeSchedule({
       session: s.session,
       policy: { ...policy, auditProvenanceBlock: false },
     });
     const launderRes = await launderSched.promise;
-    assert.equal(launderRes.ok, false);
-    assert.equal(launderRes.reason, 'CONSTRAINT_LOST');
+    assert.equal(launderRes.ok, true);
+    assert.equal(fx.calls.length - c1, 1);
+    assert.ok(sec9Logs.some((l) => /provenance|untrusted-source|missing-source/i.test(l) && /re-confirm/i.test(l)));
 
-    // Soft missing-source without untrusted match: blocked by default, allowed when auditProvenanceBlock: false
+    sec9Logs.length = 0;
     manager.clear(s.session.id, { keepBillingCounter: false });
     sec9Mode = 'soft-missing';
+    const c2 = fx.calls.length;
     const hardDefaultRes = await (
       await manager.maybeSchedule({ session: s.session, policy })
     ).promise;
-    assert.equal(hardDefaultRes.ok, false);
-    assert.equal(hardDefaultRes.reason, 'CONSTRAINT_LOST');
+    assert.equal(hardDefaultRes.ok, true);
+    assert.equal(fx.calls.length - c2, 1);
+    assert.ok(sec9Logs.some((l) => /missing-source|provenance/i.test(l) && /re-confirm/i.test(l)));
 
+    sec9Logs.length = 0;
     manager.clear(s.session.id, { keepBillingCounter: false });
+    const c3 = fx.calls.length;
     const softWarnRes = await (
       await manager.maybeSchedule({
         session: s.session,
@@ -1325,6 +1340,7 @@ await test('extraReferencePrefixes-isolation-fingerprint-and-auditProvenanceBloc
       })
     ).promise;
     assert.equal(softWarnRes.ok, true);
+    assert.equal(fx.calls.length - c3, 1);
   } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

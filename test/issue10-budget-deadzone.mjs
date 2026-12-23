@@ -422,7 +422,7 @@ await test('failure-diagnostics-captures-explicit-codes-and-chinese-explanations
       {
         err: retainExceedsErr,
         expectedCode: 'COMPACTION_RETAIN_EXCEEDS_THRESHOLD',
-        patterns: [/COMPACTION_RETAIN_EXCEEDS_THRESHOLD/, /retainTokens=170000/, /thresholdTokens=160000/, /contextWindow=200000/, /reservedCompletionTokens=0/, /retainRatio/, /thresholdRatio/, /windowProviderMap/, /maxTokens/],
+        patterns: [/COMPACTION_RETAIN_EXCEEDS_THRESHOLD/, /retainTokens=170000/, /thresholdTokens=160000/, /contextWindow=200000/, /reservedCompletionTokens=0/, /retainRatio/, /thresholdRatio/],
         expectedErrorFields: { retainTokens: 170000, thresholdTokens: 160000, contextWindow: 200000, reservedCompletionTokens: 0 },
       },
       {
@@ -455,14 +455,14 @@ await test('failure-diagnostics-captures-explicit-codes-and-chinese-explanations
     }
 
     // STATE_LOCKED & wrapped COMPACTION_AUTOMATIC_BLOCKED causes also produce targeted Chinese guidance
-    assert.match(failureExplanation(Object.assign(new Error('locked'), { code: 'STATE_LOCKED' })), /STATE_LOCKED.*存储状态/);
+    assert.match(failureExplanation(Object.assign(new Error('locked'), { code: 'STATE_LOCKED' })), /独占写入锁.*STATE_LOCKED/);
     const wrappedBudget = Object.assign(new Error('automatic blocked'), {
       code: 'COMPACTION_AUTOMATIC_BLOCKED',
       cause: invalidBudgetErr,
     });
     assert.match(failureExplanation(wrappedBudget), /COMPACTION_INVALID_BUDGET.*contextWindow=4096.*reservedCompletionTokens=8192/);
     assert.match(failureExplanation(wrappedBudget), /windowProviderMap/);
-    assert.match(failureExplanation(wrappedBudget), /停用 Weave.*重启 DSH/);
+    assert.match(failureExplanation(wrappedBudget), /contextWindow.*maxTokens|windowFallback/);
 
     const wrappedRetain = Object.assign(new Error('automatic blocked'), {
       code: 'COMPACTION_AUTOMATIC_BLOCKED',

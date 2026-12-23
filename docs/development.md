@@ -11,6 +11,9 @@
 ## 常用命令
 
 ```bash
+git clone https://github.com/NightFrost42/dsh-compaction-weave.git
+cd dsh-compaction-weave
+npm install
 npm run build:bundles
 npm test
 npm run check
@@ -74,9 +77,9 @@ GitHub Actions 在 Windows 与 Linux 上使用 Node.js 24 运行离线测试、�
 
 安装包按 `package.json.files` 白名单打包；源码包按 [scripts/files.mjs](../scripts/files.mjs) 中的明确条目清单打包（仅包含核心校验/测试/打包脚本，显式排除 `scripts/phase2-v070-experiments.mjs`、`scripts/acon-prompt-eval.mjs`、`.local/`、`dist/` 与根目录临时文件）。临时目录、原始会话、历史交付物和本地设置不进入交付物。
 
-## `v0.8.0 / v0.8.1` 已落地架构演进与 `v0.9.0` 规划
+## `v0.8.0 / v0.8.1` 架构演进记录
 
-自 `v0.7.0` 观察池进入 `v0.8.0` 与 `v0.8.1` 后的最终落地与后续规划如下：
+自 `v0.7.0` 观察池进入 `v0.8.0` 与 `v0.8.1` 后的最终落地与当时的后续安排如下：
 
 1. **已落地 `v0.8.0` 项**：
    - `lib/memory-policy.js` $O(1)$ 倒排索引与真实 `sourcePartCoordinates` 多代还原（彻底消除老会话 $O(P^2)$ 挂死）；
@@ -89,7 +92,7 @@ GitHub Actions 在 Windows 与 Linux 上使用 Node.js 24 运行离线测试、�
    - **ADR-039 / ADR-040 摘要契约治理**：零正文长思考自愈重试、条件性工具隔离（`flattenToolInputForIsolation`）与局部检查点预算遥测；
    - **Wave 1 / 2D 与 B13 收口修复**：单向有界 BPE 漂移校准与包含式 `cacheReadTokens` 去重、Stage-1 未读同轮回查保护与非倒挂 `hardWallTokens`、`tryOpenTurnToolRescue` 清旧保新救生、`history_search` `order: 'chronological'` 精确命中分层聚焦与 `totalMatches`，以及全仓事务恢复/锁/重注入/脱敏/审计子句边界加固。
 3. **实测明确不采纳（NO-GO）项**：`persisted-output` 仍维持保守 `32768` 字符阈值；经实机 DSH 宿主探针测试裁定 **`B2-3` 不在 `lib/` 中改写 live `assistant/message` surface（NO-GO）**；实验性尾窗中性事实提示（Wave 3）因触发护栏回归已熔断回退。
-4. **排入 `v0.9.0` backlog**：重构 Stage-2 放开前的 open-turn 救援迟滞余量（需确保压至 `reductionTarget` 留足安全余量，避免 `fea74ab` 式贴阈值停手引发的超窗）。
+4. **当时留待后续版本**：重构 Stage-2 放开前的 open-turn 救援迟滞余量（需确保压至 `reductionTarget` 留足安全余量，避免 `fea74ab` 式贴阈值停手引发的超窗）。
 
 ## 发布顺序
 
@@ -100,7 +103,7 @@ GitHub Actions 在 Windows 与 Linux 上使用 Node.js 24 运行离线测试、�
 5. 如需本机手动发布到 npm，发布已验证的 tarball（npm 11+ 对本地相对路径要求保留 `./` 前缀，否则会被误解析为 GitHub `owner/repo` 简写）：
 
 ```bash
-npm publish ./dist/dsh-compaction-weave-0.8.26.tgz --tag latest --access public
+npm publish ./dist/dsh-compaction-weave-0.9.0.tgz --tag latest --access public
 ```
 
 正式版默认发布标签为 `latest`（如需发布预览候选版，则改用预发布版本号并将 `publishConfig.tag` 设为 `next` 或 `hotfix` 等自定义通道）。

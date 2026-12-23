@@ -413,7 +413,7 @@ await test('missing-window-surfaces-on-fallback-only-and-cites-cordis-patch', as
       Object.assign(new Error('too big'), { code: 'CONTEXT_WINDOW_EXCEEDED', localCapacityRejection: true, windowLookupFailure: capMissingWin.windowLookupFailure }),
     );
     assert.match(msgCap, /missing-window/);
-    assert.match(msgCap, /cordis\.patch\.yml/);
+    assert.match(msgCap, /windowProviderMap/);
     assert.doesNotMatch(msgCap, /在设置中通过/);
 
     const sanitizedMissing = sanitizeWindowLookupFailure({

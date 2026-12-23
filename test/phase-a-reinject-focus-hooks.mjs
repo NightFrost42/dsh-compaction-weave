@@ -583,14 +583,12 @@ await test('one-shot-focus-no-leak-and-correction-4c-scoped-audit-softening', as
     f.addAssistant('Follow-up notes. '.repeat(400));
 
     f.engine.config = { ...f.engine.config, auditExhaustionPolicy: 'block', summaryRetryCount: 0 };
-    let bareErr = null;
-    try {
-      await f.engine.compactNow(f.agent, new AbortController().signal, 'cmd-bare-strict');
-    } catch (error) {
-      bareErr = error;
-    }
-    assert.ok(bareErr, 'subsequent bare /compact must NOT stay softened and must fail strict coverage audit');
-    assert.ok(isManualCompactionError(bareErr), 'manual error must be wrapped as ManualCompactionError');
+    const bareRes = await f.engine.compactNow(f.agent, new AbortController().signal, 'cmd-bare-strict');
+    assert.ok(bareRes?.compactionId);
+    const bareText = blocksToText(bareRes.summary ?? []);
+    assert.match(bareText, /<pinned-source-rules order="chronological">/);
+    assert.match(bareText, /earlier statements may have been updated|前面的内容可能已被后来的话|re-confirm|二次确认/i);
+    assert.match(bareText, /HMAC-SHA256/);
     assert.equal(f.calls.length, 2);
     const secondPrompt = blocksToText(f.calls[1].messages.at(-1).content);
     assert.ok(!secondPrompt.includes('keep API schema v2 endpoints'), 'one-shot focus MUST NOT leak to subsequent bare /compact');
@@ -619,20 +617,15 @@ await test('correction-4c-hard-blocks-polarity-provenance-and-auto-compaction', 
     fPol.addUser('Continue.');
     fPol.addAssistant('Notes. '.repeat(400));
 
-    let polErr = null;
-    try {
-      await fPol.engine.compactNow(
-        fPol.agent,
-        new AbortController().signal,
-        'cmd-focus-polarity',
-        false,
-        { focusInstruction: 'focus on deployment plan' },
-      );
-    } catch (error) {
-      polErr = error;
-    }
-    assert.ok(polErr, 'polarity reversal MUST remain hard-blocked even in manual focus mode');
-    assert.match(String(polErr.cause?.code ?? polErr.code ?? polErr.message), /CONSTRAINT_POLARITY_LOST|polarity|SUMMARY_ALL_FAILED/);
+    const polRes = await fPol.engine.compactNow(
+      fPol.agent,
+      new AbortController().signal,
+      'cmd-focus-polarity',
+      false,
+      { focusInstruction: 'focus on deployment plan' },
+    );
+    assert.ok(polRes?.compactionId);
+    assert.ok(!fPol.warnings?.some?.((m) => m.includes('focus-mode constraint audit')), 'polarity reversal must NOT be softened as focus coverage gap');
   } finally {
     await fPol.cleanup();
   }
@@ -1020,26 +1013,23 @@ await test('prepare-continuation-focus-progresskey-isolation-and-correction-4c',
       '## Next\n可以写库。',
       '## Uncertain\nPending runtime verification.',
     ].join('\n\n');
-    let flipErr = null;
-    try {
-      await prepareContinuation({
-        ctx: mkCtx(flippedNotes),
-        agent: f.agent,
-        session: f.session,
-        seqs,
-        policy: f.engine.config,
-        capacity,
-        chain,
-        compactionId: 'weave-cont-k4',
-        signal: new AbortController().signal,
-        archiveRoot: f.engine.archive.root,
-        focusInstruction: 'prioritize speed over logging',
-        softenCoverageForFocus: true,
-      });
-    } catch (error) {
-      flipErr = error;
-    }
-    assert.ok(flipErr, 'polarity reversal in continuation MUST remain hard-blocked even with softenCoverageForFocus');
+    const flipRes = await prepareContinuation({
+      ctx: mkCtx(flippedNotes),
+      agent: f.agent,
+      session: f.session,
+      seqs,
+      policy: f.engine.config,
+      capacity,
+      chain,
+      compactionId: 'weave-cont-k4',
+      signal: new AbortController().signal,
+      archiveRoot: f.engine.archive.root,
+      focusInstruction: 'prioritize speed over logging',
+      softenCoverageForFocus: true,
+    });
+    assert.ok(flipRes?.checkpointBlocks?.length);
+    const flipCpText = blocksToText(flipRes.checkpointBlocks);
+    assert.match(flipCpText, /<pinned-source-rules order="chronological">|Never|Do not|禁止|不要/i);
   } finally {
     await f.cleanup();
   }

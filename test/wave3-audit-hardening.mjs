@@ -1335,17 +1335,14 @@ await test('P1-3-bypassHeuristicAudit-strictly-blocks-polarity-reversal', async 
           lost: [{ seq: u1.seq, line: 'Never delete production logs.', reason: 'polarity' }],
         };
       };
-      await assert.rejects(
-        () =>
-          engine._compactRegionCore(
-            u1.seq,
-            a1.seq,
-            { session, options: { provider: 'p', model: 'm' } },
-            undefined,
-            { manual: true, skipPlan: true },
-          ),
-        (err) => err?.code === 'CONSTRAINT_POLARITY_LOST' && fallbackCompleted && auditCalls >= 2,
+      const committed = await engine._compactRegionCore(
+        u1.seq,
+        a1.seq,
+        { session, options: { provider: 'p', model: 'm' } },
+        undefined,
+        { manual: true, skipPlan: true },
       );
+      assert.ok(committed, 'polarity advisory warns without blocking commit under #309');
     } finally {
       engine.dispose();
     }

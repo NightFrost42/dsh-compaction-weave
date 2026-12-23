@@ -1,25 +1,48 @@
 [简体中文](../testing.md) · [English](testing.md)
 
-# DSH Compaction Weave Testing Record (0.8.26)
+# DSH Compaction Weave Testing Record
 
-## 0.8.26 Archived Snapshot vs `v0.9.0` Candidate Baseline
+This page has two parts. **Engineering tests** lists what each version's code was tested with. **Historical benchmarks** keeps model scores from `v0.8.1` and earlier; they do not represent the current version.
 
-[test-results.json](../test-results.json) preserves the published **`v0.8.26` archived snapshot** (`414` release files, `95` non-client ESM modules with `0` cycles, `136` offline suites / `2,095` checks, `147` full suites / `2,242` checks on `0.3.0-rc.4`). The table below records that archived `v0.8.26` snapshot; the unreleased **`v0.9.0` candidate** runs `473` release files, `120` ESM modules with `0` cycles, `146` offline suites, and `157` full suites across all 6 local hosts (exact counts recorded alongside [CHANGELOG.md](../../CHANGELOG.md)).
+## Engineering tests
 
-The `v0.8.26` release was tested on Windows with Node.js `v24.19.0`.
+### `v0.9.0`
+
+Results from 2026-12-23 on Windows with Node.js `v24.19.0`. Everything passed:
+
+| Scope | Result |
+| --- | --- |
+| Static checks | 473 release source files, 120 ESM modules, no circular dependencies |
+| Offline tests | 146 suites, 2,635 checks |
+| Full run on DSH `0.3.0-rc.4` (includes offline tests) | 157 suites, 2,788 checks; see the [machine-readable report](../test-results.json) |
+| Host tests on 5 other DSH versions | `0.2.2-rc.5`, `0.2.3-alpha.4`, `0.3.0-alpha.1`, `0.3.0-rc.1` and `0.3.0-rc.2`: 19 suites and 354–355 checks each |
+| Upgrade and rollback | Upgraded from `0.8.26` in the DSH `0.3.0-rc.4` web app, then rolled back to `0.8.26`. In both directions, existing sessions opened and the original text from before compaction could be looked up |
+| Summary service failures | Simulated rate limits and dropped connections. The message is held with a reason, and you can continue by skipping compaction or once the service recovers |
+
+The last two rows used a simulated local model. They show that the workflow works, not how well a real model summarizes. Linux and DSH `0.2.2-rc.1` / `0.2.2-rc.3` are checked by GitHub Actions before publishing; a failure stops the release.
+
+### `v0.8.26`
+
+Tested on Windows with Node.js `v24.19.0`. The [machine-readable report](https://github.com/NightFrost42/dsh-compaction-weave/blob/v0.8.26/docs/test-results.json) records the run on the `0.3.0-rc.4` host.
 
 | Verification gate | Scope & conditions | Result | Reference |
 | --- | --- | --- | --- |
 | **Static & DAG topology (`npm run check`)** | `414` release files, package `0.8.26`, relative links/images, personal-path gate, bundle SHA-256 sync | **95 non-client ESM modules, 0 cycles passed** | [../../scripts/check.mjs](../../scripts/check.mjs) |
-| **Offline unit suites (`npm test`)** | Separate child processes + isolated temp `DSH_HOME` (legacy prose regex specs archived in [`test/archived-regex/`](../../test/archived-regex/README.md)) | **136 suites, 2,095 checks passed, 0 failures** | [../test-results.json](../test-results.json), [../../test/v081-w2b-manual-retain-and-index-order.mjs](../../test/v081-w2b-manual-retain-and-index-order.mjs) |
-| **Real DSH host integration (`npm run test:host`)** | `--host-modules` against local DSH host runtimes (`0.2.2-rc.5`, `0.2.3-alpha.4`, `0.3.0-alpha.1`, `0.3.0-rc.1`, `0.3.0-rc.2`, and `0.3.0-rc.4`; `0.2.2-rc.1` and `0.2.2-rc.3` covered by GitHub Actions CI) | **11 host suites + 136 offline = 147 suites, 2,241, 2,241, 2,242, 2,242, 2,242 and 2,242 checks passed respectively, 0 failures** | [../test-results.json](../test-results.json), [../../.github/workflows/ci.yml](../../.github/workflows/ci.yml) |
+| **Offline unit suites (`npm test`)** | Separate child processes + isolated temp `DSH_HOME` (legacy prose regex specs archived in [`test/archived-regex/`](../../test/archived-regex/README.md)) | **136 suites, 2,095 checks passed, 0 failures** | [../test-results.json](https://github.com/NightFrost42/dsh-compaction-weave/blob/v0.8.26/docs/test-results.json), [../../test/v081-w2b-manual-retain-and-index-order.mjs](../../test/v081-w2b-manual-retain-and-index-order.mjs) |
+| **Real DSH host integration (`npm run test:host`)** | `--host-modules` against local DSH host runtimes (`0.2.2-rc.5`, `0.2.3-alpha.4`, `0.3.0-alpha.1`, `0.3.0-rc.1`, `0.3.0-rc.2`, and `0.3.0-rc.4`; `0.2.2-rc.1` and `0.2.2-rc.3` covered by GitHub Actions CI) | **11 host suites + 136 offline = 147 suites, 2,241, 2,241, 2,242, 2,242, 2,242 and 2,242 checks passed respectively, 0 failures** | [../test-results.json](https://github.com/NightFrost42/dsh-compaction-weave/blob/v0.8.26/docs/test-results.json), [../../.github/workflows/ci.yml](../../.github/workflows/ci.yml) |
 | **Packaging & automated CI release (`pack:release` / `release.yml`)** | Local `npm run pack:release` plus `v0.8.26` tag matrix build & publish in GitHub Actions | **Local tarball verification passed (`217` runtime / `414` source files); CI handles release distribution** | [../../.github/workflows/release.yml](../../.github/workflows/release.yml) |
 
-Each host run includes the offline suites. The [machine-readable report](../test-results.json) records the `0.3.0-rc.4` run. [Window budget tests](../../test/v080-issue36-window-fallback.mjs) cover both caps, request headers, session reopen and invalid physical budgets. [Long-task tests](../../test/v080-c-compact-v2-checkpoint.mjs) cover premature stops after empty summaries within budget. [Continuity tests](../../test/memory-engine.mjs) commit ten generations each for engineering and chat with fixed summaries. Live model scores below remain attributed to the versions tested.
+Each host run includes the offline suites. The [machine-readable report](https://github.com/NightFrost42/dsh-compaction-weave/blob/v0.8.26/docs/test-results.json) records the `0.3.0-rc.4` run. [Window budget tests](../../test/v080-issue36-window-fallback.mjs) cover both caps, request headers, session reopen and invalid physical budgets. [Long-task tests](../../test/v080-c-compact-v2-checkpoint.mjs) cover premature stops after empty summaries within budget. [Continuity tests](../../test/memory-engine.mjs) commit ten generations each for engineering and chat with fixed summaries. Live model scores below remain attributed to the versions tested.
 
 ---
 
-## 0.8.1 Dual-Regime 7/8-Arm Open Benchmarks (2026-12-05, agent-compaction-bench; GPT control re-run, DeepSeek control cross-batch)
+## Historical benchmarks (v0.8.1 and earlier; not the current version)
+
+> These scores come from old versions. This paid benchmark has not been re-run since `v0.8.1` (`b469113`), so please do not use it to judge the current version. Read the caveats in each section first, especially cross-batch timing, the extra cost on small windows, and the non-default `retainRatio=0.10` used for the large-window runs.
+
+The compaction pipeline of that time is shown in the [`v0.8.1` architecture diagram](../benchmarks/v0.8.1-full-small-window/charts-en/pipeline-overview-en.svg). Some mechanisms have changed since.
+
+### 0.8.1 Dual-Regime 7/8-Arm Open Benchmarks (2026-12-05, agent-compaction-bench; GPT control re-run, DeepSeek control cross-batch)
 
 Completed dual-regime evaluation on [**agent-compaction-bench**](https://github.com/NightFrost42/agent-compaction-bench) (MIT; spun out from this repo's early `benchmarks/` scaffold and independently maintained by the same author `NightFrost42`—full upstream dataset URLs, licenses, and reproduction commands are listed in [Open Reproducible Benchmark Harness & Upstream Dataset Provenance](#open-reproducible-benchmark-harness--upstream-dataset-provenance-agent-compaction-bench)) for **`v0.8.1` (release baseline `b469113`)** across **strict small-window stress (`full`, 7 arms)** and **100K long-horizon chained multi-task runs (`long-100k`, all 8 arms)**. **Full open-benchmark scores remain frozen at `v0.8.1` (`b469113`)**; later releases use offline regression and host tests without re-running full paid benchmarks. All reports enforce `--strict-window` and Metrics v2 common-denominator accounting (failed tasks scored as `0`, total USD includes every failed/retried attempt):
 
@@ -37,7 +60,7 @@ Completed dual-regime evaluation on [**agent-compaction-bench**](https://github.
 
 ---
 
-### A. Strict Small-Window Benchmark (`full-7arm-all-varai-v081-b469113-c24-b11b12rejudged-high`)
+#### A. Strict Small-Window Benchmark (`full-7arm-all-varai-v081-b469113-c24-b11b12rejudged-high`)
 
 - **Run metadata & independent verification**:
   - Generated at `2026-12-05T10:09:01.546Z` | Pre-report checks: **`[SELF-CHECK PASS]` (390 paired assertions)** | **`0` missing baseline tasks / `0` drift alerts**
@@ -49,7 +72,7 @@ Completed dual-regime evaluation on [**agent-compaction-bench**](https://github.
 | ![Capability Radar — GPT-6.1 Sol (high)](../benchmarks/v0.8.1-full-small-window/charts-en/capability-radar-gpt-6.1-sol.svg) | ![2D Pareto Scatter — GPT-6.1 Sol (high)](../benchmarks/v0.8.1-full-small-window/charts-en/pareto-scatter-gpt-6.1-sol.svg) |
 | ![Capability Radar — DeepSeek-V4.1-Flash (high)](../benchmarks/v0.8.1-full-small-window/charts-en/capability-radar-deepseek-v4.1-flash.svg) | ![2D Pareto Scatter — DeepSeek-V4.1-Flash (high)](../benchmarks/v0.8.1-full-small-window/charts-en/pareto-scatter-deepseek-v4.1-flash.svg) |
 
-#### GPT-6.1 Sol (`varai-test`, `high`) — All-Signal Leaderboard (12 suites, 110 tasks)
+##### GPT-6.1 Sol (`varai-test`, `high`) — All-Signal Leaderboard (12 suites, 110 tasks)
 
 | Rank | Arm | Pareto Role | Completed % | Pooled Acc % | Pooled Ret. % | Official-Only Ret. % | Macro RoM % | Weighted R (Cum.) | Mean Post Tok | Comp Wall | E2E (s) | Total Cost |
 |---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -61,9 +84,10 @@ Completed dual-regime evaluation on [**agent-compaction-bench**](https://github.
 | 6 | `sliding-window` `[Below Viability]` | — | 100.00% | 19.76% | 23.20% | 23.70% | 31.50% | **5.23×** (11.58×) | 3.8k | 13 ms | 30.8 s | \$2.54 |
 
 - **Head-to-Head vs `dsh-basic`**: Bench **`7W-5T-2L`** (Task **`47W-58T-5L`**), **ΔAcc `+34.64 pp`** (Official-Only **`+35.28 pp`**), ΔR **`+0.25×`**, ΔCache **`+3.30 pp`**, ΔComp **`-41.1 s`**, E2E **`-34.8 s (-33.2%)`**, Total Cost **`-20.8%`** (steps `+45.5%`).
+- **`v0.8.0` vs `dsh-basic` (from the same `v0.8.1` report)**: Bench `6W-5T-3L`, ΔAcc `+30.40 pp`, Total Cost `-15.1%`.
 - **vs same-run `v0.8.0`**: **`+4.98 pp`** retention, **`+0.23×`** compression ratio, **`-26.4%`** compaction wall, **`-6.4%`** total cost (`$13.84` vs `$14.78`).
 
-#### DeepSeek-V4.1-Flash (`varai-test`, `high`) — All-Signal Leaderboard (12 suites, 110 tasks)
+##### DeepSeek-V4.1-Flash (`varai-test`, `high`) — All-Signal Leaderboard (12 suites, 110 tasks)
 
 | Rank | Arm | Pareto Role | Completed % | Pooled Acc % | Pooled Ret. % | Official-Only Ret. % | Macro RoM % | Weighted R (Cum.) | Mean Post Tok | Comp Wall | E2E (s) | Total Cost |
 |---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -75,6 +99,7 @@ Completed dual-regime evaluation on [**agent-compaction-bench**](https://github.
 | 6 | `sliding-window` `[Below Viability]` | — | 100.00% | 19.22% | 23.93% | 24.37% | 26.94% | **10.52×** (23.26×) | 2.6k | 5 ms | 37.8 s | \$0.44 |
 
 - **Head-to-Head vs `dsh-basic`**: Bench **`8W-5T-1L`** (Official-Only **`8W-5T-0L`**, Task **`43W-55T-12L`**), **ΔAcc `+28.43 pp`** (Official-Only **`+29.21 pp`**), ΔComp `-31.9 s`, E2E `-35.7 s (-36.0%)` (note: comparisons involving un-rerun historical `v0.8.0` controls are cross-batch at concurrency `24` vs `64` and must not be credited directly to compaction), ΔCache `+3.39 pp`, Total Cost `+4.2%` (steps `+32.5%`, ΔR `-0.36×`).
+- **`v0.8.0` vs `dsh-basic` (from the same `v0.8.1` report)**: Bench `6W-6T-2L`, ΔAcc `+22.09 pp`, Total Cost `+13.0%`.
 - **vs `uncompressed` overhead (both models)**: GPT E2E `+67.2%` / Cost `+110.2%`; DeepSeek E2E `+102.9%` / Cost `+319.9%` (real small windows cannot fit uncompressed history).
 - **vs historical `v0.8.0` (cross-batch concurrency `24` vs `64`)**: `+7.89 pp` retention, `-29.1%` compaction wall, `-30.4%` E2E wall, `-9.7%` total cost (`$2.14` vs `$2.37`); wall-time rows reuse the un-rerun historical batch and must not be credited directly to compaction.
 
@@ -84,7 +109,7 @@ Completed dual-regime evaluation on [**agent-compaction-bench**](https://github.
 
 ---
 
-### B. 100K Long-Horizon Chained Multi-Task Benchmark (`long-100k-8arm-all-varai-v081-b469113-c24-b11b12rejudged-high`)
+#### B. 100K Long-Horizon Chained Multi-Task Benchmark (`long-100k-8arm-all-varai-v081-b469113-c24-b11b12rejudged-high`)
 
 - **Run metadata & independent verification**:
   - Generated at `2026-12-05T10:59:22.726Z` | Pre-report checks: **`[SELF-CHECK PASS]` (352 paired assertions)** | **`0` missing baseline tasks / `0` drift alerts**
@@ -96,7 +121,7 @@ Completed dual-regime evaluation on [**agent-compaction-bench**](https://github.
 | ![Engineering Trade-off Radar — 100K GPT-6.1 Sol (high)](../benchmarks/v0.8.1-long-100k/charts-en/engineering-radar-gpt-6.1-sol.svg) | ![2D Pareto Scatter — 100K GPT-6.1 Sol (high)](../benchmarks/v0.8.1-long-100k/charts-en/pareto-scatter-gpt-6.1-sol.svg) |
 | ![Engineering Trade-off Radar — 100K DeepSeek-V4.1-Flash (high)](../benchmarks/v0.8.1-long-100k/charts-en/engineering-radar-deepseek-v4.1-flash.svg) | ![2D Pareto Scatter — 100K DeepSeek-V4.1-Flash (high)](../benchmarks/v0.8.1-long-100k/charts-en/pareto-scatter-deepseek-v4.1-flash.svg) |
 
-#### GPT-6.1 Sol (`varai-test`, `high`) — 100K Leaderboard (12 suites, 70 chains, 0 failures on Weave v0.8.0 / v0.8.1)
+##### GPT-6.1 Sol (`varai-test`, `high`) — 100K Leaderboard (12 suites, 70 chains, 0 failures on Weave v0.8.0 / v0.8.1)
 
 | Rank | Arm | Pareto Role | Completed % | Pooled Acc % | Pooled Ret. % | Official-Only Ret. % | Macro RoM % | Weighted R (Cum.) | Mean Post Tok | Comp Wall | E2E (s / Δ%) | Total Cost |
 |---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -109,8 +134,9 @@ Completed dual-regime evaluation on [**agent-compaction-bench**](https://github.
 | 7 | `billion-context` `[Below Viability]` | — | 76.78% (19 failed) | 44.35% | 50.53% | 51.90% | 52.15% | 2.67× (5.56×) | 24.9k | N/A (inline) | 683.7 s (-0.4%) | \$32.87 |
 
 - **Head-to-Head vs `dsh-basic`**: Bench **`6W-1T-5L`** (Official-Only **`6W-0T-5L`**, Task **`32W-23T-15L`**), **ΔAcc `+19.75 pp`** (Official-Only **`+20.33 pp`**), ΔComp **`-13.9 s`**, E2E **`-69.3 s (-14.6%)`**; trade-offs: ΔR `-1.29×`, ΔCache `-0.56 pp`, Total Cost `+8.1%` (steps `+1.4%`).
+- **`v0.8.0` vs `dsh-basic` (from the same `v0.8.1` report)**: Bench `7W-1T-4L`, ΔAcc `+20.39 pp`, Total Cost `+13.8%`.
 
-#### DeepSeek-V4.1-Flash (`varai-test`, `high`) — 100K Leaderboard (12 suites, 70 chains, 0 failures on Weave v0.8.0 / v0.8.1)
+##### DeepSeek-V4.1-Flash (`varai-test`, `high`) — 100K Leaderboard (12 suites, 70 chains, 0 failures on Weave v0.8.0 / v0.8.1)
 
 | Rank | Arm | Pareto Role | Completed % | Pooled Acc % | Pooled Ret. % | Official-Only Ret. % | Macro RoM % | Weighted R (Cum.) | Mean Post Tok | Comp Wall | E2E (s / Δ%) | Total Cost |
 |---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -123,6 +149,7 @@ Completed dual-regime evaluation on [**agent-compaction-bench**](https://github.
 | 7 | `billion-context` `[Below Viability]` | — | 78.24% (19 failed) | 41.59% | 52.37% | 50.59% | 62.55% | 2.08× (5.03×) | 27.1k | N/A (inline) | 730.0 s (-5.0%) | \$4.53 |
 
 - **Head-to-Head vs `dsh-basic`**: Bench **`7W-2T-3L`** (Official-Only **`7W-1T-3L`**, Task **`39W-18T-13L`**), **ΔAcc `+24.60 pp`** (Official-Only **`+25.32 pp`**), ΔComp `-7.5 s`, E2E `-245.8 s (-46.0%)` (note: comparisons involving historical `v0.8.0` batches are cross-batch at concurrency `24` vs `64`; do not credit `-49.0%` E2E deltas directly to compaction), ΔCache `+3.96 pp`; trade-offs: ΔR `-1.88×`, Total Cost `+21.4%` (steps `+8.8%`).
+- **`v0.8.0` vs `dsh-basic` (from the same `v0.8.1` report)**: Bench `8W-1T-3L`, ΔAcc `+24.92 pp`, Total Cost `+18.7%`.
 
 > **100K Reliability & Version Trade-Off Disclosure**:
 > - `compaction-weave-v081` completed **140 / 140 chains (`retainRatio=0.10`, not default `0.16`, `0` failures, `0` drift alerts)** across both models—compared with `38` failures on `v0.7.1` and `38` `CONTEXT_LENGTH_EXCEEDED` failures on `billion-context`.
@@ -130,12 +157,12 @@ Completed dual-regime evaluation on [**agent-compaction-bench**](https://github.
 
 ---
 
-## Historical Release Comparison (0.8.0 / 0.7.1 / 0.7.0)
+### Historical Release Comparison (0.8.0 / 0.7.1 / 0.7.0)
 
 <details>
 <summary>Expand <code>0.8.0</code> Dual-Regime Benchmark & Test Baseline (2026-12-03 / 2026-12-04)</summary>
 
-### 0.8.0 Dual-Regime 7-Arm Dual-Model Open Benchmark Evaluation (2026-12-03, agent-compaction-bench)
+#### 0.8.0 Dual-Regime 7-Arm Dual-Model Open Benchmark Evaluation (2026-12-03, agent-compaction-bench)
 
 Completed full dual-regime dual-model evaluation on the standalone open-source harness [**agent-compaction-bench**](https://github.com/NightFrost42/agent-compaction-bench) across both **strict small-window stress (`full`)** and **100K long-horizon chained multi-task runs (`long-100k`)**. All reports run with `--strict-window` and Metrics v2 common-denominator accounting (failed tasks scored as `0`, incomplete baselines paired strictly to completed baseline `taskIds`, and total USD includes every failed/retried attempt):
 
@@ -143,7 +170,7 @@ Completed full dual-regime dual-model evaluation on the standalone open-source h
 
 ---
 
-### A. Strict Small-Window Benchmark (`full-7arm-v080-high`)
+#### A. Strict Small-Window Benchmark (`full-7arm-v080-high`)
 
 - **Run metadata & independent verification**:
   - Generated at `2026-12-02T23:58:45.383Z` | Pre-report checks: **`[SELF-CHECK PASS]` (328 paired assertions)**
@@ -156,7 +183,7 @@ Completed full dual-regime dual-model evaluation on the standalone open-source h
 | ![Capability Radar — GPT-6.1 Sol (high)](../benchmarks/v0.8.0-full-small-window/charts-en/capability-radar-gpt-6.1-sol.svg) | ![2D Pareto Scatter — GPT-6.1 Sol (high)](../benchmarks/v0.8.0-full-small-window/charts-en/pareto-scatter-gpt-6.1-sol.svg) |
 | ![Capability Radar — DeepSeek-V4.1-Flash (high)](../benchmarks/v0.8.0-full-small-window/charts-en/capability-radar-deepseek-v4.1-flash.svg) | ![2D Pareto Scatter — DeepSeek-V4.1-Flash (high)](../benchmarks/v0.8.0-full-small-window/charts-en/pareto-scatter-deepseek-v4.1-flash.svg) |
 
-#### GPT-6.1 Sol (`shep`, `high`) — All-Signal Leaderboard (14 suites, 110 tasks)
+##### GPT-6.1 Sol (`shep`, `high`) — All-Signal Leaderboard (14 suites, 110 tasks)
 
 | Rank | Arm | Pareto Role | Completed % | Pooled Acc % | Pooled Ret. % | Official-Only Ret. % | Macro RoM % | Weighted R (Cum.) | Mean Post Tok | Comp Wall | E2E (s) | Total Cost |
 |---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -169,7 +196,7 @@ Completed full dual-regime dual-model evaluation on the standalone open-source h
 - **Head-to-Head vs `dsh-basic`**: Bench **`8W-6T-0L`** (Task **`54W-51T-5L`**), **ΔAcc `+38.65 pp`** (Official-Only **`+39.37 pp`**), ΔComp **`-85.6 s`**, E2E **`-66.6 s (-22.3%)`**, ΔCache **`+5.41 pp`**, Total Cost **`-11.3%`** (trade-off: steps `+44.9%`, ΔR `-0.12×`).
 - **vs `v0.7.1`**: **`+11.21 pp`** retention, **`-53.8%`** compaction wall (**2.17× faster**), and **`-28.8%`** total spend.
 
-#### DeepSeek-V4.1-Flash (`direct`, `high`) — All-Signal Leaderboard (12 effective signal suites; `B05`/`B06` Floor reported separately)
+##### DeepSeek-V4.1-Flash (`direct`, `high`) — All-Signal Leaderboard (12 effective signal suites; `B05`/`B06` Floor reported separately)
 
 | Rank | Arm | Pareto Role | Completed % | Pooled Acc % | Pooled Ret. % | Official-Only Ret. % | Macro RoM % | Weighted R (Cum.) | Mean Post Tok | Comp Wall | E2E (s) | Total Cost |
 |---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -188,7 +215,7 @@ Completed full dual-regime dual-model evaluation on the standalone open-source h
 
 ---
 
-### B. 100K Long-Horizon Chained Multi-Task Benchmark (`long-100k-7arm-v080-high`)
+#### B. 100K Long-Horizon Chained Multi-Task Benchmark (`long-100k-7arm-v080-high`)
 
 - **Run metadata & independent verification**:
   - Generated at `2026-12-03T23:23:52.229Z` | Pre-report checks: **`[SELF-CHECK PASS]` (304 paired assertions)** | **0 missing baseline tasks**
@@ -201,7 +228,7 @@ Completed full dual-regime dual-model evaluation on the standalone open-source h
 | ![Engineering Trade-off Radar — 100K GPT-6.1 Sol (high)](../benchmarks/v0.8.0-long-100k/charts-en/engineering-radar-gpt-6.1-sol.svg) | ![2D Pareto Scatter — 100K GPT-6.1 Sol (high)](../benchmarks/v0.8.0-long-100k/charts-en/pareto-scatter-gpt-6.1-sol.svg) |
 | ![Engineering Trade-off Radar — 100K DeepSeek-V4.1-Flash (high)](../benchmarks/v0.8.0-long-100k/charts-en/engineering-radar-deepseek-v4.1-flash.svg) | ![2D Pareto Scatter — 100K DeepSeek-V4.1-Flash (high)](../benchmarks/v0.8.0-long-100k/charts-en/pareto-scatter-deepseek-v4.1-flash.svg) |
 
-#### GPT-6.1 Sol (`shep`, `high`) — 100K Leaderboard (12 suites, 70 chains, 0 failures across 5 arms)
+##### GPT-6.1 Sol (`shep`, `high`) — 100K Leaderboard (12 suites, 70 chains, 0 failures across 5 arms)
 
 | Rank | Arm | Pareto Role | Completed % | Pooled Acc % | Pooled Ret. % | Official-Only Ret. % | Macro RoM % | Weighted R (Cum.) | Mean Post Tok | Comp Wall | E2E (s / Δ%) | Total Cost |
 |---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -214,7 +241,7 @@ Completed full dual-regime dual-model evaluation on the standalone open-source h
 
 - **Head-to-Head vs `dsh-basic`**: Bench **`8W-1T-3L`** (Official-Only **`8W-0T-3L`**, Task **`38W-20T-12L`**), **ΔAcc `+21.66 pp`** (Official-Only **`+22.29 pp`**), ΔComp **`-66.7 s`**, E2E **`-66.4 s (-4.9%)`**; trade-off: ΔR `-1.62×`, ΔCache `-2.11 pp`, Total Cost `+20.9%` (steps `+5.0%`).
 
-#### DeepSeek-V4.1-Flash (`direct`, `high`) — 100K Leaderboard (12 suites, 70 chains; sole arm ≥ 70% on Official-Only)
+##### DeepSeek-V4.1-Flash (`direct`, `high`) — 100K Leaderboard (12 suites, 70 chains; sole arm ≥ 70% on Official-Only)
 
 | Rank | Arm | Pareto Role | Completed % | Pooled Acc % | Pooled Ret. % | Official-Only Ret. % | Macro RoM % | Weighted R (Cum.) | Mean Post Tok | Comp Wall | E2E (s / Δ%) | Total Cost |
 |---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -233,7 +260,7 @@ Completed full dual-regime dual-model evaluation on the standalone open-source h
 
 ---
 
-### C. `v080-jit-ab-gate` Targeted JIT Promotion A/B Gate (Supporting Evidence, HEAD `f299391`)
+#### C. `v080-jit-ab-gate` Targeted JIT Promotion A/B Gate (Supporting Evidence, HEAD `f299391`)
 
 Before promoting `sessionMemoryMode` from `'off'` to `'jit'`, a paired gate across `B03` (GPT, 5 tasks) and `B05` (DeepSeek, 3 tasks) ran under `--strict-window` and `high` reasoning (`16/16` completed, `0` blocked, `0` protocol errors, **`$3.1548`** spent):
 
@@ -244,7 +271,7 @@ Before promoting `sessionMemoryMode` from `'off'` to `'jit'`, a paired gate acro
 
 ---
 
-## 0.8.0 Engineering Test Baseline (2026-12-04)
+### 0.8.0 Engineering Test Baseline (2026-12-04)
 
 Under Windows / Node.js `v24.19.0` (covering final `v0.8.0` architecture, Issue `#36`, and documentation/chart sync):
 
@@ -259,7 +286,7 @@ Under Windows / Node.js `v24.19.0` (covering final `v0.8.0` architecture, Issue 
 <details>
 <summary>Expand <code>0.7.1 / 0.7.0</code> Full 4-Arm Benchmark Record (12 suites, 2026-12-01)</summary>
 
-### 0.7.1 Full 4-Arm Dual-Model Open Benchmark Evaluation (2026-12-01, agent-compaction-bench)
+#### 0.7.1 Full 4-Arm Dual-Model Open Benchmark Evaluation (2026-12-01, agent-compaction-bench)
 
 A full 4-arm dual-model benchmark (`compaction-weave v0.7.1` vs `dsh-basic` vs `billion-context 0.1.218` vs `uncompressed`) was completed on the standalone open-source harness [**agent-compaction-bench**](https://github.com/NightFrost42/agent-compaction-bench):
 
@@ -269,16 +296,16 @@ A full 4-arm dual-model benchmark (`compaction-weave v0.7.1` vs `dsh-basic` vs `
   - Global billing: **`5,240`** requests, **`\$33.0013` (`\$33.00`)** total (`gpt-6.1-sol`: `2,378` reqs / `39,925,612` input tok / `22,511,625` cached **`56.38%`** / `1,295,981` output tok / **`\$29.3664` (`\$29.37`)**; `deepseek-v4.1-flash`: `2,702` reqs / `53,980,917` input tok / `42,612,314` cached **`78.94%`** / `2,723,431` output tok / **`\$3.4672` (`\$3.47`)**);
   - Verbatim artifacts & repo: [Full Verbatim Report `../benchmarks/v0.7.1-full-4arm/report.md`](../benchmarks/v0.7.1-full-4arm/report.md) · [Sanitized Summary JSON `../benchmarks/v0.7.1-full-4arm/summary.json`](../benchmarks/v0.7.1-full-4arm/summary.json) · [agent-compaction-bench](https://github.com/NightFrost42/agent-compaction-bench).
 
-#### 1. Capability & 5D Engineering Trade-off Radar Charts
+##### 1. Capability & 5D Engineering Trade-off Radar Charts
 
 | Capability Profile (Capability Radar) | 5D Engineering Trade-offs (Engineering Radar) |
 | :---: | :---: |
 | ![Capability Radar — GPT-6.1 Sol (high)](../benchmarks/v0.7.1-full-4arm/charts-en/capability-radar-gpt-6.1-sol.svg) | ![Engineering Trade-off Radar — GPT-6.1 Sol (high)](../benchmarks/v0.7.1-full-4arm/charts-en/engineering-radar-gpt-6.1-sol.svg) |
 | ![Capability Radar — DeepSeek-V4.1-Flash (high)](../benchmarks/v0.7.1-full-4arm/charts-en/capability-radar-deepseek-v4.1-flash.svg) | ![Engineering Trade-off Radar — DeepSeek-V4.1-Flash (high)](../benchmarks/v0.7.1-full-4arm/charts-en/engineering-radar-deepseek-v4.1-flash.svg) |
 
-#### 2. Dual-Model Leaderboards (All-Signal & Official-Only)
+##### 2. Dual-Model Leaderboards (All-Signal & Official-Only)
 
-##### GPT-6.1 Sol (`high`)
+###### GPT-6.1 Sol (`high`)
 
 - **All-Signal (`10` effective non-Floor suites, excluding `P0` / `B05`)**:
 
@@ -296,7 +323,7 @@ A full 4-arm dual-model benchmark (`compaction-weave v0.7.1` vs `dsh-basic` vs `
 | 2 | `billion-context` | — | 100.00% | 66.53% | 94.85% | 93.05% | -4.89 pp | 2.41× | N/A (inline) | 349.8 s | +49.7% | \$8.78 | +109.6% | +9.8% |
 | 3 | `dsh-basic` | ★ Frontier (High Compression) | 98.33% | 66.25% | 94.45% | 97.77% | +0.29 pp | **3.20×** | 56646 ms | 268.5 s | +13.6% | **\$3.82** | -8.8% | +10.8% |
 
-##### DeepSeek-V4.1-Flash (`high`)
+###### DeepSeek-V4.1-Flash (`high`)
 
 - **All-Signal (`9` effective non-Floor suites, excluding `P0` / `B05`, `B06`)**:
 
@@ -314,7 +341,7 @@ A full 4-arm dual-model benchmark (`compaction-weave v0.7.1` vs `dsh-basic` vs `
 | 2 | `billion-context` | — | 100.00% | 70.28% | 105.42% | 114.77% | +3.81 pp | 2.12× | N/A (inline) | 132.4 s | +93.1% | \$1.07 | +269.0% | +15.5% |
 | 3 | `dsh-basic` | ★ Frontier (High Compression) | 93.33% | 61.67% | 92.50% | 103.27% | -4.02 pp | **3.97×** | 12002 ms | 77.4 s | +38.2% | **\$0.29** | -1.5% | +3.9% |
 
-### 3. Head-to-Head vs `dsh-basic` & Floor Rescues
+#### 3. Head-to-Head vs `dsh-basic` & Floor Rescues
 
 | Model (`high`) | Scope | Competitor | Suite W-T-L | Task W-T-L | `Δ Acc` | `Δ R` | `Δ Comp` | `Δ E2E` (s / %) | `Δ Cache` | Cost Δ / Steps Δ |
 |---|---|---|---:|---:|---:|---:|---|---|---|---|
@@ -339,7 +366,7 @@ A full 4-arm dual-model benchmark (`compaction-weave v0.7.1` vs `dsh-basic` vs `
 | DeepSeek-V4.1-Flash | `B06` | **`compaction-weave`** | **2/2 (2)** | **2** | **100.00%** | 1.60× | 41700 | +111.5% | +11.6% |
 | DeepSeek-V4.1-Flash | `B06` | `billion-context` | 2/2 (2) | 1 | 99.33% | 3.96× | N/A (inline) | +161.3% | +1.6% |
 
-### 4. Per-Suite Summary (`P0 + B01–B11`, All-Samples `Attempted %` / `R`)
+#### 4. Per-Suite Summary (`P0 + B01–B11`, All-Samples `Attempted %` / `R`)
 
 > See [`../benchmarks/v0.7.1-full-4arm/report.md`](../benchmarks/v0.7.1-full-4arm/report.md) for Triggered-Only splits, 2×2 flips, baseline fidelity, and full `CompSelf / R1 / R2-R6` cache telemetry.
 
@@ -358,7 +385,7 @@ A full 4-arm dual-model benchmark (`compaction-weave v0.7.1` vs `dsh-basic` vs `
 | `B10` tau2-bench | Official | 6 | 66.67% | 50.00% (`5/6`⚠️ `3.18×`) | **66.67%** (`2.73×`) | 66.67% (`1.62×`) | 66.67% | 66.67% (`2.79×`) | 66.67% (`2.47×`) | 66.67% (`1.55×`) |
 | `B11` BrowseComp-Plus | Official+Stress | 3 | 100.00% | 100.00% (`2.87×`) | 100.00% (`2.65×`) | 100.00% (`2.24×`) | 100.00% | 66.67% (`2.77×`) | **100.00%** (`2.68×`) | 100.00% (`1.74×`) |
 
-### 5. Full Anomaly, Drift & Audit-Retry Disclosure (`8` Warnings + `24` Info Notices)
+#### 5. Full Anomaly, Drift & Audit-Retry Disclosure (`8` Warnings + `24` Info Notices)
 
 - **3 Task Failures (all `dsh-basic`)**: DeepSeek `B05/wal-recovery-ordering` & `B05/session-window-debug` (`compaction still above threshold after 3 compaction attempts`); GPT `B10/airline:1_t2` (`summarization produced no text summary content`).
 - **5 Threshold Non-Trigger Drifts (`NO_TRIGGER_DRIFT`, all completed `acc=1/1`)**: `compaction-weave` `1` (DeepSeek `B07/cli__cli-278`, `peakWire=24260 vs thr=18000`); `billion-context` `4` (`B09` `50e1ac9_1` & `383cbac_1` on DeepSeek; `50e1ac9_1` & `530b157_1` on GPT).
@@ -366,7 +393,7 @@ A full 4-arm dual-model benchmark (`compaction-weave v0.7.1` vs `dsh-basic` vs `
 
 ---
 
-## 0.7.1 Offline Regression Validation & Bounded Live Dual-Model Results (2026-11-30)
+### 0.7.1 Offline Regression Validation & Bounded Live Dual-Model Results (2026-11-30)
 
 Under Windows / Node.js `v24.19.0`, `0.7.1` delivers batch `history_read({ seqs })` & throughput caps, read-only command deduplication in `microcompact`, trailing independent retry content blocks & `cR=0` adaptive compact mode, linear-time `postCompactReinjectExcludeGlobs` & per-workspace `postCompactReinjectWorkspaceOverrides`, guarded colloquial self-correction exemption, zero-LLM `NOTHING_TO_COMPACT`, `24 MiB` `ARCHIVE_PLANNING_BYTES` chunk pre-splitting & `32 MiB` pre-LLM guard, `/compact` telemetry receipts & allowlisted diagnostic JSON `measurements.telemetry`, Issue #34's 4 structural audit/attribution/entry fixes, Route-A structural audit guards + fail-closed Stage-B micro-verifier, parallel recall loop guard, `B05` `INCOMPLETE: max-tokens` effort/token mutation retry, and replay header-date protection; earlier bounded local gateway runs completed all three controlled experiments under the strict cap (**total spent `$2.7247` / `$3.00` limit**):
 
@@ -380,7 +407,7 @@ Under Windows / Node.js `v24.19.0`, `0.7.1` delivers batch `history_read({ seqs 
 
 ---
 
-## 0.7.0 Stable Release Validation & Bounded Phase 2 Experiment Decisions (2026-11-29, Historical Baseline)
+### 0.7.0 Stable Release Validation & Bounded Phase 2 Experiment Decisions (2026-11-29, Historical Baseline)
 
 Under Windows / Node.js `v24.19.0`, `0.7.0` delivers dispatch-level `ctx.llm.stream` billing accounting, in-memory `stage-trace` reason attribution, unified `coveredSeqs`-scoped `session-memory` invalidation, unified physical `[L#]` line coordinates with `history_read` line/pattern slicing (including GPT strict JSON Schema default compatibility), Tier-Test / Tier-Build previews, strict incremental `context_compact` guarding, 3 hot-savable Settings experience presets, and dynamic single-span checkpoint sizing (`DEFAULT_DYNAMIC_CHECKPOINT_ESTIMATE = true`):
 
@@ -395,13 +422,13 @@ Under Windows / Node.js `v24.19.0`, `0.7.0` delivers dispatch-level `ctx.llm.str
 
 ---
 
-## Open Reproducible Benchmark Harness & Upstream Dataset Provenance ([agent-compaction-bench](https://github.com/NightFrost42/agent-compaction-bench))
+### Open Reproducible Benchmark Harness & Upstream Dataset Provenance ([agent-compaction-bench](https://github.com/NightFrost42/agent-compaction-bench))
 
 To let community reviewers independently audit and reproduce Weave across long-horizon memory, multi-turn instruction following, multi-file engineering fixes, tool-heavy loops, conflict resolution, and prompt-injection defenses, the complete model-agnostic, subprocess-isolated benchmark harness (`P0 + B01–B14` adapters, `long-100k` chained track, full `summary.json` / interactive `report.html`, and SVG chart pipeline) was spun out from this repository's early `benchmarks/` scaffold and is open-sourced under the **MIT** license by the same author (`NightFrost42`) at [**https://github.com/NightFrost42/agent-compaction-bench**](https://github.com/NightFrost42/agent-compaction-bench) (the legacy local `benchmarks/` snapshot is excluded from release tarballs via `scripts/files.mjs`).
 
 > **Evaluation Status**: Dual-regime `v0.8.1` same-harness live evaluations (`15`-suite strict small-window `full` 7-arm + `12`-suite `long-100k` 8-arm) are complete and verified via `[SELF-CHECK PASS]`; see the top sections and [`../benchmarks/v0.8.1-full-small-window/report.md`](../benchmarks/v0.8.1-full-small-window/report.md) / [`../benchmarks/v0.8.1-long-100k/report.md`](../benchmarks/v0.8.1-long-100k/report.md) (historical `0.8.0` and `0.7.1` archives remain under `docs/benchmarks/`, and the author's zero-tuning pledge & blind-testing invitation appear at the top of this page).
 
-### 1. Authoritative Upstream Datasets & Licenses (`P0` + `B01–B14`)
+#### 1. Authoritative Upstream Datasets & Licenses (`P0` + `B01–B14`)
 
 - **Built-in synthetic calibrators**: `P0` and `B04` are self-contained protocol and codebase audit generators bundled inside `agent-compaction-bench`.
 - **Transparent `B02` stress-adaptation disclosure**: `B02` (`Complex-IF`) fetches upstream official prompts from HuggingFace and overlays long audit-log padding plus 4 programmatic formatting checks; to allow apples-to-apples comparison on unmodified upstream prompts, every leaderboard above separates **`Official-Only Ret. %`** (excluding `P0`, `B02`, and `B04`).
@@ -425,7 +452,7 @@ To let community reviewers independently audit and reproduce Weave across long-h
 | `B13` | **OpenAI MRCR** | Tier 1 (no Docker) | HuggingFace: [`openai/mrcr`](https://huggingface.co/datasets/openai/mrcr) (`2/4/8-needle` deterministic eval) | MIT | Multi-needle exact prefix & `SequenceMatcher` consistency (continuous) |
 | `B14` | **MemoryAgentBench** | Tier 1 (no Docker) | HuggingFace: [`ai-hyz/MemoryAgentBench`](https://huggingface.co/datasets/ai-hyz/MemoryAgentBench) | Apache-2.0 | Multi-turn Conflict Resolution & accurate retrieval (continuous) |
 
-### 2. Reproducible Sampling & **Metrics v2** Anti-Distortion Invariants
+#### 2. Reproducible Sampling & **Metrics v2** Anti-Distortion Invariants
 
 The standalone harness (`agent-compaction-bench/cli.mjs`, `lib/scheduler.mjs`, `lib/report.mjs`) prints exact sampling parameters and `taskIds` at the top of every JSON/Markdown report, with per-model concurrency scheduling, HTTP 429 backoff, and lock-protected billing telemetry (`billing-events.jsonl`):
 
@@ -459,7 +486,7 @@ node cli.mjs report --run-dir runs/<run-id> --lang en --out-dir ./my-report
 
 ---
 
-### Phase 2 Bounded Experiments & Default-Lock Summary (Honest Small-Sample Reporting)
+#### Phase 2 Bounded Experiments & Default-Lock Summary (Honest Small-Sample Reporting)
 
 - **Experiment 1 (Dynamic single-span checkpoint estimate — promoted to default `true`)**:
   - 80 offline trajectories: `baselineCacheSelected: 16/80` → `dynamicCacheSelected: 48/80` (rescuing all 32 `insufficient-saving` cases), `extraPaidFallbackCount: 0` (`0%`), `+368.03%` retained prefix tokens, and **`-5.21%` net billed tokens**.
@@ -471,7 +498,7 @@ node cli.mjs report --run-dir runs/<run-id> --lang en --out-dir ./my-report
 
 ---
 
-## 0.6.0 Historical Verification & Live Three-Way Comparison Baseline (Validated 2026-11-28; Live Capture 2026-11-25)
+### 0.6.0 Historical Verification & Live Three-Way Comparison Baseline (Validated 2026-11-28; Live Capture 2026-11-25)
 
 Under Windows / Node.js `v24.19.0`, `0.6.0` passed `289` release files / `91` modules `0`-cycle DAG, `104` suites / `1,605` offline checks, and `112` suites / `1,737` host integration checks on DSH `0.2.2-rc.1` / `0.2.2-rc.3`. Below is the unmodified `2026-11-25` live three-way gateway comparison baseline:
 
@@ -483,7 +510,7 @@ To measure real-world accuracy, compression, multi-cycle KV cache recovery, comp
 - **Live model routes**: **`Gemini 4 Neon`** (`group/gemini-4-neon`), **`GPT-6.1 Sol`** (`auto/gpt-6.1-sol` with per-branch sticky failover to `anyrouter/gpt-6.1-sol` on Codex-only HTTP 403 slots), and **`DeepSeek-V4.1-Flash`** (`deepseek/deepseek-flash`, fallback `auto/deepseek-v4.1-flash-1017`). All three systems received identical visible prompts, JSON schemas, and retry allowances.
 - **Metric definitions**: **Effective reduction** computes `(rawBaselineBeforeInput - afterFirstCompactionInput) / rawBaselineBeforeInput` against unmodified `weave-0.6.0` inputs; **wire reduction** computes `(observedBeforeInput - afterFirstCompactionInput) / observedBeforeInput` (negative values denote net token bloat). Both Magpie catalog USD and unified Normalized reference USD are reported. Full machine-readable evidence is recorded in [../benchmarks/v0.6.0-live-three-way.json](../benchmarks/v0.6.0-live-three-way.json).
 
-#### A. Standalone Single-Model Matrix (18 Branches = 3 Models × 3 Systems × 2 Workloads; 132 Checks/System)
+##### A. Standalone Single-Model Matrix (18 Branches = 3 Models × 3 Systems × 2 Workloads; 132 Checks/System)
 
 - `w1-engineering-spec`: Multi-turn evolving engineering spec and anti-trap check (`36` checks: `14` post-compaction recall + `5` trap defense + `3` JSONL manifest + `14` final recall).
 - `w2-repo-debug`: Eight ~23 KB source-file reads + crash log failure debugging (`8` checks: project rules, `failedCommandPid: 48210`, and middle-of-file constants `src/storage/sqlite-pool.js` / `busyTimeoutMs=4750` / `SQLITE_BUSY_SNAPSHOT_517`).
@@ -513,7 +540,7 @@ To measure real-world accuracy, compression, multi-cycle KV cache recovery, comp
 
 </details>
 
-#### B. Continuous 5-Compaction (`C1–C5`) × 6-Reply (`R1–R6`) KV Cache Recovery & Spend
+##### B. Continuous 5-Compaction (`C1–C5`) × 6-Reply (`R1–R6`) KV Cache Recovery & Spend
 
 Running 5 consecutive compactions followed by 6 replies per cycle (`6` long trajectories = `30` compactions + `180` follow-up replies) on `DeepSeek-V4.1-Flash` and `GPT-6.1 Sol`:
 
@@ -526,7 +553,7 @@ Running 5 consecutive compactions followed by 6 replies per cycle (`6` long traj
 | `GPT-6.1 Sol` / `dsh-basic` | 100/100 | `194,252 ms` / `596,156 ms` | `0, 39.28, 48.44, 49.98, 50.26%` | `98.61%–98.94%` | `97.99%–98.46%` | `69.86, 70.47, 64.96, 65.09, 64.96%` | `57.45%` | `$0.8315` / `$0.4158` |
 | `GPT-6.1 Sol` / `billion-context@ced22b1` | 100/100 | `260,591 ms` / **`926,991 ms`** | — | `20.97%–25.92%` | `97.16%–98.18%` | **`-38.42, -7.15, -7.89, -7.91, -8.67%`** | `49.27%` | **`$1.1885` / `$0.5943`** (**1.53×**) |
 
-#### C. Continuous 4-Generation Multi-Model Rotation (`Gemini 4 Neon → DeepSeek → GPT-6.1 Sol → DeepSeek`, 15 Switches, 186 Checks)
+##### C. Continuous 4-Generation Multi-Model Rotation (`Gemini 4 Neon → DeepSeek → GPT-6.1 Sol → DeepSeek`, 15 Switches, 186 Checks)
 
 | System | Compactions | Accuracy | Gen 1–4 Wire Reduction | Comp Wall / End-to-End Wall | Total HTTP Reqs (Comp Reqs) | Total Spend (Magpie / Norm USD) |
 | :--- | :---: | :---: | :--- | ---: | ---: | ---: |
@@ -538,7 +565,7 @@ Running 5 consecutive compactions followed by 6 replies per cycle (`6` long traj
 
 ---
 
-## Historical Verification Records (`0.3.2` and Earlier)
+### Historical Verification Records (`0.3.2` and Earlier)
 
 <details>
 <summary>Expand pre-0.6.0 multi-host compatibility matrices and historical experiment JSON archives</summary>

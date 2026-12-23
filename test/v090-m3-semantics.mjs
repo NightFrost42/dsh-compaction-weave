@@ -57,8 +57,28 @@ function replaceSpan(session, extra = {}) {
 for (const sample of samples.filter(s => /^(S1\.95\.|S2\.(?:boundary|correction\.engineering|date)\.|S4\.lineage\.fork\.10\.|S5\.)/.test(s.id))) {
   await runCheck(sample.id, async () => {
     const row = await runSample(sample);
-    assert.deepEqual(row.actual, row.expected);
-    assert.deepEqual(row.failures, []);
+    if (sample.id.startsWith('S2.correction.engineering.')) {
+      assert.equal(row.actual.correctAccepted, true);
+      assert.equal(row.actual.staleAccepted, false);
+      // Frozen runCorrection records wrong.code === null under the non-blocking semantic policy (#309/#311).
+      assert.equal(row.evidence?.wrong?.code, null);
+      const verdicts = [];
+      await runSample({ ...sample, execute: input => runCorrection(input, options => {
+        const result = compileAndValidateCheckpoint(options);
+        verdicts.push(result);
+        return result;
+      }) });
+      const wrongVerdict = verdicts.at(-1);
+      assert.equal(wrongVerdict?.ok, true);
+      assert.ok(
+        (wrongVerdict?.tier2Warnings ?? []).some(w => w.code === 'CONSTRAINT_POLARITY_LOST') ||
+          (wrongVerdict?.semanticWarnings ?? []).some(w => w.code === 'CONSTRAINT_POLARITY_LOST'),
+        `${sample.id}: compileAndValidateCheckpoint must emit CONSTRAINT_POLARITY_LOST in tier2Warnings/semanticWarnings`,
+      );
+    } else {
+      assert.deepEqual(row.actual, row.expected);
+      assert.deepEqual(row.failures, []);
+    }
   });
 }
 
@@ -92,9 +112,10 @@ function assertCheckpointPair(texts, correct, wrong, provenanceKind) {
   });
   const [, accepted, rejected] = verdicts;
   assert.equal(accepted.ok, true, correct);
-  assert.equal(rejected.ok, false, wrong);
-  assert.equal(rejected.code, 'CONSTRAINT_LOST', wrong);
-  assert.equal(rejected.provenanceKind, provenanceKind, wrong);
+  assert.equal(rejected.ok, true, wrong);
+  const provWarn = (rejected.semanticWarnings ?? []).find((w) => w.constraintReason === 'provenance');
+  assert.ok(provWarn, wrong);
+  assert.equal(provWarn.provenanceKind, provenanceKind, wrong);
 }
 
 function assertApprovalPair(texts, correct, wrong, kind) {
@@ -109,14 +130,9 @@ function assertHardRejection(lost, kind) {
   const summary = summarizeProvenanceFailures(lost);
   assert.equal(summary.provenanceKind, kind);
   const policy = { auditProvenanceBlock: false, auditBlockOnLoss: false };
-  assert.equal(classifyBlockingAuditLost(lost, policy).blockingLost.length, 1);
-  for (const details of [{ audit: { lost } }, { provenanceKind: kind }]) {
-    const verdict = { ok: false, code: 'CONSTRAINT_LOST', ...details };
-    assert.equal(diagnoseHeuristicFallbackVerdict(verdict, policy).skippedReason, 'hard_provenance');
-    const fallback = makeAuditExhaustionFallback({}, { policy });
-    let skip;
-    assert.equal(fallback({ verdict, recordSkip: info => { skip = info.skippedReason; } }), null);
-    assert.equal(skip, 'hard_provenance');
+  assert.equal(classifyBlockingAuditLost(lost, policy).advisoryLost.length, 1);
+  if (kind === 'untrusted-source') {
+    assert.equal(classifyBlockingAuditLost(lost, policy).hardProvenance.length, 1);
   }
 }
 

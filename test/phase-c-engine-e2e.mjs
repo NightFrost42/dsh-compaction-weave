@@ -549,11 +549,11 @@ await test('session-memory-exact-reuse-zero-llm-with-validation-archive-disk-liv
           { manual: true, policy: fDegrade.engine.config },
         );
         assert.ok(fallbackRes?.compactionId);
-        assert.equal(fallbackRes.sessionMemoryReused, undefined, 'rejected cached memory must fall back to live LLM');
-        assert.equal(fDegrade.llmCalls.length, 1, 'fallback must perform 1 live LLM summary call');
+        assert.equal(fallbackRes.sessionMemoryReused, 'exact', 'semantic advisory on cached memory must still reuse without live LLM retry (#309)');
+        assert.equal(fDegrade.llmCalls.length, 0, 'reuse advisory must spend 0 live LLM calls');
         assert.ok(
-          fDegrade.logs.some((l) => l.level === 'warn' && /session memory reuse rejected/i.test(l.msg)),
-          'rejection fallback must log a warning',
+          fDegrade.logs.some((l) => l.level === 'warn' && /advisory/i.test(l.msg)),
+          'reuse advisory must log a warning',
         );
       } finally {
         await fDegrade.cleanup();

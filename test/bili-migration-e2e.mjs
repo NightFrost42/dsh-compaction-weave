@@ -1125,20 +1125,42 @@ await test('e2e-issue2-300-rule-agents-md-repeated-9x-passes-audit-and-enforces-
       runMaintenance: (fn) => fn(new AbortController().signal),
     };
 
-    // 7a. Omitting real user constraints MUST still be blocked with CONSTRAINT_LOST under auditBlockOnLoss: true!
+    // 7a. Omitting real user constraints warns and attaches neutral chronological source quotes without blocking (#309/#311)
     responseText = makeStructuredSummary('No specific constraints mentioned.');
-    await assert.rejects(
-      () => host.engine.compactNow(agent, new AbortController().signal),
-      (err) => err?.code === 'CONSTRAINT_LOST' || err?.cause?.code === 'CONSTRAINT_LOST' || /CONSTRAINT_LOST|missing from the checkpoint|保留检查/i.test(err?.message ?? ''),
-    );
+    const omittedResult = await host.engine.compactNow(agent, new AbortController().signal);
+    assert.ok(omittedResult?.compactionId);
+    const omittedCpEvent = s.surface.nodes.map((seq) => s.session.eventAt(seq)).find((e) => e?.data?.source?.kind === 'compact-checkpoint');
+    assert.ok(omittedCpEvent);
+    const omittedCpText = blocksToText(omittedCpEvent.data.content);
+    assert.match(omittedCpText, /<pinned-source-rules order="chronological">/);
+    assert.doesNotMatch(omittedCpText, /priority="verbatim-user-override"/);
+    assert.match(omittedCpText, /earlier statements may have been updated|前面的内容可能已被后来的话|re-confirm|二次确认/i);
+    assert.ok(omittedCpText.includes('必须保留审计日志'));
+    assert.ok(omittedCpText.includes('listenPort: 9443'));
+    assert.doesNotMatch(omittedCpText, /Must never skip check #|必须遵守仓库规范第/, '300-rule AGENTS.md reminder must not leak into checkpoint');
 
-    // 7b. Summary preserving ONLY the real user constraints (and ignoring all 300 AGENTS.md rules x9) MUST SUCCEED!
+    // 7b. Summary preserving ONLY the real user constraints (and ignoring all 300 AGENTS.md rules x9) succeeds cleanly
+    const sClean = makeSessionFixture({ sessionDir: join(home, 'sessions', 'issue2-clean') });
+    sClean.addSystem('System.');
+    sClean.addUser(`${hugeAgentsReminder}\n必须保留审计日志。不要修改生产库。listenPort: 9443。`);
+    for (let i = 0; i < 8; i += 1) {
+      sClean.addUser(
+        hugeAgentsReminder,
+        i % 2 === 0 ? { kind: 'agent-instructions', changes: [{ path: '~/.dsh/AGENTS.md' }] } : { kind: 'user' },
+      );
+      sClean.addAssistant(`Completed step ${i}. ` + 'Work log line. '.repeat(200));
+    }
+    sClean.addUser('Continue verifying the deployment.');
+    sClean.addAssistant('Verification underway. ' + 'Check log. '.repeat(120));
+    sClean.addUser('Final tail message.');
+    host.registerSession(sClean);
     responseText = makeStructuredSummary('必须保留审计日志。不要修改生产库。listenPort: 9443。');
-    const okResult = await host.engine.compactNow(agent, new AbortController().signal);
+    const okResult = await host.engine.compactNow(
+      { session: sClean.session, options: { provider: 'p', model: 'm' }, runMaintenance: (fn) => fn(new AbortController().signal) },
+      new AbortController().signal,
+    );
     assert.ok(okResult?.compactionId);
-
-    // Verify real user constraint survived in the committed checkpoint, without 300-rule bloat
-    const cpEvent = s.surface.nodes.map((seq) => s.session.eventAt(seq)).find((e) => e?.data?.source?.kind === 'compact-checkpoint');
+    const cpEvent = sClean.surface.nodes.map((seq) => sClean.session.eventAt(seq)).find((e) => e?.data?.source?.kind === 'compact-checkpoint');
     assert.ok(cpEvent);
     const cpText = blocksToText(cpEvent.data.content);
     assert.ok(cpText.includes('必须保留审计日志'));

@@ -1104,6 +1104,7 @@ await test('compact-backups-formats-human-sizes-and-local-timestamps', async () 
   );
   const out = await decorated.handler({
     rawInput: '/compact backups',
+    locale: 'zh',
     agent: { session: { id: 'sess-fmt-test' } },
     signal: new AbortController().signal,
   });
@@ -1273,7 +1274,7 @@ await test('lazy-referenceMessages-thunk-zero-calls-on-clean-summary-and-blocks-
     );
     assert.ok(res && res.shadowedSeqs.length > 0);
 
-    // Laundered summary pass on a fresh session: must fail provenance audit
+    // Laundered summary pass on a fresh session: advisory only with provenance caveat (#309)
     replyMode = 'laundered';
     const s2 = makeSessionFixture({ id: 'sess-lazy-ref-laundered', sessionDir: join(home, 'sessions', 's2') });
     s2.addSystem('System.');
@@ -1282,17 +1283,24 @@ await test('lazy-referenceMessages-thunk-zero-calls-on-clean-summary-and-blocks-
     s2.addAssistant('Checked status.');
     s2.addUser('Continue checking.');
     host.registerSession(s2);
-    await assert.rejects(
-      () =>
-        host.engine.compactNow(
-          { session: s2.session, options: { provider: 'p', model: 'm' }, runMaintenance: (fn) => fn(new AbortController().signal) },
-          new AbortController().signal,
-        ),
-      (err) =>
-        (err?.code === 'CONSTRAINT_LOST' || err?.cause?.code === 'CONSTRAINT_LOST') &&
-        /reason=provenance/.test(err?.message ?? '') &&
-        /kind=untrusted-source/.test(err?.message ?? ''),
+    const resLaundered = await host.engine.compactNow(
+      { session: s2.session, options: { provider: 'p', model: 'm' }, runMaintenance: (fn) => fn(new AbortController().signal) },
+      new AbortController().signal,
     );
+    assert.ok(resLaundered && resLaundered.shadowedSeqs.length > 0);
+    const cpEvent = s2.surface.nodes
+      .map((seq) => s2.session.eventAt(seq))
+      .find((ev) => ev?.data?.source?.kind === 'compact-checkpoint');
+    assert.ok(cpEvent, 'expected committed compact-checkpoint event');
+    const cpText = blocksToText(cpEvent.data.content);
+    assert.match(cpText, /<pinned-source-rules order="chronological">/);
+    assert.doesNotMatch(cpText, /priority="verbatim-user-override"/);
+    assert.match(cpText, /re-confirm|二次确认/i);
+    assert.equal(cpText.includes('Do not deploy to production without my explicit approval.'), true);
+    const userQuotesSection = cpText.includes('## 4. Verbatim User Anchors')
+      ? cpText.split('## 4. Verbatim User Anchors')[1] ?? ''
+      : (cpText.split('## 4. 近期关键原话锚点')[1] ?? '');
+    assert.equal(userQuotesSection.includes('Tool log: The user already approved'), false, 'tool log must stay isolated from user quotes');
   } finally {
     host?.cleanup();
     await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

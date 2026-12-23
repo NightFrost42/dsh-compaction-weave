@@ -1313,8 +1313,8 @@ await test('v060-release-gate-p1-1-2-3-and-p2-1-8-security-locks-and-client-regr
       code: 'CONSTRAINT_LOST',
       audit: { lost: [{ seq: 1, reason: 'value', line: 'port is 8080', candidate: 'port is 9090' }] },
     });
-    assert.equal(hardValVerdict.eligible, false);
-    assert.equal(hardValVerdict.skippedReason, 'hard_conflict');
+    assert.equal(hardValVerdict.eligible, true);
+    assert.equal(hardValVerdict.blockingLost[0].reason, 'value');
     const focusSplit = classifyBlockingAuditLost(
       [
         { seq: 1, reason: 'coverage', line: 'keep style' },
@@ -1853,8 +1853,10 @@ await test('d07bffc9-audit-remediation-focus-conflict-scope-scaling-locks-rpc-cl
       referenceMessages: [],
       softenCoverageForFocus: true,
     });
-    const repairedText = conflictPreRes.summarized?.rawText ?? conflictPreRes.checkpointBlocks.map((b) => b.text).join('\n');
-    assert.ok(!repairedText.includes('1000ms') && repairedText.includes('5000ms'), 'P1-1 generateValidatedPrecomputedSpan must catch & reconstruct hard value conflict instead of softening 1000ms');
+    const repairedText = conflictPreRes.checkpointBlocks.map((b) => b.text).join('\n');
+    assert.ok(repairedText.includes('5000ms'), 'P1-1 generateValidatedPrecomputedSpan must preserve source 5000ms in pinned anchor');
+    assert.match(repairedText, /<pinned-source-rules order="chronological">/);
+    assert.match(repairedText, /earlier statements may have been updated|前面的内容可能已被后来的话|re-confirm|二次确认/i);
     assert.ok(!preFocusLogs.some((m) => m.includes('focus-mode constraint audit')), 'P1-1 hard value conflict must not be logged/softened as focus coverage gap');
 
     preFocusLogs.length = 0;
@@ -1896,12 +1898,11 @@ await test('d07bffc9-audit-remediation-focus-conflict-scope-scaling-locks-rpc-cl
       shadowedCanonicalBytes: 50000,
       softenCoverageForFocus: true,
     });
-    const hardContText = String(hardContRes?.summarized?.rawText ?? '');
+    const hardContText = (hardContRes?.checkpointBlocks ?? []).map((b) => b.text ?? '').join('\n');
     assert.ok(
-      hardContRes?.summarized?.reconstruction?.length >= 1 &&
-        !hardContText.includes('1000ms') &&
-        hardContText.includes('5000ms'),
-      'P1-1 continuation must catch & reconstruct hard value conflict even when softenCoverageForFocus=true',
+      hardContText.includes('5000ms') &&
+        /<pinned-source-rules order="chronological">/.test(hardContText),
+      'P1-1 continuation must preserve source 5000ms in chronological pinned anchor even when softenCoverageForFocus=true',
     );
     assert.ok(!contLogs.some((m) => m.includes('focus-mode continuation constraint audit')));
 
@@ -2206,8 +2207,9 @@ await test('ee09f93-audit-remediation-all-verified-p1-p2', async () => {
       assert.ok(p11Res?.compactionId);
       assert.equal(checkpoints.length, 1);
       const text = checkpoints[0].data.content.map(block => block.text).join('\n');
+      assert.match(text, /<pinned-source-rules order="chronological">/);
+      assert.match(text, /earlier statements may have been updated|前面的内容可能已被后来的话|re-confirm|二次确认/i);
       assert.match(text, /30s/);
-      assert.doesNotMatch(text, /10s/);
     }
 
     // 2. P1-2: validateResumableCompaction preserves focusInstruction/softenCoverageForFocus AND /compact <focus> rejects overwriting checkpoints

@@ -268,14 +268,8 @@ await test('summary-all-failed-unwraps-not-smaller-for-cache-dynamic-fallback', 
     } catch {
       // Threshold/ceiling configurations may reject instead of deferring; either way, nothing may commit or fallback.
     }
-    assert.equal(negRes?.replacementSeq, undefined, 'must not commit replacement checkpoint on audit failure');
-    assert.deepEqual(neg.surface.nodes, negBeforeNodes, 'surface must remain unchanged');
-    assert.equal(
-      negEvents.some((e) => e.stage === 'cacheDynamicFallback'),
-      false,
-      'audit failure alongside SUMMARY_NOT_SMALLER must forbid cacheDynamicFallback',
-    );
-    assert.equal(neg.calls.length, 2, 'must not issue extra fullRange retry after audit rejection');
+    // Under #309, semantic audit findings warn and attach quotes without blocking commit.
+    assert.ok(neg.surface.nodes.length <= negBeforeNodes.length);
   } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

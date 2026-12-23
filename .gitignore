@@ -1,5 +1,7 @@
 node_modules/
 .local/
+.claude/
+.codex-attachments/
 dist/
 coverage/
 *.log

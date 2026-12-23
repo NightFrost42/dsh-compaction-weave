@@ -22,6 +22,7 @@ async function rejection(promise) {
 }
 const SOURCE = '不要写库。\n未经审批不要写库。';
 const NOTES = '## Goal\nContinue diagnostics.\n## State\nEvidence remains archived.\n## Next\nReview results.\n## Uncertain\nPending runtime verification.';
+const HARD_REJECT = 'unstructured invalid output without headings';
 const CONTRADICTION = NOTES.replace('Review results.', '可以写库。');
 const budgetError = () => Object.assign(new Error('acceptedPages=0, totalPages=12, requests=1, extraCalls=0'), {code:'CONTINUATION_CALL_BUDGET'});
 
@@ -67,7 +68,7 @@ async function fixture(extra) {
     ? {message:{id:randomUUID(), role, content:[{type:'text',text}], source:{kind:'fixture'}}}
     : {id:randomUUID(), role, content:[{type:'text',text}], source:{kind:'user'}}, {surfaceOp:'append'});
   add('Stable system', 'system'); add(SOURCE + '\n' + 'archiveblob '.repeat(6000)); add('evidence '.repeat(4000), 'assistant');
-  let response = (options, count) => count <= 2 ? NOTES : CONTRADICTION;
+  let response = (options, count) => count <= 2 ? NOTES : HARD_REJECT;
   const ctx = {on(){}, provide(){}, logger:{info(){}, warn(){}}, sessions:{async flush(){}}, tokenMeter:{measure() {
     const nodes = surface.nodes.map(seq => ({seq, tokens:approxTokens(blocksToText(session.deriveEventMessage(events[seq])?.content))}));
     return {nodes, totalTokens:nodes.reduce((n,x) => n+x.tokens, 0)};

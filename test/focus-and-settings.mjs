@@ -400,6 +400,7 @@ await test('command-compact-executes-focus-with-heartbeat-and-preserves-empty-pa
   // compactNow throwing error decorates cleanly via diagnostic / failureExplanation
   compaction.failureForCommand = () => ({
     id: 'diag-focus-1',
+    code: 'CONSTRAINT_LOST',
     status: 'saved',
     attempts: 2,
     auditWriteFailures: 0,
@@ -411,12 +412,15 @@ await test('command-compact-executes-focus-with-heartbeat-and-preserves-empty-pa
   };
   const errRes = await cmd.handler({
     rawInput: '/compact keep rules',
+    locale: 'zh',
     agent,
     signal: new AbortController().signal,
     commandId: 'cmd-err-1',
   });
   assert.equal(errRes.kind, 'error');
-  assert.match(errRes.text, /聚焦压缩诊断说明/);
+  assert.match(errRes.text, /CONSTRAINT_LOST/);
+  assert.match(errRes.text, /摘要疑似遗漏或改写要求/);
+  assert.doesNotMatch(errRes.text, /Possible requirement gap/);
   assert.match(errRes.text, /diag-focus-1/);
 
   // Missing compactNow falls back to definition.handler

@@ -655,9 +655,9 @@ await test('issue26-p1-1-environment-scope-omission-tampering-and-merged-clauses
   });
   assert.ok(tamperCn.lost.some((l) => l.reason === 'scope'), `expected scope conflict, got ${JSON.stringify(tamperCn.lost)}`);
   assert.equal(
-    diagnoseHeuristicFallbackVerdict({ ok: false, code: 'CONSTRAINT_LOST', audit: tamperCn }).skippedReason,
-    'hard_conflict',
-    'unbacked scope tampering must classify as non-fallbackable hard_conflict',
+    diagnoseHeuristicFallbackVerdict({ ok: false, code: 'CONSTRAINT_LOST', audit: tamperCn }).eligible,
+    true,
+    'scope advisory is eligible for neutral pin fallback under #309',
   );
 
   // Negative 3: English staging -> production tampering -> reason='scope'

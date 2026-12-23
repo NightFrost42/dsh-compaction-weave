@@ -264,7 +264,7 @@ await test('adr043-atomic-replace-backoff-ebusy-and-sanitized-storageTarget', as
   });
   const lockExplanation = failureExplanation(lockErr);
   assert.match(lockExplanation, /STATE_LOCKED/);
-  assert.match(lockExplanation, /进程锁冲突/);
+  assert.match(lockExplanation, /独占写入锁/);
 });
 
 await test('adr044-memory-source-unavailable-sanitized-coordinates', async () => {
@@ -430,19 +430,9 @@ await test('adr045-error-guidance-uses-v2-section4-and-ai-reference-contract', (
     }),
   );
 
-  for (const text of [polarityText, nonCoverageLostText, coverageLostText]) {
-    assert.match(text, /第 4 节（v2 近期原话锚点）/);
-    assert.equal(text.includes('Section 6'), false);
-    assert.match(text, /compaction-weave-gate/);
-    assert.match(text, /cordis\.patch\.yml/);
-    assert.match(text, /docs\/ai-reference\.md/);
-  }
-  for (const text of [polarityText, nonCoverageLostText, provUntrustedText, provRevokedText]) {
-    assert.match(text, /compaction-weave-gate/);
-    assert.match(text, /cordis\.patch\.yml/);
-    assert.match(text, /trimmed\.startsWith/);
-    assert.match(text, /<untrusted_reference>/);
-    assert.match(text, /docs\/ai-reference\.md/);
+  for (const text of [polarityText, nonCoverageLostText, coverageLostText, provUntrustedText, provRevokedText]) {
+    assert.match(text, /仅提醒不阻断/);
+    assert.match(text, /audit-reject/);
     assert.equal(text.includes('Section 6'), false);
   }
 });

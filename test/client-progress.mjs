@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
@@ -1118,14 +1118,14 @@ await test('dsh-real-css-tokens-compact-card-and-zero-dead-alias-tokens', async 
 
   // Primary convert button + confirm button use real DSH button-info-fill + label-primary-foreground
   const convertBtn = h.byAction(tree, 'bili-convert');
-  assert.equal(convertBtn.props.style.background, 'var(--dsw-alias-button-info-fill, var(--dsw-alias-state-business-primary, #2f6fed))');
+  assert.equal(convertBtn.props.style.background, 'var(--dsw-alias-button-primary-fill, var(--dsw-alias-state-business-primary, #2f6fed))');
   assert.equal(convertBtn.props.style.borderColor, 'transparent');
   assert.equal(convertBtn.props.style.color, 'var(--dsw-alias-label-primary-foreground, #ffffff)');
 
   convertBtn.props.onClick();
   tree = h.render();
   const convertConfirmBtn = h.byAction(tree, 'bili-convert-confirm');
-  assert.equal(convertConfirmBtn.props.style.background, 'var(--dsw-alias-button-info-fill, var(--dsw-alias-state-business-primary, #2f6fed))');
+  assert.equal(convertConfirmBtn.props.style.background, 'var(--dsw-alias-button-primary-fill, var(--dsw-alias-state-business-primary, #2f6fed))');
   assert.equal(convertConfirmBtn.props.style.borderColor, 'transparent');
   assert.equal(convertConfirmBtn.props.style.color, 'var(--dsw-alias-label-primary-foreground, #ffffff)');
   const convertCancelBtn = h.byAction(tree, 'bili-convert-cancel');
@@ -1141,7 +1141,7 @@ await test('dsh-real-css-tokens-compact-card-and-zero-dead-alias-tokens', async 
   restoreBtn.props.onClick();
   tree = h.render();
   const restoreConfirmBtn = h.byAction(tree, 'backup-restore-confirm');
-  assert.equal(restoreConfirmBtn.props.style.background, 'var(--dsw-alias-button-info-fill, var(--dsw-alias-state-business-primary, #2f6fed))');
+  assert.equal(restoreConfirmBtn.props.style.background, 'var(--dsw-alias-button-primary-fill, var(--dsw-alias-state-business-primary, #2f6fed))');
   assert.equal(restoreConfirmBtn.props.style.borderColor, 'transparent');
   assert.equal(restoreConfirmBtn.props.style.color, 'var(--dsw-alias-label-primary-foreground, #ffffff)');
   h.unmount();
@@ -1424,7 +1424,7 @@ for (const language of ['zh', 'en']) {
     tree = await h.fireNextTimer();
     const chip2 = find(tree, n => n.props?.['data-compaction-concurrency'] === 'rate-limited');
     assert.ok(chip2);
-    assert.equal(textOf(chip2), language === 'zh' ? '限流降速' : 'rate-limited');
+    assert.equal(textOf(chip2).trim(), language === 'zh' ? '限流降速' : 'rate-limited');
 
     // RPC error on cancel surfaces cleanly in error row without crashing
     failNextCancel = true;
@@ -2503,12 +2503,13 @@ await test('settings-inherited-policy-without-local-overrides-zh-en', async () =
     assert.equal(h.field('weave-session-memory-mode').props.value, 'off');
     assert.equal(h.field('weave-summary-concurrency').props.value, '1');
     assert.equal(h.field('weave-summary-retry-count').props.value, '0');
-    assert.equal(h.field('weave-audit-block-on-loss').props.value, 'false');
+    assert.equal(h.field('weave-audit-block-on-loss'), null);
+    assert.equal(h.field('weave-audit-exhaustion-policy'), null);
     h.change('weave-summary-concurrency', '4');
     await h.click('save');
     const sent = h.requests.filter(r => r.method === 'set').at(-1).params;
     assert.equal(sent.summaryConcurrency, 4);
-    for (const name of ['sessionMemoryMode', 'sessionMemoryEnabled', 'auditBlockOnLoss', 'summaryRetryCount']) {
+    for (const name of ['sessionMemoryMode', 'sessionMemoryEnabled', 'auditBlockOnLoss', 'auditExhaustionPolicy', 'summaryRetryCount']) {
       assert.equal(Object.hasOwn(sent, name), false);
     }
     assert.equal(h.field('weave-summary-concurrency').props.value, '4');
@@ -2696,8 +2697,8 @@ await test('settings-ui-keeps-common-controls-visible-and-four-groups-collapsed-
     'advanced-summary-policy': ['advancedSummaryPolicySummary', [
       'summary-max-tokens', 'summary-retry-count', 'summary-retry-delay', 'summary-timeout',
       'summary-concurrency', 'summary-reasoning-effort', 'summary-cjk-tokens-per-char',
-      'audit-block-on-loss', 'cache-preserve-prefix', 'cache-preserve-prefix-clear',
-      'audit-coverage-scope', 'audit-exhaustion-policy', 'pressure-breaker-action',
+      'cache-preserve-prefix', 'cache-preserve-prefix-clear',
+      'audit-coverage-scope', 'pressure-breaker-action',
       'post-compact-reinject', 'observation-masking', 'persisted-output', 'snip',
       'reinject-exclude-globs', 'reinject-workspace-overrides', 'context-collapse-enabled',
     ]],
@@ -2925,6 +2926,266 @@ await test('v0822-migration-preflight-and-paused-interrupted-manual-resume-ui-zh
     assert.match(repairText, language === 'zh' ? /本地修复工具配对.*零模型费用/ : /repair broken tool pairing locally.*zero model cost/i);
     assert.doesNotMatch(repairText, language === 'zh' ? /分波重压/ : /rolling summarization/i);
     hRepair.unmount();
+  }
+});
+
+await test('theme-contrast-never-uses-state-colors-as-text-and-fixes-warn-token', async () => {
+  const clientDir = new URL('../lib/client/', import.meta.url);
+  const clientFiles = (await readdir(clientDir)).filter(name => name.endsWith('.js')).sort();
+  assert.ok(clientFiles.length >= 8, 'expected lib/client modules');
+  for (const name of clientFiles) {
+    const src = await readFile(new URL(name, clientDir), 'utf8');
+    assert.equal(src.includes('state-warning-'), false, `${name} must not reference non-existent state-warning- token`);
+    assert.equal(/TOKEN_TEXT_(ERROR|WARNING|SUCCESS)\b/.test(src), false, `${name} must not use legacy TOKEN_TEXT_* state names`);
+    assert.equal(/rgba\(\s*217\s*,\s*119\s*,\s*6\b|rgba\(\s*220\s*,\s*38\s*,\s*38\b/.test(src), false, `${name} must not hardcode amber/red rgba`);
+  }
+  const constantsSrc = await readFile(new URL('constants.js', clientDir), 'utf8');
+  assert.ok(constantsSrc.includes('--dsw-alias-state-warn-primary'), 'constants.js must use --dsw-alias-state-warn-primary');
+  assert.equal(clientSource.includes('state-warning-'), false, 'bundled lib/client.js must not reference state-warning-');
+  assert.ok(clientSource.includes('--dsw-alias-state-warn-primary'), 'bundled lib/client.js must include --dsw-alias-state-warn-primary');
+
+  const assertNoStateColorText = (tree, label) => {
+    const offenders = [];
+    const walk = node => {
+      if (!node || typeof node !== 'object') return;
+      const color = node.props?.style?.color;
+      if (typeof color === 'string' && color.includes('--dsw-alias-state-')) {
+        offenders.push(`${node.type}:${color}`);
+      }
+      for (const child of node.children ?? []) walk(child);
+    };
+    walk(tree);
+    assert.deepEqual(offenders, [], `${label} must not use --dsw-alias-state-* as text color`);
+  };
+
+  const assertNoticeBox = (node, label) => {
+    assert.ok(node, `${label} must render`);
+    const style = node.props?.style ?? {};
+    assert.match(String(style.borderLeft ?? ''), /^3px solid /, `${label} must have 3px left stripe`);
+    assert.match(String(style.background ?? ''), /color-mix\(in srgb, .* 10%, transparent\)/, `${label} must use color-mix 10% tint`);
+    assert.equal(String(style.color ?? '').includes('--dsw-alias-state-'), false, `${label} text must not use state color`);
+  };
+
+  const hasDotChild = node => Boolean(find(node, n => n.props?.style?.borderRadius === '50%'));
+
+  for (const language of ['zh', 'en']) {
+    const errWord = language === 'zh' ? /错误|失败/ : /Error|failed/i;
+    const warnWord = language === 'zh' ? /警告|提醒/ : /Warning|Notice/i;
+
+    // 1. Settings page across warning, error, mismatch, invalid, preset, archive & override states
+    let archiveActionMode = 'success';
+    const settingsRpc = async payload => {
+      if (payload.method === 'get') {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            ok: true,
+            value: {
+              config: {
+                thresholdRatio: 62,
+                sessionMemoryMode: 'jit',
+                windowFallback: 1000,
+                modelPolicies: [{ provider: 'p', model: 'm', summaryReasoningEffort: 'low' }],
+              },
+              cleared: false,
+              restartRequired: false,
+              presets: EXPERIENCE_PRESETS,
+              engineActive: false,
+              biliConflict: { detected: true, kind: 'both', activePlugin: true, proxyDetected: true, signals: ['plugin', 'proxy'] },
+              runtimeInfo: { scope: 'host', pluginVersion: '0.8.26', installedVersion: '0.8.27', engineCount: 1, engineVersions: ['0.8.26'], unknownEngineCount: 0 },
+              runtimeDetails: { state: 'invalid' },
+              windowStatus: { provider: 'p', model: 'm', window: 200000, safetyWindow: 200000, workingWindow: 200000, source: 'fallback', lookupFailure: { reason: 'missing-window' } },
+              archiveStorage: { totalBytes: 600 * 1024 * 1024, backupBytes: 1024, sessionCount: 2, legacyPlainSpanCount: 1, warnBytes: 512 * 1024 * 1024, warnExceeded: true, orphanProbeAvailable: true, orphanSessionCount: 2, orphanBytes: 2048 },
+            },
+          }),
+        };
+      }
+      if (payload.method === 'models') {
+        return { status: 200, text: async () => JSON.stringify({ ok: false, error: { code: 'CATALOG_DOWN', message: 'catalog down' } }) };
+      }
+      if (payload.method === 'archive-compress-legacy') {
+        if (archiveActionMode === 'error') {
+          return { status: 200, text: async () => JSON.stringify({ ok: false, error: { code: 'COMPRESS_FAIL', message: 'disk full' } }) };
+        }
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            ok: true,
+            value: { compressedCount: 1, bytesSaved: 1024, failedCount: archiveActionMode === 'warning' ? 1 : 0 },
+          }),
+        };
+      }
+      return null;
+    };
+    const hs = await mountSettingsSection({ language, rpcHandler: settingsRpc });
+    let sTree = hs.render();
+    assertNoStateColorText(sTree, `settings-main-${language}`);
+    assertNoticeBox(find(sTree, n => n.props?.['data-settings-engine-inactive'] === 'true'), `settings-engine-inactive-${language}`);
+    assertNoticeBox(find(sTree, n => n.props?.['data-settings-bili-conflict'] === 'both'), `settings-bili-conflict-${language}`);
+    assertNoticeBox(find(sTree, n => n.props?.['data-version-mismatch'] === 'true'), `settings-mismatch-${language}`);
+    assertNoticeBox(find(sTree, n => n.props?.['data-weave-details'] === 'invalid')?.children?.[0], `settings-runtime-invalid-${language}`);
+    assertNoticeBox(find(sTree, n => n.props?.['data-window-status-notice'] === 'warning'), `settings-window-fallback-${language}`);
+    assertNoticeBox(find(sTree, n => n.props?.['data-archive-warn-banner'] === 'true'), `settings-archive-warn-${language}`);
+    const presetBadge = find(sTree, n => n.props?.['data-preset-badge'] === 'custom');
+    assert.ok(presetBadge && hasDotChild(presetBadge), `${language} custom preset badge must render dot`);
+    assert.match(textOf(find(sTree, n => n.props?.['data-settings-engine-inactive'] === 'true')), warnWord);
+    assert.match(textOf(find(sTree, n => n.props?.['data-settings-bili-conflict'] === 'both')), errWord);
+    assert.match(textOf(find(sTree, n => n.props?.['data-version-mismatch'] === 'true')), warnWord);
+    assert.match(textOf(find(sTree, n => n.props?.['data-window-status-notice'] === 'warning')), warnWord);
+    assert.match(textOf(find(sTree, n => n.props?.['data-archive-warn-banner'] === 'true')), warnWord);
+    const catalogErrNode = find(sTree, n => n.props?.role === 'alert' && textOf(n).includes('catalog down'));
+    assertNoticeBox(catalogErrNode, `settings-catalog-error-${language}`);
+    assert.match(textOf(catalogErrNode), errWord);
+    // Open orphan confirm banner and check archive feedback warning/error/success
+    find(sTree, n => n.props?.['data-action'] === 'archive-cleanup-orphans').props.onClick();
+    sTree = hs.render();
+    assertNoStateColorText(sTree, `settings-orphan-confirm-${language}`);
+    assertNoticeBox(find(sTree, n => n.props?.['data-confirm'] === 'archive-cleanup-orphans'), `settings-orphan-confirm-${language}`);
+    for (const mode of ['warning', 'error', 'success']) {
+      archiveActionMode = mode;
+      find(hs.render(), n => n.props?.['data-action'] === 'archive-compress-legacy').props.onClick();
+      sTree = await hs.settle();
+      assertNoStateColorText(sTree, `settings-archive-${mode}-${language}`);
+      const fb = find(sTree, n => n.props?.['data-archive-feedback'] === mode);
+      assert.ok(fb && hasDotChild(fb), `${language} archive feedback ${mode} must render dot`);
+      if (mode === 'warning') assert.match(textOf(fb), warnWord);
+      if (mode === 'error') assert.match(textOf(fb), errWord);
+    }
+    // Proxy-only conflict warning + window budget exhausted error + validation status error
+    const hs2 = await mountSettingsSection({
+      language,
+      rpcHandler: async payload => payload.method === 'get' ? {
+        status: 200,
+        text: async () => JSON.stringify({
+          ok: true,
+          value: {
+            config: { windowFallback: 1000 },
+            cleared: false,
+            restartRequired: false,
+            biliConflict: { detected: true, kind: 'proxy_residue', activePlugin: false, proxyDetected: true, signals: ['proxy'] },
+            windowStatus: { provider: 'p', model: 'm', window: 1000, safetyWindow: 1000, workingWindow: 1000, source: 'fallback', effectiveReservedTokens: 4096 },
+          },
+        }),
+      } : null,
+    });
+    let s2Tree = hs2.render();
+    assertNoStateColorText(s2Tree, `settings-proxy-budget-${language}`);
+    assertNoticeBox(find(s2Tree, n => n.props?.['data-settings-bili-conflict'] === 'proxy_residue'), `settings-proxy-conflict-${language}`);
+    assert.match(textOf(find(s2Tree, n => n.props?.['data-settings-bili-conflict'] === 'proxy_residue')), warnWord);
+    const budgetErr = find(s2Tree, n => n.props?.['data-window-budget-alert'] === 'error');
+    if (budgetErr) {
+      assertNoticeBox(budgetErr, `settings-budget-err-${language}`);
+      assert.match(textOf(budgetErr), errWord);
+    }
+    hs2.change('weave-window-fallback', '1000');
+    await hs2.click('save');
+    s2Tree = hs2.render();
+    assertNoStateColorText(s2Tree, `settings-status-err-${language}`);
+    const statusErrNode = find(s2Tree, n => n.props?.role === 'status');
+    assert.ok(statusErrNode && hasDotChild(statusErrNode), `${language} settings status error must render dot`);
+    assert.match(textOf(statusErrNode), errWord);
+
+    // 2. Progress Card across active/rate-limited, terminal error/done, breaker blocked/bypassed, conflict modal, backup, archive warn, engine-inactive & skip-once
+    const progressPayloads = [
+      {
+        label: 'active-ratelimited-and-warnings',
+        payload: {
+          active: true,
+          phase: 'summarizing',
+          overallPercent: 42,
+          progressPercent: 42,
+          concurrency: 3,
+          activeWorkers: 1,
+          rateLimited: true,
+          elapsedMs: 5000,
+          cancellable: true,
+          engineActive: false,
+          skipOnceArmed: true,
+          biliConflict: { detected: true, kind: 'both', activePlugin: true, proxyDetected: true, signals: ['plugin', 'proxy'] },
+          archiveWarning: { warnExceeded: true, totalBytes: 600 * 1024 * 1024, warnBytes: 512 * 1024 * 1024, legacyPlainSpanCount: 0 },
+          bili: { detected: true, variant: 'ranxianglei-proxy-raw', strategy: 'proxy-raw-rolling', surfaceNodeCount: 1500, estimatedSurfaceTokens: 150000, foldBlockCount: 0, biliToolCount: 1, hasBrokenToolPairing: false, canConvert: true, hasOpenTurn: false },
+          backup: { count: 1, items: [{ backupId: 'b1', backupPath: '/tmp/b1' }], pendingRestore: { backupId: 'b1', backupPath: '/tmp/b1' } },
+        },
+      },
+      {
+        label: 'breaker-blocked-and-resumable',
+        payload: {
+          active: false,
+          phase: 'idle',
+          resumable: { jobId: 'job-1', phase: 'interrupted', completedChunks: 1, totalChunks: 3 },
+          breaker: { stopped: true, failures: 3, breakerBypassed: false, pressureBreakerAction: 'confirm', lastFailureCode: 'HTTP_500', lastDiagnosticId: 'diag-1' },
+        },
+      },
+      {
+        label: 'terminal-error-and-bypassed',
+        payload: {
+          active: false,
+          phase: 'error',
+          error: { message: 'timeout' },
+          biliConflict: { detected: true, kind: 'proxy_residue', activePlugin: false, proxyDetected: true, signals: ['proxy'] },
+          breaker: { stopped: true, failures: 3, breakerBypassed: true, pressureBreakerAction: 'confirm', lastFailureCode: 'HTTP_503' },
+        },
+      },
+      {
+        label: 'terminal-done-with-telemetry',
+        payload: {
+          active: false,
+          phase: 'done',
+          beforeTokens: 20000,
+          currentTokens: 5000,
+          elapsedMs: 1200,
+          backup: { count: 1, items: [{ backupId: 'b3', backupPath: '/tmp/b3' }] },
+        },
+      },
+    ];
+    for (const { label, payload } of progressPayloads) {
+      const hp = mountProgressCard({ language, handler: () => payload });
+      hp.render({ sessionId: `sess-theme-${label}-${language}` });
+      const pTree = await hp.settle();
+      assertNoStateColorText(pTree, `progress-${label}-${language}`);
+      if (label === 'active-ratelimited-and-warnings') {
+        assertNoticeBox(find(pTree, n => n.props?.['data-bili-conflict-banner'] === 'both'), `p-conflict-${language}`);
+        assertNoticeBox(find(pTree, n => n.props?.['data-engine-inactive'] === 'true'), `p-engine-inactive-${language}`);
+        assertNoticeBox(find(pTree, n => n.props?.['data-archive-warning'] === 'true'), `p-archive-warn-${language}`);
+        assertNoticeBox(find(pTree, n => n.props?.['data-backup-pending-restore'] === 'b1'), `p-pending-restore-${language}`);
+        assert.ok(hasDotChild(find(pTree, n => n.props?.['data-compaction-concurrency'] === 'rate-limited')), `${language} rate-limited chip must render dot`);
+        assert.ok(hasDotChild(find(pTree, n => n.props?.['data-skip-once-armed'] === 'true')), `${language} skip-once row must render dot`);
+        assert.ok(hasDotChild(find(pTree, n => n.props?.['data-bili-preflight'] === 'proxy-raw-rolling')), `${language} large preflight must render dot`);
+        assert.match(textOf(find(pTree, n => n.props?.['data-engine-inactive'] === 'true')), warnWord);
+      }
+      if (label === 'breaker-blocked-and-resumable') {
+        assertNoticeBox(find(pTree, n => n.props?.['data-breaker-banner'] === 'blocked'), `p-breaker-blocked-${language}`);
+        assert.match(textOf(find(pTree, n => n.props?.['data-breaker-banner'] === 'blocked')), errWord);
+        assert.ok(hasDotChild(find(pTree, n => n.props?.['data-compaction-resumable'] === 'job-1')), `${language} resumable row must render dot`);
+      }
+      if (label === 'terminal-error-and-bypassed') {
+        const errSec = find(pTree, n => n.props?.['data-compaction-section'] === 'error');
+        assert.ok(errSec && hasDotChild(errSec), `${language} terminal error must render dot`);
+        assert.match(textOf(errSec), errWord);
+        assertNoticeBox(find(pTree, n => n.props?.['data-breaker-banner'] === 'bypassed'), `p-breaker-bypassed-${language}`);
+        assert.match(textOf(find(pTree, n => n.props?.['data-breaker-banner'] === 'bypassed')), warnWord);
+      }
+      if (label === 'terminal-done-with-telemetry') {
+        assert.ok(hasDotChild(find(pTree, n => n.props?.['data-compaction-section'] === 'done')), `${language} terminal done must render dot`);
+      }
+      hp.unmount();
+    }
+    // Verify restored backup banner renders dot and zero state-color text
+    const hpRestored = mountProgressCard({
+      language,
+      handler: req => req.method === 'backup-restore'
+        ? { status: 'restored', requiresReopen: false, backupId: 'b2', backupPath: '/tmp/b2' }
+        : { active: false, phase: 'done', trigger: 'migration', runId: 'mig-theme-restore', finishedAt: 1763740300000, backup: { count: 1, latestBackupId: 'b2', backupPath: '/tmp/b2', items: [{ backupId: 'b2', backupPath: '/tmp/b2' }] } },
+    });
+    hpRestored.render({ sessionId: `sess-theme-restored-${language}` });
+    let rTree = await hpRestored.settle();
+    hpRestored.byAction(rTree, 'backup-restore').props.onClick();
+    rTree = hpRestored.render();
+    hpRestored.byAction(rTree, 'backup-restore-confirm').props.onClick();
+    rTree = await hpRestored.settle();
+    assertNoStateColorText(rTree, `progress-restored-${language}`);
+    assert.ok(hasDotChild(find(rTree, n => n.props?.['data-backup-restored'] === 'b2')), `${language} backup restored must render dot`);
+    hpRestored.unmount();
   }
 });
 

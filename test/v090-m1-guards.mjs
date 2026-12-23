@@ -74,7 +74,7 @@ await runCheck('current range conflict preserves the frozen range', () => {
   const code = 'CONTINUATION_PENDING_RANGE';
   assert.deepEqual(resolvePendingStatusState({ loaded: true, errorCode: code }),
     { verificationState: 'range_conflict', sourceChanged: false, lastErrorCode: code });
-  assert.match(failureExplanation({ code }), /原范围仍有效.*先执行 \/compact .*确认放弃/);
+  assert.match(failureExplanation({ code }), /冲突.*\/compact.*\/compact discard/);
   const valid = { version: 1, id: 'valid', seqs: [0], sourceSha256: 'a'.repeat(64) };
   for (const damage of [{ budgetTokens: 0 }, { progressKey: 'bad' }, { seqs: [1, -1] }]) {
     assert.throws(() => assertPendingStructure({ ...valid, ...damage }), { code: 'CONTINUATION_PENDING_INVALID' });
@@ -545,7 +545,7 @@ await runCheck('threshold minus one is an inclusive arithmetic limit', () => {
     committedChunks: 2, topRetainedContributor: { category: 'tool-result', seq: 5, tokens: 80, text: 'secret' } };
   for (const retainedTokens of [99, 100]) {
     const explanation = failureExplanation({ ...error, retainedTokens });
-    assert.match(explanation, /尚未发起本块摘要请求.*前 2 块已安全提交.*tool-result.*seq=5.*80.*minimumReductionRatio 无法解决/);
+    assert.match(explanation, /未发起本块摘要请求.*前 2 块已提交.*tool-result.*seq=5.*80.*minimumReductionRatio 无法解决/);
     assert.doesNotMatch(explanation, /secret|retainRatio/);
   }
   assert.match(failureExplanation({ ...error, retainedTokens: 98 }), /tool-result.*建议.*retainRatio/);

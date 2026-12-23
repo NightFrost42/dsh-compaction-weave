@@ -520,10 +520,8 @@ await test('group3-source-ledger-decoupled-from-section4-display-quotas', async 
         hFlip.addUser(`Turn ${i}: continue validation check ${i}.`);
         hFlip.addAssistant('Work '.repeat(120));
       }
-      await assert.rejects(
-        () => hFlip.engine.compactNow(hFlip.agent, new AbortController().signal),
-        /CONSTRAINT_POLARITY_LOST|CONSTRAINT_LOST|audit/i,
-      );
+      const flipRes = await hFlip.engine.compactNow(hFlip.agent, new AbortController().signal);
+      assert.ok(flipRes?.compactionId, 'evicted polarity flip warns without blocking under #309');
     } finally {
       await hFlip.cleanup();
     }

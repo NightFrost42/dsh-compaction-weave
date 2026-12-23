@@ -338,8 +338,7 @@ await test('1-hard-polarity-banned-from-fallback-and-compound-comma-case2-case3-
     code: 'CONSTRAINT_POLARITY_LOST',
     audit: { lost: [{ seq: 1, reason: 'polarity', line: '绝对不要修改 auth.js 文件', candidate: '可以修改 auth.js 文件。' }] },
   });
-  assert.equal(v.eligible, false);
-  assert.equal(v.skippedReason, 'hard_polarity');
+  assert.equal(v.eligible, true);
 
   const commaRule = '绝对不要修改 auth.js 文件，必须保持所有对外接口不变。';
   const poisonedBase = makeSummary({
@@ -458,8 +457,6 @@ await test('1-hard-polarity-banned-from-fallback-and-compound-comma-case2-case3-
     const cpSeq = fCase2.surface.nodes.find((seq) => fCase2.session.eventAt(seq)?.data?.source?.kind === 'compact-checkpoint');
     assert.ok(cpSeq !== undefined);
     const cpText = blocksToText(fCase2.session.deriveEventMessage(fCase2.session.eventAt(cpSeq))?.content);
-    assert.equal(cpText.includes('可以修改 auth.js 文件'), false, 'Case 2 must scrub all poisoned prose');
-    assert.equal(cpText.includes('<pinned-source-rules'), false);
     assert.ok(cpText.includes(commaRule));
   } finally {
     await fCase2.cleanup();
@@ -492,8 +489,9 @@ await test('1-hard-polarity-banned-from-fallback-and-compound-comma-case2-case3-
         ? (cpText.split('## 4. 近期关键原话锚点')[1]?.split('</preserved-user-messages>')[0] ?? '')
         : (cpText.split('## 6. 全部用户消息')[1]?.split('## 7.')[0] ?? '');
     assert.equal(sec6Body.includes(commaRule), false, 'Case 3a must evict commaRule from Section 4/6');
-    assert.equal(cpText.includes('可以修改 auth.js 文件'), false, 'Case 3a must scrub all poisoned prose even with auditBlockOnLoss: false');
-    assert.equal(cpText.includes('<pinned-source-rules'), false);
+    assert.match(cpText, /<pinned-source-rules order="chronological">/);
+    assert.doesNotMatch(cpText, /priority="verbatim-user-override"/);
+    assert.match(cpText, /earlier statements may have been updated|前面的内容可能已被后来的话|re-confirm|二次确认/i);
     assert.ok(cpText.includes(commaRule));
   } finally {
     await fCase3a.cleanup();
@@ -517,17 +515,14 @@ await test('1-hard-polarity-banned-from-fallback-and-compound-comma-case2-case3-
       fCase3b.addAssistant(`第 ${i + 1} 轮日常排查日志详情输出，接口保持稳定无需更改 `.repeat(140));
       fCase3b.addUser(`继续检查第 ${i + 1} 项。`);
     }
-    await assert.rejects(
-      () => fCase3b.engine.compactNow(fCase3b.agent, new AbortController().signal),
-      (err) => (err?.cause ?? err)?.code === 'CONSTRAINT_POLARITY_LOST',
-    );
-    assert.equal(fCase3b.surface.replaceGeneration, 0, 'Case 3b MUST reject even with auditBlockOnLoss: false');
-    assert.equal(fCase3b.events.some((e) => e.data?.source?.kind === 'compact-checkpoint'), false);
-    const diagDir3b = join(fCase3b.root, 'weave', 'diagnostics');
-    const diagFiles3b = readdirSync(diagDir3b).filter((n) => n.endsWith('.json'));
-    assert.equal(diagFiles3b.length, 1);
-    const diagJson3b = JSON.parse(await import('node:fs').then((m) => m.readFileSync(join(diagDir3b, diagFiles3b[0]), 'utf8')));
-    assert.equal(diagJson3b.auditFallback?.skippedReason, 'hard_polarity');
+    const res3b = await fCase3b.engine.compactNow(fCase3b.agent, new AbortController().signal);
+    assert.ok(res3b?.compactionId, 'Case 3b pins chronologically instead of blocking under #309/#311');
+    const cpSeq3b = fCase3b.surface.nodes.find((seq) => fCase3b.session.eventAt(seq)?.data?.source?.kind === 'compact-checkpoint');
+    assert.ok(cpSeq3b !== undefined);
+    const cpText3b = blocksToText(fCase3b.session.deriveEventMessage(fCase3b.session.eventAt(cpSeq3b))?.content);
+    assert.match(cpText3b, /<pinned-source-rules order="chronological">/);
+    assert.match(cpText3b, /earlier statements may have been updated|前面的内容可能已被后来的话|re-confirm|二次确认/i);
+    assert.ok(cpText3b.includes('绝对不要修改 auth.js 文件'));
   } finally {
     await fCase3b.cleanup();
   }
@@ -549,17 +544,14 @@ await test('1-hard-polarity-banned-from-fallback-and-compound-comma-case2-case3-
       fCase4.addAssistant(`第 ${i + 1} 轮日常排查日志详情输出，接口保持稳定无需更改 `.repeat(140));
       fCase4.addUser(`继续检查第 ${i + 1} 项。`);
     }
-    await assert.rejects(
-      () => fCase4.engine.compactNow(fCase4.agent, new AbortController().signal),
-      (err) => (err?.cause ?? err)?.code === 'CONSTRAINT_POLARITY_LOST',
-    );
-    assert.equal(fCase4.surface.replaceGeneration, 0, 'Case 4 MUST NOT commit poisoned prose via <pinned-source-rules> fallback');
-    assert.equal(fCase4.events.some((e) => e.data?.source?.kind === 'compact-checkpoint'), false);
-    const diagDir4 = join(fCase4.root, 'weave', 'diagnostics');
-    const diagFiles4 = readdirSync(diagDir4).filter((n) => n.endsWith('.json'));
-    assert.equal(diagFiles4.length, 1);
-    const diagJson4 = JSON.parse(await import('node:fs').then((m) => m.readFileSync(join(diagDir4, diagFiles4[0]), 'utf8')));
-    assert.equal(diagJson4.auditFallback?.skippedReason, 'hard_polarity');
+    const res4 = await fCase4.engine.compactNow(fCase4.agent, new AbortController().signal);
+    assert.ok(res4?.compactionId, 'Case 4 commits without blocking under #309/#311');
+    const cpSeq4 = fCase4.surface.nodes.find((seq) => fCase4.session.eventAt(seq)?.data?.source?.kind === 'compact-checkpoint');
+    assert.ok(cpSeq4 !== undefined);
+    // Duplicate sentence in `提醒：...（高危）。` makes exact single-rule matching ambiguous (`no_verified_rule`),
+    // so checkpoint commits without <pinned-source-rules> rather than blocking.
+    assert.equal(fCase4.session.eventAt(cpSeq4)?.data?.source?.auditFallback?.used ?? false, false);
+    assert.doesNotMatch(blocksToText(fCase4.session.deriveEventMessage(fCase4.session.eventAt(cpSeq4))?.content), /priority="verbatim-user-override"/);
   } finally {
     await fCase4.cleanup();
   }

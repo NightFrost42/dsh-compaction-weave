@@ -209,8 +209,8 @@ await test('B2-B5-validate-prompt-summary-retry-and-failureExplanation-for-forei
   const directExplain = failureExplanation(exhaustedErr);
   assert.match(directExplain, /SUMMARY_FOREIGN_BILI_FORMAT/);
   assert.match(directExplain, /bili|billion-context/);
-  assert.match(directExplain, /127\.0\.0\.1|localhost|代理/);
   assert.match(directExplain, /baseUrl/);
+  assert.match(directExplain, /重启 DSH/);
 
   const wrappedExplain = failureExplanation(
     Object.assign(new Error('wrapped'), {

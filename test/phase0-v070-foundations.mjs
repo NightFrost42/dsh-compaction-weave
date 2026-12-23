@@ -907,14 +907,14 @@ await test('task3-post-coverage-cancellation-blocked-by-validateSessionMemoryReu
   assert.ok(match, 'matchForSpan matches unchanged source prefix');
 
   const traceEvents = [];
+  const warnings = [];
+  const origWarn = h.engine.log.bind(h.engine);
+  h.engine.log = (lvl, msg) => { if (lvl === 'warn') warnings.push(msg); origWarn(lvl, msg); };
   const reused = withStageTraceContext({ enabled: true, memoryOnly: true, onEvent: (ev) => traceEvents.push(ev) }, () =>
     validateSessionMemoryReuse(h.engine, h.session, match, h.engine.config),
   );
-  assert.equal(reused, null, 'validateSessionMemoryReuse must block stale memory invalidated by later user cancellation');
-  assert.ok(
-    traceEvents.some((ev) => ev.stage === 'sessionMemoryReuse' && ev.reason === 'retired-memory'),
-    'must emit retired-memory trace when blocking stale cancelled requirement',
-  );
+  assert.ok(reused, 'validateSessionMemoryReuse must warn without blocking stale memory under #309');
+  assert.ok(warnings.some((m) => /RETIRED_MEMORY_REINTRODUCED/.test(m)), 'must log retired-memory advisory warning');
 });
 
 await test('task3-session-reset-and-restored-full-invalidation-keep-callsUsed', async () => {

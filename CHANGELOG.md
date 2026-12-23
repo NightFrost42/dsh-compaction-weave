@@ -1,23 +1,53 @@
 # 更新记录
 
-## [Unreleased]
+## [0.9.0] - 2026-12-23
 
-> 面向下一版 `v0.9.0` 的预览草稿，当前 `package.json` 版本号仍保持 `0.8.26`。
+### 升级前请看
 
-### 新增与改进
+- **1M 等大窗口模型会更早开始整理。** 窗口大于 60 万 token 时，默认按 60 万计算触发点。以 1M 窗口为例，触发点从约 80 万 token 提前到约 48 万；主回答预留的输出很大时还会更早。想恢复原来的触发点，把 `largeWindowSoftCapTokens` 设为 `0`。已经用 `windowProviderMap` 指定窗口的模型不受影响。
+- **大窗口模型每次会多腾出一些空间。** 窗口达到 51.2 万 token 时，每次自动压缩至少释放 25%，原来是 20%，避免刚压完很快又要再压。想保持 20%，把“最小压缩幅度”明确设为 `0.2`。
+- **摘要审核改为只提醒。** 摘要漏了要求、数值对不上或授权没有依据时，不再因此拦下压缩或你的消息，而是把相关原话附在检查点前面。旧选项 `auditBlockOnLoss`、`auditProvenanceBlock` 和 `auditExhaustionPolicy` 仍可填写，但不再起作用；想完全跳过审核，把 `auditEnabled` 设为 `false`。
 
-- **1M 大窗口默认工作策略与独立软上限**：针对 512K 及以上大窗口模型新增 `largeWindowSoftCapTokens`（默认 `600000`，填 `0` 关闭），把常规压力触发线与保留量规划在更紧凑的工作范围内，同时大窗口默认最小释放比例调为 `25%`，避免每次压缩只释放极少空间就反复重压；原始硬窗口与主回答输出上限保持不变。
-- **窗口覆盖开关与备用摘要模型列表**：新增 `allowWindowMapAboveAdapter`（默认关闭，仅对精确 `provider/model` 键生效，通配键仍受适配器上限约束），用于适配器上报容量偏小但用户明确知晓实际窗口的场景；新增 `summarizationFallbacks`（最多 4 条），允许在主摘要模型不可用时按顺序切换备用摘要路由。
-- **按模型覆盖热保存与非真人闲置唤醒开关**：设置页新增 `modelPolicies` 行编辑器，可直接热编辑 `provider`、`model`、`thresholdRatio`、`headroomTokens`、`retainRatio`、`retainTokens`、`summarizationProvider`、`summarizationModel` 共 8 个字段（编辑已有行时会无损保留 `largeWindowSoftCapTokens`、`summarizationFallbacks` 等仅配置文件字段；全局大窗软上限在窗口治理区编辑）；新增 `idleNonHumanWakeupEnabled`（默认关闭），仅允许非真人消息触发零模型调用的轻压缩，不授予其任何指令权限。
-- **摘要质量与超长保留平衡**：超过 100K token 的单跨度折叠将摘要目标字数从 `2000` 平滑放宽至 `3200`，减少长阶段关键细节被过度压短；对超长活跃用户原话改用有界首尾摘录，既保留关键规则又不让单条原话挤爆预算。
-- **设置页标签与预设名称整理**：修正文档中过时的检索缓存默认值描述（代码自 `v0.8.26` 起即为 `16 MiB`，可在 `1–128 MiB` 范围配置）；设置页供应商/模型字段统一重命名为「摘要模型供应商 / 摘要模型」，折叠组统一为「摘要执行与保留保护」，三档体验预设统一命名为「均衡推荐 / 严控账单 / 极速长程」。
-- **更直观的命令与状态检查**：新增 `/compact skip-once`（仅在下一次发送跳过软压力自动压缩，遇到硬预算或待续传时仍保持拦截）、`/compact reset-window`（清除当前会话窗口锁并在下次重新探测）、`/compact help` / `/compact ?` / `/compact status`；`/compact resume` 统一接管未完成任务断点，`/weave-status` 补充展示工作窗口、触发线、软上限与挂起状态。
-- **设置页与错误文案双语整理**：统一中英文诊断、进度卡与命令回执的语言跟随规则，自动压力失败时会先拦下本次发送并给出单次跳过与排查说明；内部摘要调用链按步骤拆分为更易维护的小函数，并清理若干未使用的导入、常量和错位注释（行为不变）。
+### 新增
 
-### 修复与文档修正
+- **备用摘要模型**：单独指定摘要模型后，可在配置文件里用 `summarizationFallbacks` 再设置最多 4 个。摘要模型返回 401、402、403、404 或额度用尽时，按顺序换下一个；限流（429）、服务端错误、断线和超时只会重试，不会切换。默认不启用，摘要模型跟随会话时也不生效。
+- **临时跳过自动压缩**：执行 `/compact skip-once` 后重新发送消息，这条消息处理完之前不会触发自动压缩，中间多次调用工具也不受影响。有待续传断点或超出硬预算时仍会拦截。
+- **重新识别窗口**：`/compact reset-window` 清除当前会话记住的窗口大小，下次请求重新探测。
+- **更容易查状态**：新增 `/compact status` 和 `/compact help`，都不调用模型。`/weave-status` 会多显示工作窗口、触发点和挂起状态。
+- **按模型单独设置**：设置页可以为指定模型设置触发比例、保留量和摘要模型等 8 项。
+- **两个默认关闭的开关**：`allowWindowMapAboveAdapter` 用于适配器上报的窗口偏小、而你确知真实大小的情况；`idleNonHumanWakeupEnabled` 允许非真人消息在长时间闲置后触发不调用模型的轻压缩，这类消息不会因此获得任何指令权限。
 
-- 修复 `docs/ai-reference.md` 与 `docs/en/ai-reference.md` 中 `extraReferenceSourceKinds` YAML 示例少缩进 2 格的语法问题，并补齐中英文配置、排查、原理、架构与开发文档。
-- 修正 `v0.8.1` 基准跑分说明：明示 DeepSeek 与旧版 `v0.8.0` 的耗时对比属于跨批次数据（并发 `24` vs `64`）、补齐小窗档相对未压缩裸跑的耗时与费用代价、将审核拒绝次数纠正为 `summary.json` 汇总实值（小窗 `168 vs 186`、大窗 `90 vs 93`）、写明 `long-100k` 实测使用 `retainRatio=0.10`（非默认 `0.16`），并客观注明默认开启 `jit` 预热的原始样本量仅 8 题（该次命中数为 0）。
+### 改进
+
+- **历史搜索先给最新的结果**：结果太多放不下时，优先保留最近的内容。需要从头看时，仍可按时间顺序查。
+- **没看过的结果不会被提前收走**：同一批并行工具的结果，在模型读到之前不会被折叠或摘要，除非已经逼近硬预算。
+- **工具输出预览更干净**：去掉颜色代码和进度条刷新，合并重复日志，搜索结果按文件归组。
+- **大窗口更省缓存**：如果折叠旧内容省不了多少，却会让大段提示词缓存失效，就跳过折叠，直接做摘要。
+- **长历史的摘要更详细**：一次整理超过 10 万 token 时，摘要目标从 2000 字放宽到 3200 字。
+- **很长的用户原话也能留下来**：过长时保留开头和结尾，不再整条省略，全文仍在归档里。
+- **日期按发消息的人所在时区计算**：跨时区使用时，“今天”“明天”不再算错一天。代码块和引用里的日期词不再标注。
+- **归档里遮住更多类型的密钥**：新增 `JWT_SECRET`、`SESSION_SECRET`、`AUTH_TOKEN`、`accessToken` 和 `Cookie`。
+- **完善对 DSH `0.3.0-rc.4` 的支持**：在新的 `run_code` 调用方式下，历史工具的参数说明能完整显示，压缩后也能重新读取最近用过的文件。
+- **深色主题和皮肤下更容易看清**：提示和报错的文字改用主题的正文色，颜色只用在圆点、色条和底色上；“保存”按钮也跟随皮肤配色。
+- **继续中断的任务只用一个命令**：`/compact resume` 同时处理未完成的压缩和迁移。
+
+### 修复
+
+- **摘要里的最新状态不再被换回旧值。** 你贴过 `status=500`，助手修好后摘要写 `status=200`，旧版可能把这句换回你当初的原话，后续模型就看不到已经修好。
+- **归档不再改坏一部分普通代码。** `const password = form.password;`、`user.password = await hash(input, 10);` 这类变量赋值和函数调用按原样保存，写死的密钥仍会遮住。`self.password = password` 等写法目前仍会被遮住。
+- **关闭 `auditEnabled` 现在真的会跳过全部审核。** 以前只跳过一部分。
+- **英文用户能看懂提示了。** 没有设置语言时，出错提示和命令回执同时显示中英文；语言设为中文或英文时，只显示对应语言。
+- **清理归档不再误删分叉会话要用的内容**：仍被分叉会话引用的父会话归档会保留；读不全会话列表时，不删除任何归档。
+- **多次分叉后仍能找回早期会话的归档。**
+- 修复 AI 助手速查里 `extraReferenceSourceKinds` 示例的缩进错误，照抄会解析失败。
+- 更正 `v0.8.1` 跑分说明：DeepSeek 的耗时对比来自不同批次；补上小窗口比不压缩更慢、更贵的数据；审核拒绝次数改为完整统计。首页不再展示旧版成绩，数据移到[测试记录](docs/testing.md)。
+
+### 已知问题
+
+- **压缩分两轮时，第二轮失败会拦下当条消息。** 第一轮已经腾出空间，第二轮却遇到限流或断线，这条消息仍不会发出。点“仅这次跳过压缩”或等服务恢复后重新发送即可，已经压好的部分会保留。旧版也有这个问题，计划在后续小版本修复。
+- **命令拼错会直接开始压缩。** 例如把 `/compact backups` 写成 `/compact backup`，会被当成压缩时的关注重点。不确定时先用 `/compact help`。
+- **有些密钥写法还不会遮住**，例如 `TOKEN=`、`GITHUB_TOKEN=` 和 `APP_SECRET=` 后面的普通字符串。分享归档或诊断文件前请自己检查。
+- **删除带通配符的窗口映射后，已打开的会话仍记着旧窗口**，需要执行 `/compact reset-window`。
 
 ## [0.8.26] - 2026-12-19
 
@@ -178,6 +208,7 @@
   - 进入 `streaming === true` 后停止调用 `_setCachedSearchSpan` 消除 FIFO 驱逐抖动，并将 `_collectSpanInventory` 与 `readSpan` 改为并发度 `4` 的受控批量加载（保持确定排序）；在配置层透出并限幅 `maxSearchCacheSessionBytes`（默认 `16 MiB`、合法范围 `1–128 MiB`）同步传入全部 3 处 `CompactionArchive` 构造点，并将 `history_search` 的 `timeoutMs` 放宽至 `45000`（`history_list` / `history_read` 维持 `15000`）。
 - **修复独立摘要目标遇 HTTP `402` 或 DSH 归一化 `QUOTA` / `ACCOUNT_QUOTA` 时不切换下一健康目标（[#61](https://github.com/NightFrost42/dsh-compaction-weave/issues/61)，感谢 `@Alih-b` 反馈；[summary.js](lib/summary.js)、[summary-retry.js](lib/summary-retry.js)、[bili-conflict.js](lib/bili-conflict.js)、[failure-diagnostics.js](lib/failure-diagnostics.js)、[summary-retry.mjs](test/summary-retry.mjs)）**：
   - 在 [`isUnavailableIndependentTarget`](lib/summary.js) 新增 HTTP `402` 与 `QUOTA` / `ACCOUNT_QUOTA` / `INSUFFICIENT_QUOTA` / `PAYMENT_REQUIRED` 识别（严格排除 `429` / `RATE_LIMIT`），并将 `402` 加入 [`EXPLICIT_HTTP_4XX_STATUSES`](lib/summary-retry.js)（保持不原地重试）；同步将 `402` 与上述额度码纳入 [`isNonSnippableCompactionError`](lib/bili-conflict.js) 不可裁剪红线防止预算墙附近误删消息，并在 [`failureExplanation`](lib/failure-diagnostics.js) 补充中文额度不足提示。
+  - **更正（`v0.9.0`）**：这一版只加上了对 `402` 和额度错误的识别，还没有可切换的备用模型，实际不会自动换模型。从 `v0.9.0` 起，单独指定摘要模型并配置 `summarizationFallbacks` 后才会切换。
 - **优化续传断点源变更指引与孤立 `continuationPending` 一键清理体验（[failure-diagnostics.js](lib/failure-diagnostics.js)、[state.js](lib/state.js)、[progress-tracker.js](lib/progress-tracker.js)、[index.js](lib/index.js)、[client.js](lib/client.js)、[w4-resume-concurrency.mjs](test/w4-resume-concurrency.mjs)、[client-progress.mjs](test/client-progress.mjs)）**：
   - 为 `CONTINUATION_PENDING_SOURCE_CHANGED` / `CONTINUATION_PENDING_RANGE` / `CONTINUATION_PENDING_INVALID` 补充明确中文指引，说明原对话历史完整保留未被破坏并指引通过 `/compact discard`、`/compact reset` 或界面「放弃断点」清理恢复；
   - 在 [`index.js`](lib/index.js) `status` RPC 通过 [`publicOrphanedPendingSummary`](lib/state.js) 与实时 `assertPendingSource` 检测覆盖仅有孤立 `continuationPending` 的场景并附带 `sourceChanged` / `orphanedPending` / `seqRange`；前端横幅在源变更或孤立断点下隐藏误导性「继续」按钮、提供一键「放弃断点」（复用 `discard-resume` 同时清零两类断点）。

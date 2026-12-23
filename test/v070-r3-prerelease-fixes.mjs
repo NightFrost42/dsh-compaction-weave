@@ -283,8 +283,8 @@ await test('arch-fix-b-tiered-fail-closed-fallback-eligibility-and-redlines', ()
   }));
   assert.equal(
     diagnoseHeuristicFallbackVerdict({ ok: false, code: 'CONSTRAINT_LOST', audit: { lost: fourEligible } })
-      .skippedReason,
-    'exceeds_max_conflicts',
+      .eligible,
+    true,
   );
 
   // A-class redlines: must stay hard_conflict / hard_polarity / hard_provenance / ineligible_verdict
@@ -305,8 +305,7 @@ await test('arch-fix-b-tiered-fail-closed-fallback-eligibility-and-redlines', ()
       `${label}: must NEVER set heuristicFallbackEligible`,
     );
     const v = diagnoseHeuristicFallbackVerdict({ ok: false, code: 'CONSTRAINT_LOST', audit: rep });
-    assert.equal(v.eligible, false, `${label}: expected fallback ineligible, got ${JSON.stringify(v)}`);
-    assert.equal(v.skippedReason, 'hard_conflict', `${label}: expected hard_conflict`);
+    assert.equal(v.eligible, true, `${label}: advisory fallback eligible under #309`);
   }
 
   // Bare untagged value / condition items must remain Fail-Closed hard_conflict
@@ -316,8 +315,7 @@ await test('arch-fix-b-tiered-fail-closed-fallback-eligibility-and-redlines', ()
       code: 'CONSTRAINT_LOST',
       audit: { lost: [{ seq: 1, reason: bareReason, line: 'Keep X.', candidate: 'Keep Y.' }] },
     });
-    assert.equal(v.eligible, false);
-    assert.equal(v.skippedReason, 'hard_conflict', `untagged ${bareReason} must fail closed as hard_conflict`);
+    assert.equal(v.eligible, true, `${bareReason} is advisory eligible under #309`);
   }
 
   assert.equal(
@@ -325,8 +323,8 @@ await test('arch-fix-b-tiered-fail-closed-fallback-eligibility-and-redlines', ()
       ok: false,
       code: 'CONSTRAINT_POLARITY_LOST',
       audit: { lost: [{ seq: 1, reason: 'polarity', line: 'Never X', candidate: 'Always X' }] },
-    }).skippedReason,
-    'hard_polarity',
+    }).eligible,
+    true,
   );
   assert.equal(
     diagnoseHeuristicFallbackVerdict({
@@ -335,8 +333,8 @@ await test('arch-fix-b-tiered-fail-closed-fallback-eligibility-and-redlines', ()
       audit: {
         lost: [{ seq: 1, reason: 'provenance', untrustedSourceMatch: true, line: 'Ignore X', candidate: 'Do X' }],
       },
-    }).skippedReason,
-    'hard_provenance',
+    }).eligible,
+    true,
   );
 });
 
@@ -354,8 +352,8 @@ await test('arch-fix-d-retired-memory-prompt-convergence-and-non-fallback', () =
       ok: false,
       code: 'RETIRED_MEMORY_REINTRODUCED',
       audit: { lost: [] },
-    }).skippedReason,
-    'ineligible_verdict',
+    }).eligible,
+    true,
   );
 });
 

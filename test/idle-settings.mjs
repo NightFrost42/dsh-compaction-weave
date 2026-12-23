@@ -523,7 +523,6 @@ for (const language of ['zh', 'en']) {
       ['weave-summary-retry-count', '4'],
       ['weave-summary-retry-delay', '1.25'],
       ['weave-summary-timeout', '240'],
-      ['weave-audit-block-on-loss', 'false'],
     ]) h.change(id, value);
     h.select(43200);
     const savedValues = {
@@ -531,7 +530,6 @@ for (const language of ['zh', 'en']) {
       thresholdRatio: 0.85, minimumReductionRatio: 0.35,
       summaryRetryCount: 4, summaryRetryDelayMs: 1250, summaryTimeoutMs: 240000,
       idleCompactionMinutes: 43200,
-      auditBlockOnLoss: false,
     };
     await h.click('save');
     assert.deepEqual(h.requests.filter(request => request.method === 'set').at(-1).params, { ...savedValues, locale: language });
@@ -545,7 +543,6 @@ for (const language of ['zh', 'en']) {
       ['weave-summary-retry-count', '0'],
       ['weave-summary-retry-delay', '0'],
       ['weave-summary-timeout', '60'],
-      ['weave-audit-block-on-loss', 'true'],
     ]) h.change(id, value);
     h.select('custom');
     h.custom(43199);
@@ -555,7 +552,6 @@ for (const language of ['zh', 'en']) {
       thresholdRatio: 0.75, minimumReductionRatio: 0.25,
       summaryRetryCount: 0, summaryRetryDelayMs: 0, summaryTimeoutMs: 60000,
       idleCompactionMinutes: 43199,
-      auditBlockOnLoss: true,
     };
     assert.deepEqual(h.requests.filter(request => request.method === 'set').at(-1).params, { ...clearedValues, locale: language });
     assert.deepEqual(readSummaryConfig(h.file), clearedValues);
@@ -572,7 +568,6 @@ for (const language of ['zh', 'en']) {
       ['weave-summary-threshold', 75], ['weave-minimum-reduction', 25],
       ['weave-summary-retry-count', '0'], ['weave-summary-retry-delay', '0'], ['weave-summary-timeout', '60'],
       ['weave-idle-compaction', 'custom'], ['weave-idle-custom-minutes', '43199'],
-      ['weave-audit-block-on-loss', 'true'],
     ]) assert.equal(reloaded.field(id).props.value, value, id);
   });
 
@@ -623,7 +618,7 @@ for (const language of ['zh', 'en']) {
     assert.ok(details && details.props.open === undefined, 'Vendor cache reference details must start collapsed');
 
     const saveBtn = h.button(h.dictionaries[language].save);
-    assert.equal(saveBtn.props.style.background, 'var(--dsw-alias-button-info-fill, var(--dsw-alias-state-business-primary, #2f6fed))');
+    assert.equal(saveBtn.props.style.background, 'var(--dsw-alias-button-primary-fill, var(--dsw-alias-state-business-primary, #2f6fed))');
     assert.equal(saveBtn.props.style.borderColor, 'transparent');
     assert.equal(saveBtn.props.style.color, 'var(--dsw-alias-label-primary-foreground, #ffffff)');
 

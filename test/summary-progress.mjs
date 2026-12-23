@@ -43,7 +43,7 @@ await test('active-stream-still-stops-at-fixed-total-deadline',async()=>{
  assert.match(summaryTimeoutText(error),/最后正文进展距今/);
  assert.equal(timeoutInfoFromEnd('SUMMARY_TIMEOUT: '+error.message).diagnostics.lastTextMs,error.diagnostics.lastTextMs);
 });
-await test('legacy-timeout-text-remains-compatible',()=>{assert.equal(summaryTimeoutText({code:'SUMMARY_TIMEOUT',timeoutMs:180000}),'摘要请求超时（180 秒）。本次压缩已停止，未完成区间的原上下文仍保留。请稍后手动执行 /compact 重试。');});
+await test('legacy-timeout-text-remains-compatible',()=>{assert.equal(summaryTimeoutText({code:'SUMMARY_TIMEOUT',timeoutMs:180000},{locale:'zh'}),'摘要请求超时（180 秒）。本次压缩已停止，未完成区间的原上下文仍保留。请稍后手动执行 /compact 重试。');});
 await test('no-response-timeout-survives-info-roundtrip',()=>{const e={code:'SUMMARY_TIMEOUT',timeoutMs:180000,diagnostics:{textChars:0,firstChunkMs:null,firstProgressMs:null,idleMs:180000}};assert.match(summaryTimeoutText(summaryTimeoutInfo(e)),/尚未收到流分片/);});
 await test('metadata-only-timeout-does-not-claim-network-silence',()=>{const e={code:'SUMMARY_TIMEOUT',diagnostics:{textChars:0,firstChunkMs:1,firstProgressMs:null,idleMs:180000}};assert.match(summaryTimeoutText(e),/尚无可观测的内容进展/);});
 await test('reasoning-only-timeout-does-not-claim-body-output',()=>{const e={code:'SUMMARY_TIMEOUT',diagnostics:{textChars:0,firstChunkMs:1,firstProgressMs:20,idleMs:500}};assert.match(summaryTimeoutText(e),/尚未收到正文，最后可观测内容进展距今 1 秒/);});

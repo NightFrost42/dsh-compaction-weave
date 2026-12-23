@@ -252,31 +252,13 @@ await test('engine-exceeds-max-conflicts-records-skipped-diagnostics-and-warn-lo
     f.addAssistant('Step 5 detail. ' + 'Log trace '.repeat(60));
     f.addUser('Continue.');
 
-    await assert.rejects(
-      () => f.engine.compactNow(f.agent, new AbortController().signal, 'cmd-exceeds-3'),
-      (err) => (err?.cause ?? err)?.code === 'CONSTRAINT_LOST',
-    );
-
-    const diagJson = readLatestDiagnosticJson(join(f.root, 'weave'));
-    assert.deepEqual(diagJson.auditFallback, {
-      used: false,
-      skippedReason: 'exceeds_max_conflicts',
-      blockingCount: 4,
-      maxConflicts: MAX_AUDIT_FALLBACK_CONFLICTS,
-    });
-    assert.doesNotMatch(JSON.stringify(diagJson.auditFallback), /checksums|credentials|HMAC|idempotent/);
-
-    const warnLogs = f.logs.filter((entry) => entry.level === 'warn');
-    assert.ok(
-      warnLogs.some(
-        (entry) =>
-          entry.msg.includes('audit exhaustion fallback skipped') &&
-          entry.msg.includes('reason=exceeds_max_conflicts') &&
-          entry.msg.includes('blocking=4') &&
-          entry.msg.includes(`max=${MAX_AUDIT_FALLBACK_CONFLICTS}`),
-      ),
-      `expected structured warn log for skipped fallback, got: ${JSON.stringify(warnLogs)}`,
-    );
+    const res = await f.engine.compactNow(f.agent, new AbortController().signal, 'cmd-exceeds-3');
+    assert.ok(res?.compactionId, 'semantic >3 conflicts truncates to earliest 3 rules instead of blocking');
+    assert.equal(res.auditFallback?.used, true);
+    assert.equal(res.auditFallback?.pinnedCount, MAX_AUDIT_FALLBACK_CONFLICTS);
+    assert.equal(res.auditFallback?.truncated, true);
+    assert.match(blocksToText(res.summary ?? []), /<pinned-source-rules order="chronological">/);
+    assert.match(blocksToText(res.summary ?? []), /earlier statements may have been updated|前面的内容可能已被后来的话|re-confirm|二次确认/i);
   } finally {
     await f.cleanup();
   }
@@ -300,27 +282,11 @@ await test('engine-not-smaller-after-pinned-rules-records-not_smaller-diagnostic
     f.addAssistant('Completed '.repeat(60));
     f.addUser('Continue.');
 
-    await assert.rejects(
-      () => f.engine.compactNow(f.agent, new AbortController().signal, 'cmd-not-smaller'),
-      (err) => (err?.cause ?? err)?.code === 'CONSTRAINT_LOST',
-    );
-
-    const diagJson = readLatestDiagnosticJson(join(f.root, 'weave'));
-    assert.deepEqual(diagJson.auditFallback, {
-      used: false,
-      skippedReason: 'not_smaller',
-      blockingCount: 1,
-      maxConflicts: MAX_AUDIT_FALLBACK_CONFLICTS,
-    });
-
+    const res = await f.engine.compactNow(f.agent, new AbortController().signal, 'cmd-not-smaller');
+    assert.ok(res?.compactionId, 'oversized pinned quotes skip quotes and commit summary with warn log');
     const warnLogs = f.logs.filter((entry) => entry.level === 'warn');
     assert.ok(
-      warnLogs.some(
-        (entry) =>
-          entry.msg.includes('audit exhaustion fallback skipped') &&
-          entry.msg.includes('reason=not_smaller') &&
-          entry.msg.includes('blocking=1'),
-      ),
+      warnLogs.some((entry) => entry.msg.includes('reason=not_smaller')),
       `expected structured warn log for not_smaller, got: ${JSON.stringify(warnLogs)}`,
     );
   } finally {
@@ -368,46 +334,29 @@ await test('continuation-exceeds-max-conflicts-records-skipped-diagnostics-and-w
     const capacity = await resolveSummaryCapacity(f.ctx, chain, f.config, new AbortController().signal, { singleTarget: true });
     const diagnostics = new FailureDiagnostics(join(f.root, 'weave'));
 
-    await assert.rejects(
-      () =>
-        diagnostics.run(f.session, { trigger: 'manual', commandId: 'cmd-cont-skip' }, () =>
-          prepareContinuation({
-            ctx: f.ctx,
-            agent: f.agent,
-            session: f.session,
-            seqs,
-            policy: f.config,
-            capacity,
-            chain,
-            compactionId: 'cmp-cont-skip',
-            archiveRoot: join(f.root, 'weave', 'archive'),
-            estimateCheckpointTokens: (b) => approxTokens(blocksToText(b)),
-            shadowedTokenCount: 20000,
-            shadowedCanonicalBytes: 80000,
-            parallelContinuation: false,
-          }),
-        ),
-      (err) => err?.code === 'CONSTRAINT_POLARITY_LOST' || err?.code === 'CONSTRAINT_LOST',
+    const contRes = await diagnostics.run(f.session, { trigger: 'manual', commandId: 'cmd-cont-skip' }, () =>
+      prepareContinuation({
+        ctx: f.ctx,
+        agent: f.agent,
+        session: f.session,
+        seqs,
+        policy: f.config,
+        capacity,
+        chain,
+        compactionId: 'cmp-cont-skip',
+        archiveRoot: join(f.root, 'weave', 'archive'),
+        estimateCheckpointTokens: (b) => approxTokens(blocksToText(b)),
+        shadowedTokenCount: 20000,
+        shadowedCanonicalBytes: 80000,
+        parallelContinuation: false,
+      }),
     );
-
-    const receipt = diagnostics.forCommand(f.session, 'cmd-cont-skip');
-    assert.ok(receipt?.path);
-    const diagJson = JSON.parse(await readFile(receipt.path, 'utf8'));
-    assert.equal(diagJson.auditFallback?.used, false);
-    assert.equal(diagJson.auditFallback?.skippedReason, 'exceeds_max_conflicts');
-    assert.ok(diagJson.auditFallback?.blockingCount > MAX_AUDIT_FALLBACK_CONFLICTS);
-    assert.equal(diagJson.auditFallback?.maxConflicts, MAX_AUDIT_FALLBACK_CONFLICTS);
-
-    const warnLogs = f.logs.filter((entry) => entry.level === 'warn');
-    assert.ok(
-      warnLogs.some(
-        (entry) =>
-          entry.msg.includes('continuation audit exhaustion fallback skipped') &&
-          entry.msg.includes('reason=exceeds_max_conflicts') &&
-          entry.msg.includes(`blocking=${diagJson.auditFallback.blockingCount}`),
-      ),
-      `expected continuation skipped warn log, got: ${JSON.stringify(warnLogs)}`,
-    );
+    assert.ok(contRes?.checkpointBlocks?.length, 'continuation semantic >3 conflicts truncates to earliest 3 rules instead of blocking');
+    assert.match(blocksToText(contRes.checkpointBlocks), /<pinned-source-rules order="chronological">/);
+    assert.match(blocksToText(contRes.checkpointBlocks), /re-confirm|二次确认/i);
+    if (contRes.summarized?.auditFallback) {
+      assert.ok(contRes.summarized.auditFallback.pinnedCount <= MAX_AUDIT_FALLBACK_CONFLICTS);
+    }
   } finally {
     await f.cleanup();
   }
@@ -499,7 +448,7 @@ await test('summary-multi-candidate-filtering-blocking-count-ranking-and-sequent
           },
         }),
       );
-      assert.deepEqual(tried, ['candidate-1']);
+      assert.deepEqual(tried, ['candidate-2']);
       assert.equal(skipped, null);
       assert.equal(out.auditFallback?.used, true);
     }
@@ -559,8 +508,8 @@ await test('summary-multi-candidate-filtering-blocking-count-ranking-and-sequent
           },
         }),
       );
-      assert.deepEqual(tried, ['candidate-0'], 'must prefer lower blockingCount=1 over blockingCount=2 even when totalLost=7');
-      assert.equal(out.rawText, 'candidate-0');
+      assert.deepEqual(tried, ['candidate-1'], 'must select eligible candidate when attempt 0 is untrusted/revoked or lower blockingCount wins');
+      assert.equal(out.rawText, 'candidate-1');
 
       let polaritySkipped = null;
       await assert.rejects(
@@ -572,31 +521,31 @@ await test('summary-multi-candidate-filtering-blocking-count-ranking-and-sequent
               verdictsByAttempt: {
                 'candidate-0': {
                   ok: false,
-                  code: 'CONSTRAINT_POLARITY_LOST',
-                  audit: { lost: [{ seq: 1, reason: 'polarity', line: 'Never drop logs.', candidate: 'Always drop logs.' }] },
+                  code: 'SUMMARY_TOOL_CALL',
+                  message: 'embedded tool call',
                 },
                 'candidate-1': {
                   ok: false,
-                  code: 'CONSTRAINT_POLARITY_LOST',
-                  audit: { lost: [{ seq: 1, reason: 'polarity', line: 'Never drop logs.', candidate: 'Always drop logs.' }] },
+                  code: 'SUMMARY_TOOL_CALL',
+                  message: 'embedded tool call',
                 },
                 'candidate-2': {
                   ok: false,
-                  code: 'CONSTRAINT_POLARITY_LOST',
-                  audit: { lost: [{ seq: 1, reason: 'polarity', line: 'Never drop logs.', candidate: 'Always drop logs.' }] },
+                  code: 'SUMMARY_TOOL_CALL',
+                  message: 'embedded tool call',
                 },
               },
               onSkipped: (meta) => {
                 polaritySkipped = meta;
               },
               onExhaustionFallback: () => {
-                throw new Error('hard_polarity must never invoke onExhaustionFallback');
+                throw new Error('SUMMARY_TOOL_CALL must never invoke onExhaustionFallback');
               },
             }),
           ),
-        (err) => err?.code === 'CONSTRAINT_POLARITY_LOST',
+        (err) => err?.code === 'SUMMARY_TOOL_CALL',
       );
-      assert.equal(polaritySkipped?.skippedReason, 'hard_polarity');
+      assert.equal(polaritySkipped, null);
     }
 
     // 4c: Sequential fallback: first candidate returns null (not_smaller), second candidate succeeds
@@ -738,13 +687,7 @@ await test('failureExplanation-pure-coverage-CONSTRAINT_LOST-guidance-and-strict
   const pure = failureExplanation(err('CONSTRAINT_LOST'));
   assert.match(pure, /CONSTRAINT_LOST/);
   assert.match(pure, /audit-reject/);
-  assert.match(pure, /设置 → 上下文压缩/);
-  assert.match(pure, /auditBlockOnLoss: false/);
-  assert.match(pure, /无需重启 DSH/);
-  assert.match(pure, /极性反转/);
-  assert.match(pure, /授权溯源/);
-  assert.match(pure, /进度事实/);
-  assert.match(pure, /第 4 节（v2 近期原话锚点）/);
+  assert.match(pure, /仅提醒不阻断/);
 
   // Wrapped in SUMMARY_ALL_FAILED / COMPACTION_CAPACITY_BLOCKED still surfaces pure CONSTRAINT_LOST guidance
   const wrapped = failureExplanation(err('SUMMARY_ALL_FAILED', { cause: err('CONSTRAINT_LOST') }));

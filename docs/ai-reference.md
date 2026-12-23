@@ -2,7 +2,7 @@
 
 [简体中文](ai-reference.md) · [English](en/ai-reference.md)
 
-本文档随 `dsh-compaction-weave` npm 包一并分发，专供会话中的排查 AI（用 `read_file` 一次读全）与第三方记忆 / 桥接插件开发者使用，目标是在 `CONSTRAINT_LOST`、`CONSTRAINT_POLARITY_LOST` 与 `provenance` 报错排查中实现**零猜测、零误配**。
+本文档随 `dsh-compaction-weave` npm 包一并分发，专供会话中的排查 AI（用 `read_file` 一次读全）与第三方记忆 / 桥接插件开发者使用，目标是在 `CONSTRAINT_LOST`、`CONSTRAINT_POLARITY_LOST` 与 `provenance` 提示排查中实现**零猜测、零误配**。
 
 ---
 
@@ -19,7 +19,7 @@
 ### Step 1：先读 `audit-reject/` 现场，禁止盲配
 
 - 到 `<DSH_HOME>/storages/dsh-compaction-weave/audit-reject/` 打开报错诊断指向的 JSON 文件。
-- 核对被拦截条目（`audit.lost[]` 对应的源 `seq`）两项关键事实：
+- 核对被标出的条目（`audit.lost[]` 对应的源 `seq`）两项关键事实：
   1. 原始事件的 `source.kind`（如 `"memory-surface"`、`"plugin:memory"`，或空/`"user"`）；
   2. 该段注入文字在原始事件 `data.content[]` 中是**独占一个文本块**，还是与用户提问**混拼在同一个文本块**内。
 
@@ -56,7 +56,7 @@
   - `【记忆导引】`、`【长期记忆】`、`【记忆召回】`、`【记忆注入】`、`【相关记忆】`（标题后可带最多 40 字符同栏说明）；
   - `=== 长期记忆 ===` / `会话记忆` / `记忆召回` / `记忆上下文` / `相关记忆` / `历史记忆` / `Long-Term Memory` / `Memory Context`（前后各至少 3 个 `=`，不区分英文大小写）。
 - **内置 5 组 IM 桥接 `source.kind`**：`wechat`、`qq`、`wechat-bridge`、`qq-bridge`、`im-bridge`（另有 DSH 第一方通道 `runtime-context`、`session-reference`、`skill-catalog`、`agent-instructions`、`schedule`、`webhook` 等）。
-- **红线警示**：普通主对话用户**绝对不要**为了跳过拦截而填入 `'user'`、常见动词开头或 `< 6` 字符的短前缀；若只是模型摘要误漏写，优先核查模型本身或调整 [配置指南](configuration.md) 中的 `auditCoverageScope` / `auditBlockOnLoss`。
+- **红线警示**：普通主对话用户**绝对不要**为了跳过审核而填入 `'user'`、常见动词开头或 `< 6` 字符的短前缀。若只是模型摘要漏写了要求，从 `0.9.0` 起审核只提醒，不会拦下压缩；想减少这类提醒，可以换一个摘要模型，或调整 [配置指南](configuration.md) 中的 `auditCoverageScope`。
 
 ---
 

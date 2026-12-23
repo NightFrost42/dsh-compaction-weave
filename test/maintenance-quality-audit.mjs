@@ -120,13 +120,20 @@ for (const [name, source, candidate, rejection] of [
 ]) {
   try {
     for (const [gate, verdict] of Object.entries(audit(source, candidate))) {
-      assert.equal(verdict.ok, !rejection, `${gate}: ${verdict.code ?? 'accepted'}`);
-      if (!rejection) continue;
-      assert.equal(verdict.code, rejection === 'polarity' ? 'CONSTRAINT_POLARITY_LOST' : 'CONSTRAINT_LOST', gate);
-      if (rejection === 'value') assert.equal(verdict.constraintReason, 'value', gate);
+      assert.equal(verdict.ok, true, `${gate}: ${verdict.code ?? 'accepted'}`);
+      const warnings = verdict.semanticWarnings ?? [];
+      if (!rejection) {
+        assert.equal(warnings.length, 0, `${gate}: unexpected warning ${JSON.stringify(warnings)}`);
+        continue;
+      }
+      const match = rejection === 'polarity'
+        ? warnings.find((w) => w.code === 'CONSTRAINT_POLARITY_LOST')
+        : warnings.find((w) => w.code === 'CONSTRAINT_LOST');
+      assert.ok(match, `${gate}: expected advisory warning for ${rejection}, got ${JSON.stringify(warnings)}`);
+      if (rejection === 'value') assert.equal(match.constraintReason, 'value', gate);
       if (rejection === 'revoked' || rejection === 'missing-source') {
-        assert.equal(verdict.constraintReason, 'provenance', gate);
-        assert.equal(verdict.provenanceKind, rejection, gate);
+        assert.equal(match.constraintReason, 'provenance', gate);
+        assert.equal(match.provenanceKind, rejection, gate);
       }
     }
     results.push({ name, pass: true });

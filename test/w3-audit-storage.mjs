@@ -707,7 +707,7 @@ await test('failure-diagnostics-punctuation-busy-causes-and-backup-restore-unava
   // 4 distinct busy causes (including wrapped cause and combined lock+in-progress message).
   const busyOpenTurn = Object.assign(new Error('manual compaction: the session already has an open turn'), { code: 'busy' });
   assert.equal(
-    failureExplanation(busyOpenTurn),
+    failureExplanation(busyOpenTurn, null, null, { locale: 'zh' }),
     '当前会话存在未结束的对话回合，请等待回复完成后再试。',
   );
 
@@ -716,13 +716,13 @@ await test('failure-diagnostics-punctuation-busy-causes-and-backup-restore-unava
     { code: 'busy' },
   );
   assert.equal(
-    failureExplanation(busyLock),
+    failureExplanation(busyLock, null, null, { locale: 'zh' }),
     '检测到当前会话存在未闭合的压缩锁，请先重新打开会话或重试 /compact 自动恢复。',
   );
 
   const busyActive1 = Object.assign(new Error('manual compaction: compaction already in progress'), { code: 'busy' });
   assert.equal(
-    failureExplanation(busyActive1),
+    failureExplanation(busyActive1, null, null, { locale: 'zh' }),
     '当前会话已有压缩或迁移任务正在运行，请等待完成或在进度卡片中暂停后再试。',
   );
 
@@ -732,7 +732,7 @@ await test('failure-diagnostics-punctuation-busy-causes-and-backup-restore-unava
   });
   assert.equal(
     failureExplanation(busyActive2),
-    '当前会话已有压缩或迁移任务正在运行，请等待完成或在进度卡片中暂停后再试。',
+    '当前会话已有压缩或迁移任务正在运行，请等待完成或在进度卡片中暂停后再试。 A compaction or migration task is already running in this session. Wait or pause it in the progress card.',
   );
 
   const busyFallback = Object.assign(new Error('manual compaction requires an idle agent with no waking queued work'), {
@@ -740,7 +740,7 @@ await test('failure-diagnostics-punctuation-busy-causes-and-backup-restore-unava
   });
   assert.equal(
     failureExplanation(busyFallback),
-    '当前会话正在工作或已有压缩进行中，请空闲后再试。',
+    '当前会话正在工作或已有压缩进行中，请空闲后再试。 This session is busy or compaction is already running. Retry once idle.',
   );
 
   const restoreUnavail = Object.assign(new Error('adapter missing'), { code: 'BACKUP_RESTORE_UNAVAILABLE' });

@@ -161,6 +161,7 @@ function makeSession({ id = `sess-${randomUUID()}` } = {}) {
 
 function makeEngine({ root, extraConfig = {}, streamHandler, resolveModelInfo } = {}) {
   const calls = [];
+  const warnings = [];
   const measure = (session) => {
     const nodes = session.surface.nodes.map((seq) => {
       const msg = session.deriveEventMessage(session.eventAt(seq));
@@ -171,7 +172,7 @@ function makeEngine({ root, extraConfig = {}, streamHandler, resolveModelInfo } 
   const ctx = {
     on() {},
     provide() {},
-    logger: { info() {}, warn() {} },
+    logger: { info() {}, warn: (m) => warnings.push(String(m)) },
     sessions: { async flush() { return true; } },
     tokenMeter: {
       estimateMessage: (msg) => approxTokens(blocksToText(msg?.content)),
@@ -199,7 +200,7 @@ function makeEngine({ root, extraConfig = {}, streamHandler, resolveModelInfo } 
   }).config;
   const engine = new WeaveCompactionEngine(ctx, config);
   engine.historyToolsAvailable = true;
-  return { engine, ctx, calls };
+  return { engine, ctx, calls, warnings };
 }
 
 // ── 1. PR #3 Follow-up: Prompt & Section 6 Placeholder Symmetry ──────────────
@@ -749,34 +750,28 @@ await test('issue6-polarity-error-metadata-and-diagnostic-explanation', async ()
       },
     });
 
-    let caught;
-    try {
-      await fx.engine._compactRegionCore(
-        s.surface.nodes[1],
-        s.surface.nodes.at(-1),
-        { session: s.session, options: { provider: 'p', model: 'm' } },
-        new AbortController().signal,
-        { manual: true, policy: fx.engine.config },
-      );
-    } catch (err) {
-      caught = err;
-    }
-    assert.ok(caught, 'polarity reversal must block even with auditBlockOnLoss: false');
-    assert.equal(caught.code, 'CONSTRAINT_POLARITY_LOST');
-    assert.equal(caught.constraintSeq, userMsg.seq);
-    assert.equal(caught.constraintSourceKind, 'custom-im-bridge');
-    assert.match(caught.message, new RegExp(`seq=${userMsg.seq}`));
-    assert.match(caught.message, /source=custom-im-bridge/);
-
-    const exp = failureExplanation(caught);
+    const res = await fx.engine._compactRegionCore(
+      s.surface.nodes[1],
+      s.surface.nodes.at(-1),
+      { session: s.session, options: { provider: 'p', model: 'm' } },
+      new AbortController().signal,
+      { manual: true, policy: fx.engine.config },
+    );
+    assert.ok(res, 'polarity warning commits with neutral chronological quote anchor');
+    assert.ok(
+      fx.warnings.some((w) => w.includes(`seq=${userMsg.seq}`) && w.includes('source=custom-im-bridge')),
+      `expected logger.warn with seq=${userMsg.seq} and source=custom-im-bridge, got: ${JSON.stringify(fx.warnings)}`,
+    );
+    const exp = failureExplanation({ code: 'CONSTRAINT_POLARITY_LOST', constraintSeq: userMsg.seq, constraintSourceKind: 'custom-im-bridge' });
     assert.match(exp, /CONSTRAINT_POLARITY_LOST/);
     assert.match(exp, new RegExp(`seq=${userMsg.seq}`));
-    assert.match(exp, /source=custom-im-bridge/);
-    assert.match(exp, /auditBlockOnLoss/);
+    assert.match(exp, /仅提醒不阻断/);
     assert.match(exp, /audit-reject/);
-    assert.match(exp, /extraReferenceSourceKinds/);
-    assert.match(exp, /auditEnabled:\s*false/);
+    assert.match(exp, /source=custom-im-bridge/);
     assert.ok(!exp.includes('SECRET_CANARY_TOKEN'), 'diagnostic explanation must NEVER leak user prose');
+    const expZh = failureExplanation({ code: 'CONSTRAINT_POLARITY_LOST', constraintSeq: userMsg.seq, constraintSourceKind: 'custom-im-bridge' }, null, null, { locale: 'zh' });
+    const expEn = failureExplanation({ code: 'CONSTRAINT_POLARITY_LOST', constraintSeq: userMsg.seq, constraintSourceKind: 'custom-im-bridge' }, null, null, { locale: 'en' });
+    assert.ok(expZh.length <= 150 && expEn.length <= 150);
 
     // Continuation path also attaches seq + source without leaking prose
     const contSess = makeSession();
@@ -786,7 +781,9 @@ await test('issue6-polarity-error-metadata-and-diagnostic-explanation', async ()
       'qq-custom',
     );
     contSess.addAssistant('Work. '.repeat(200));
+    const contWarns = [];
     const contCtx = {
+      logger: { warn: (m) => contWarns.push(String(m)) },
       llm: {
         resolveModelInfo: async () => ({ contextWindow: 200000, defaultMaxTokens: 8192 }),
         async *stream() {
@@ -801,29 +798,24 @@ await test('issue6-polarity-error-metadata-and-diagnostic-explanation', async ()
     const contPolicy = resolveConfig({ summaryRetryCount: 0, summaryRetryDelayMs: 0, auditBlockOnLoss: false }).config;
     const contChain = { targets: [{ provider: 'p', model: 'm' }], source: 'session' };
     const contCap = await resolveSummaryCapacity(contCtx, contChain, contPolicy, new AbortController().signal, { singleTarget: true });
-    let contErr;
-    try {
-      await prepareContinuation({
-        ctx: contCtx,
-        agent: { session: contSess.session, options: { provider: 'p', model: 'm' } },
-        session: contSess.session,
-        seqs: [contUser.seq, contSess.surface.nodes.at(-1)],
-        policy: contPolicy,
-        capacity: contCap,
-        chain: contChain,
-        compactionId: 'cont-pol',
-        signal: new AbortController().signal,
-        archiveRoot: join(root, 'cont-sessions'),
-      });
-    } catch (err) {
-      contErr = err;
-    }
-    assert.ok(contErr);
-    assert.equal(contErr.code, 'CONSTRAINT_POLARITY_LOST');
-    assert.equal(contErr.constraintSeq, contUser.seq);
-    assert.equal(contErr.constraintSourceKind, 'qq-custom');
-    assert.ok(!contErr.message.includes('SECRET_CONT_PROSE'));
-    const contExp = failureExplanation(contErr);
+    const contRes = await prepareContinuation({
+      ctx: contCtx,
+      agent: { session: contSess.session, options: { provider: 'p', model: 'm' } },
+      session: contSess.session,
+      seqs: [contUser.seq, contSess.surface.nodes.at(-1)],
+      policy: contPolicy,
+      capacity: contCap,
+      chain: contChain,
+      compactionId: 'cont-pol',
+      signal: new AbortController().signal,
+      archiveRoot: join(root, 'cont-sessions'),
+    });
+    assert.ok(contRes?.checkpointBlocks?.length);
+    assert.ok(
+      contWarns.some((w) => w.includes(`seq=${contUser.seq}`) && w.includes('source=qq-custom')),
+      `expected continuation warn with seq and source=qq-custom, got: ${JSON.stringify(contWarns)}`,
+    );
+    const contExp = failureExplanation({ code: 'CONSTRAINT_POLARITY_LOST', constraintSeq: contUser.seq, constraintSourceKind: 'qq-custom' });
     assert.match(contExp, new RegExp(`seq=${contUser.seq}`));
     assert.match(contExp, /source=qq-custom/);
     assert.ok(!contExp.includes('SECRET_CONT_PROSE'));
@@ -848,8 +840,6 @@ await test('issue4-and-v042-metadata-docs-and-changelog', () => {
   const readmeEn = readFileSync(new URL('README.en.md', rootDir), 'utf8');
   const cfgZh = readFileSync(new URL('docs/configuration.md', rootDir), 'utf8');
   const cfgEn = readFileSync(new URL('docs/en/configuration.md', rootDir), 'utf8');
-  assert.match(readmeZh, /dsh-world/);
-  assert.match(readmeEn, /dsh-world/);
   assert.match(cfgZh, /extraReferenceSourceKinds/);
   assert.match(cfgEn, /extraReferenceSourceKinds/);
 

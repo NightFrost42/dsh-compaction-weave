@@ -104,11 +104,11 @@ await test('W3-1: resolveUiLocale precedence and pure zh/en diagnostics', () => 
   assert.match(diagEn, /Diagnostic ID: d-1/);
   assert.equal(/[\u4e00-\u9fff]/.test(diagEn), false);
 
-  // Locales Section 4 fix + renamed summary model labels
-  assert.match(dictionaries.zh.auditBlockOnLossHint, /第 4 节/);
-  assert.equal(dictionaries.zh.auditBlockOnLossHint.includes('Section 6'), false);
-  assert.match(dictionaries.en.auditBlockOnLossHint, /Section 4/);
-  assert.equal(dictionaries.en.auditBlockOnLossHint.includes('Section 6'), false);
+  // Locales renamed summary model labels; removed audit controls stay absent from dictionaries
+  assert.equal('auditBlockOnLoss' in dictionaries.zh, false);
+  assert.equal('auditExhaustionPolicy' in dictionaries.zh, false);
+  assert.equal('auditBlockOnLoss' in dictionaries.en, false);
+  assert.equal('auditExhaustionPolicy' in dictionaries.en, false);
   assert.equal(dictionaries.zh.provider, '摘要模型供应商');
   assert.equal(dictionaries.zh.model, '摘要模型');
   assert.equal(dictionaries.en.provider, 'Summary Model Provider');
@@ -214,7 +214,7 @@ await test('W3-2: skip-once consumes once, skips soft pressure, refuses RECOVERY
     assert.equal(cmdBlocked.kind, 'error');
     assert.match(cmdBlocked.text, /BREAKER_BLOCK_POLICY/);
     // Even if skip token were somehow planted before breaker tripped, pre-step refuses to bypass block mode.
-    engine._skipOnceSessions.add(session.id);
+    engine._skipOnceSessions.set(session.id, { state: 'armed' });
     await assert.rejects(preStep());
     assert.equal(nextCalls, 2);
     engine.config = { ...engine.config, pressureBreakerAction: prevAction };

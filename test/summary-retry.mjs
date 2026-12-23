@@ -170,11 +170,11 @@ await test('http-402-and-quota-failover-non-snippable-and-429-retry-preserved',a
  assert.equal(isNonSnippableCompactionError({code:'RATE_LIMIT'}),false);
 
  assert.equal(
-  failureExplanation(Object.assign(new Error('billing'),{status:402})),
+  failureExplanation(Object.assign(new Error('billing'),{status:402}), null, null, { locale: 'zh' }),
   '摘要服务额度或余额不足（402/QUOTA），请检查计费额度或更换摘要模型。',
  );
  assert.equal(
-  failureExplanation(Object.assign(new Error('quota'),{code:'ACCOUNT_QUOTA'})),
+  failureExplanation(Object.assign(new Error('quota'),{code:'ACCOUNT_QUOTA'}), null, null, { locale: 'zh' }),
   '摘要服务额度或余额不足（402/QUOTA），请检查计费额度或更换摘要模型。',
  );
 

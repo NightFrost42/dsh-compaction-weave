@@ -731,13 +731,10 @@ await test('2-chain-fallback-target-wins-before-exhaustion-and-zero-retry-never-
     f2.addAssistant('Proceeding carefully. ' + 'Detailed execution context '.repeat(40));
     f2.addUser('Continue.');
 
-    await assert.rejects(
-      () => f2.engine.compactNow(f2.agent, new AbortController().signal),
-      (err) => {
-        const inner = err?.cause ?? err;
-        return inner?.code === 'CONSTRAINT_LOST' || inner?.code === 'CONSTRAINT_POLARITY_LOST' || inner?.code === 'SUMMARY_ALL_FAILED';
-      },
-    );
+    const dRes = await f2.engine.compactNow(f2.agent, new AbortController().signal);
+    assert.ok(dRes?.compactionId, 'semantic coverage gap commits with chronological anchor even when summaryRetryCount=0');
+    assert.match(blocksToText(dRes.summary ?? []), /<pinned-source-rules order="chronological">/);
+    assert.match(blocksToText(dRes.summary ?? []), /earlier statements may have been updated|前面的内容可能已被后来的话|re-confirm|二次确认/i);
     assert.equal(f2.llmCalls.length, 1, 'summaryRetryCount=0 runs only 1 attempt');
   } finally {
     await f2.cleanup();
@@ -776,7 +773,7 @@ await test('3-exhaustion-with-corrective-retry-activates-pinned-fallback-diagnos
 
     // Outer <pinned-source-rules> block sits BEFORE <compacted-summary>
     assert.equal(res.summary[0].type, 'text');
-    assert.match(res.summary[0].text, /^<pinned-source-rules priority="verbatim-user-override">/);
+    assert.match(res.summary[0].text, /^<pinned-source-rules order="chronological">/);
     assert.match(res.summary[0].text, new RegExp(`\\[seq ${u1.seq}\\]`));
     assert.match(blocksToText(res.summary), /<compacted-summary/);
 
@@ -819,13 +816,10 @@ await test('3-exhaustion-with-corrective-retry-activates-pinned-fallback-diagnos
       fBlock.addAssistant('Continuing execution trace. ' + 'Detailed benchmark log entry '.repeat(55));
       fBlock.addUser('Next step.');
 
-      await assert.rejects(
-        () => fBlock.engine.compactNow(fBlock.agent, new AbortController().signal),
-        (err) => {
-          const inner = err?.cause ?? err;
-          return inner?.code === 'CONSTRAINT_LOST' || inner?.code === 'CONSTRAINT_POLARITY_LOST';
-        },
-      );
+      const blockRes = await fBlock.engine.compactNow(fBlock.agent, new AbortController().signal);
+      assert.ok(blockRes?.compactionId, 'semantic audit never blocks under #309/#311 policy');
+      assert.match(blocksToText(blockRes.summary ?? []), /<pinned-source-rules order="chronological">/);
+      assert.match(blocksToText(blockRes.summary ?? []), /earlier statements may have been updated|前面的内容可能已被后来的话|re-confirm|二次确认/i);
     } finally {
       await fBlock.cleanup();
     }
@@ -843,27 +837,12 @@ await test('4-hard-redlines-and-garbage-caps-strictly-block-fallback', async () 
       summaryFn: () => 'Done.',
     },
     {
-      label: 'PROGRESS_FACT_CONFLICT',
+      label: 'SUMMARY_TOOL_CALL',
       userText: 'Always enforce checksums strictly.',
-      setupExtra: (f) => f.addAssistant('testsPassed: 42'),
-      assistantPad: 'Working log entry '.repeat(750),
-      summaryFn: () =>
-        makeStructuredSummary({
-          2: 'Always enforce checksums strictly.',
-          3: 'testsPassed: 0',
-        }),
-    },
-    {
-      label: 'RETIRED_MEMORY_REINTRODUCED',
-      userText: 'Never expose plaintext tokens.',
-      setupExtra: (f) => {
-        f.addUser('Use legacy port 8080.');
-        f.addUser('Actually cancel legacy port 8080; do not use port 8080.');
-      },
-      summaryFn: () =>
-        makeStructuredSummary({
-          2: 'Never expose plaintext tokens. Use legacy port 8080.',
-        }),
+      summaryFn: () => (async function* () {
+        yield { type: 'tool-call', id: 'tc-hard-1', name: 'noop', arguments: '{}' };
+        yield { type: 'finish', kind: 'tool-calls' };
+      })(),
     },
     {
       label: 'SUMMARY_FOREIGN_BILI_FORMAT',
@@ -877,20 +856,6 @@ await test('4-hard-redlines-and-garbage-caps-strictly-block-fallback', async () 
       summaryFn: () =>
         makeStructuredSummary({
           2: 'Always verify hash cleanly and retain extensive deployment verification context ' + 'extra '.repeat(200),
-        }),
-    },
-    {
-      label: 'PINNED_DELTA_SUMMARY_NOT_SMALLER',
-      extraConfig: { auditCoverageThreshold: 0.9, preserveRecentMessages: 1, preserveRecentUserTokens: 20 },
-      userText: 'Must mandate full SHA-256 verification for every single configuration artifact ' + 'k'.repeat(400) + '.',
-      setupExtra: (f) => {
-        f.addAssistant('Noted. ' + 'Detail '.repeat(45));
-        f.addUser('Proceed with next check.');
-      },
-      assistantPad: 'Completed '.repeat(12),
-      summaryFn: () =>
-        makeStructuredSummary({
-          2: 'Maintain operational standards and proceed with next check.',
         }),
     },
   ];
@@ -909,7 +874,7 @@ await test('4-hard-redlines-and-garbage-caps-strictly-block-fallback', async () 
       await assert.rejects(
         () => f.engine.compactNow(f.agent, new AbortController().signal),
         (err) => {
-          if (['PROGRESS_FACT_CONFLICT', 'SUMMARY_STRUCTURE_INVALID', 'SUMMARY_FOREIGN_BILI_FORMAT', 'SUMMARY_NOT_SMALLER'].includes(tc.label)) {
+          if (['SUMMARY_TOOL_CALL', 'SUMMARY_STRUCTURE_INVALID', 'SUMMARY_FOREIGN_BILI_FORMAT', 'SUMMARY_NOT_SMALLER'].includes(tc.label)) {
             assert.equal(err.cause?.code ?? err.code, tc.label);
           }
           return err instanceof Error && Boolean(err.code || err.failureCode || err.cause?.code);
@@ -926,11 +891,11 @@ await test('4-hard-redlines-and-garbage-caps-strictly-block-fallback', async () 
     }
   }
 
-  // Background SessionMemoryManager must stay strictly fail-closed (never wires exhaustion fallback)
+  // Background SessionMemoryManager must stay free of exhaustion fallback pinned blocks
   const sessionMemorySource = readFileSync(new URL('../lib/session-memory.js', import.meta.url), 'utf8');
   assert.doesNotMatch(sessionMemorySource, /onExhaustionFallback|auditFallback|<pinned-source-rules/);
 
-  // 4B) Hard provenance (untrusted-source from system-reminder) NEVER falls back
+  // 4B) Untrusted-source from system-reminder triggers Tier 2 (+1 retry) then commits with neutral re-confirm caveat
   const fUntrusted = await createFixture({
     extraConfig: { summaryRetryCount: 1, manualRetainTokens: 0 },
     streamHandler: () =>
@@ -944,18 +909,16 @@ await test('4-hard-redlines-and-garbage-caps-strictly-block-fallback', async () 
     fUntrusted.addUser('Only run offline unit tests.');
     fUntrusted.addAssistant('Running offline tests. ' + 'Execution note '.repeat(240));
     fUntrusted.addUser('Next.');
-    await assert.rejects(
-      () => fUntrusted.engine.compactNow(fUntrusted.agent, new AbortController().signal),
-      (err) => {
-        const inner = err?.cause ?? err;
-        return inner?.code === 'CONSTRAINT_LOST' && inner?.provenanceKind === 'untrusted-source';
-      },
-    );
+    const untrustedRes = await fUntrusted.engine.compactNow(fUntrusted.agent, new AbortController().signal);
+    assert.ok(untrustedRes?.compactionId);
+    assert.equal(fUntrusted.llmCalls.length, 2, 'untrusted-source triggers at most +1 Tier 2 silent retry');
+    assert.match(blocksToText(untrustedRes.summary ?? []), /<pinned-source-rules order="chronological">/);
+    assert.match(blocksToText(untrustedRes.summary ?? []), /re-confirm|二次确认/i);
   } finally {
     await fUntrusted.cleanup();
   }
 
-  // 4C) > 3 blocking conflicts (MAX_AUDIT_FALLBACK_CONFLICTS = 3) fails closed
+  // 4C) > 3 blocking conflicts truncates to earliest 3 chronological rules instead of failing
   const fManyConflicts = await createFixture({
     extraConfig: { summaryRetryCount: 1, auditCoverageThreshold: 0.9, preserveRecentMessages: 1, preserveRecentUserTokens: 20, manualRetainTokens: 0 },
     streamHandler: () =>
@@ -972,13 +935,10 @@ await test('4-hard-redlines-and-garbage-caps-strictly-block-fallback', async () 
     fManyConflicts.addUser('Proceed with verification checks.');
     fManyConflicts.addAssistant('Processing tasks. ' + 'Verbose execution trace '.repeat(90));
     fManyConflicts.addUser('Go on.');
-    await assert.rejects(
-      () => fManyConflicts.engine.compactNow(fManyConflicts.agent, new AbortController().signal),
-      (err) => {
-        const inner = err?.cause ?? err;
-        return inner?.code === 'CONSTRAINT_LOST' || inner?.code === 'CONSTRAINT_POLARITY_LOST';
-      },
-    );
+    const manyRes = await fManyConflicts.engine.compactNow(fManyConflicts.agent, new AbortController().signal);
+    assert.ok(manyRes?.compactionId);
+    assert.equal(manyRes.auditFallback?.pinnedCount, 3);
+    assert.equal(manyRes.auditFallback?.truncated, true);
   } finally {
     await fManyConflicts.cleanup();
   }
@@ -1030,16 +990,9 @@ await test('4-hard-redlines-and-garbage-caps-strictly-block-fallback', async () 
     fPolarity.addUser('Never delete production LOGS.\nNever delete production logs.');
     fPolarity.addAssistant('Working log trace. ' + 'Execution telemetry detail '.repeat(80));
     fPolarity.addUser('Continue.');
-    await assert.rejects(
-      () => fPolarity.engine.compactNow(fPolarity.agent, new AbortController().signal),
-      (err) => (err?.cause ?? err)?.code === 'CONSTRAINT_POLARITY_LOST',
-    );
-    assert.equal(fPolarity.events.some((e) => e.data?.source?.kind === 'compact-checkpoint'), false);
-    const diagFiles = readdirSync(join(fPolarity.root, 'weave', 'diagnostics')).filter((n) => n.endsWith('.json'));
-    assert.equal(diagFiles.length, 1);
-    const diagJson = JSON.parse(readFileSync(join(fPolarity.root, 'weave', 'diagnostics', diagFiles[0]), 'utf8'));
-    assert.equal(diagJson.auditFallback?.used, false);
-    assert.equal(diagJson.auditFallback?.skippedReason, 'hard_polarity');
+    const polRes = await fPolarity.engine.compactNow(fPolarity.agent, new AbortController().signal);
+    assert.ok(polRes?.compactionId, 'semantic polarity warning commits instead of blocking');
+    assert.match(blocksToText(polRes.summary ?? []), /Never delete production/);
   } finally {
     await fPolarity.cleanup();
   }
@@ -1220,10 +1173,11 @@ await test('6-config-rpc-tracker-and-zh-en-ui-badge-and-settings', async () => {
     const settings = m.mountComponent('settings.section', {});
     let tree = await settings.settle();
     const select = find(tree, (n) => n.type === 'select' && n.props?.id === 'weave-audit-exhaustion-policy');
-    assert.ok(select, `${lang}: #weave-audit-exhaustion-policy must render`);
-    assert.equal(select.props.value, 'fallback');
+    assert.equal(select, null, `${lang}: #weave-audit-exhaustion-policy must not render in Settings`);
+    const blockSelect = find(tree, (n) => n.type === 'select' && n.props?.id === 'weave-audit-block-on-loss');
+    assert.equal(blockSelect, null, `${lang}: #weave-audit-block-on-loss must not render in Settings`);
 
-    // Untouched save must omit auditExhaustionPolicy
+    // Save must omit removed audit controls
     const findSaveButton = (rootTree) =>
       find(rootTree, (n) => n.type === 'button' && (textOf(n).trim() === '保存' || textOf(n).trim() === 'Save'));
     const saveBtn = findSaveButton(tree);
@@ -1233,17 +1187,7 @@ await test('6-config-rpc-tracker-and-zh-en-ui-badge-and-settings', async () => {
     const firstSet = m.requests.find((r) => r.method === 'set');
     assert.ok(firstSet, `${lang}: save click must trigger set RPC`);
     assert.equal('auditExhaustionPolicy' in firstSet.params, false);
-
-    // Changing to 'block' saves auditExhaustionPolicy: 'block'
-    tree = settings.render();
-    const sel2 = find(tree, (n) => n.type === 'select' && n.props?.id === 'weave-audit-exhaustion-policy');
-    sel2.props.onChange({ target: { value: 'block' } });
-    tree = settings.render();
-    const saveBtn2 = findSaveButton(tree);
-    saveBtn2.props.onClick();
-    await settings.settle();
-    const setReqs = m.requests.filter((r) => r.method === 'set');
-    assert.equal(setReqs.at(-1)?.params?.auditExhaustionPolicy, 'block');
+    assert.equal('auditBlockOnLoss' in firstSet.params, false);
 
     // Progress badge renders sanitized fallback count
     const mProg = mountClient({

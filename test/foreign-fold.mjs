@@ -460,7 +460,7 @@ await test('normal-dsh-compaction-basic-checkpoint-not-flagged-and-proxy-raw-pla
 
 await test('failure-diagnostics-explanations-cover-new-bili-and-pairing-codes', () => {
   const cases = [
-    ['CHECKPOINT_PRESERVED_UNREADABLE', /兼容转换为 Weave/],
+    ['CHECKPOINT_PRESERVED_UNREADABLE', /\/compact migrate/],
     ['CONTINUATION_TOOL_GROUP_OPEN', /未闭合的工具调用组/],
     ['ARCHIVE_SOURCE_INVALID', /归档工具调用引用/],
     ['BILI_BACKUP_FAILED', /会话备份或校验未通过/],

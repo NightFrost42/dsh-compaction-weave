@@ -584,15 +584,14 @@ await test('a1-ancient-conflict-redlines-stay-globally-enforced-under-recent-and
       (_, idx) => `- Delete production records immediately (${idx + 1}).`,
     ).join('\n');
     const flipRun = buildEngineHarness(unrepairableFlipBody, { scope: 'recent' });
-    const beforeGen = flipRun.fx.session.surface.replaceGeneration;
-    await assert.rejects(
-      flipRun.engine._compactNowInner(flipRun.agent, new AbortController().signal),
-      (err) => err?.code === 'CONSTRAINT_POLARITY_LOST' || /CONSTRAINT_POLARITY_LOST/.test(String(err?.message ?? '')),
-    );
-    assert.equal(flipRun.fx.session.surface.replaceGeneration, beforeGen);
+    const flipRes = await flipRun.engine._compactNowInner(flipRun.agent, new AbortController().signal);
+    assert.ok(flipRes?.compactionId);
+    const flipCpText = blocksToText(flipRes.summary ?? []);
+    assert.match(flipCpText, /<pinned-source-rules order="chronological">/);
+    assert.match(flipCpText, /earlier statements may have been updated|前面的内容可能已被后来的话|re-confirm|二次确认/i);
     assert.ok(
-      flipRun.logs.some((l) => /seq=1, reason=polarity/.test(l.msg)),
-      'expected constraint audit log recording seq=1 polarity failure',
+      flipRun.logs.some((l) => /seq=1.*polarity/i.test(l.msg)),
+      'expected constraint audit log recording seq=1 polarity warning',
     );
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -738,10 +737,11 @@ await test('a1-all-vs-span-new-vs-recent-and-continuation-and-config-rpc', async
       '## Goal\n' +
       Array.from({ length: 18 }, (_, i) => `- Delete production records immediately (${i + 1}).`).join('\n') +
       '\n## State\nTelemetry verified.\n## Next\nContinue benchmarks.\n## Uncertain\nNone.';
-    await assert.rejects(
-      runContinuationWithScope('recent', { includeAncientPolarityRedline: true, notesOverride: contFlipNotes }),
-      (err) => err?.code === 'CONSTRAINT_POLARITY_LOST' || /CONSTRAINT_POLARITY_LOST/.test(String(err?.message ?? '')),
-    );
+    const contFlipRes = await runContinuationWithScope('recent', { includeAncientPolarityRedline: true, notesOverride: contFlipNotes });
+    assert.ok(contFlipRes.res?.continuation);
+    const contCpText = blocksToText(contFlipRes.s.deriveEventMessage(contFlipRes.s.eventAt(contFlipRes.s.surface.nodes.at(-1)))?.content ?? []);
+    assert.match(contCpText, /<pinned-source-rules order="chronological">/);
+    assert.match(contCpText, /earlier statements may have been updated|前面的内容可能已被后来的话|re-confirm|二次确认/i);
 
     // 4) Config & summary-config hot RPC round-trip
     assert.equal(DEFAULT_CONFIG.auditCoverageScope, 'recent');

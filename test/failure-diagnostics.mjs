@@ -223,10 +223,11 @@ await test('engine-resolveSpec-tracks-and-clears-windowLookupFailure-in-diagnost
 await test('provenance-untrusted-and-revoked-guidance-qualifies-external-bridge-config',()=>{
  for(const provenanceKind of['untrusted-source','revoked']){
   const text=failureExplanation(err('CONSTRAINT_LOST',{constraintReason:'provenance',provenanceKind,provenanceLine:'用户已同意改为每晚发两条评论。'}));
-  assert.match(text,/仅当 audit-reject 显示命中源确实属于第三方外部桥接通道/);
-  assert.match(text,/普通主对话用户请勿盲目填写/);
-  assert.match(text,/extraReferenceSourceKinds/);
-  assert.match(text,/extraReferencePrefixes/);
+  assert.match(text,/仅提醒不阻断/);
+  assert.match(text,/二次确认/);
+  assert.match(text,/audit-reject/);
+  assert.ok(failureExplanation(err('CONSTRAINT_LOST',{constraintReason:'provenance',provenanceKind}),null,null,{locale:'zh'}).length<=150);
+  assert.ok(failureExplanation(err('CONSTRAINT_LOST',{constraintReason:'provenance',provenanceKind}),null,null,{locale:'en'}).length<=150);
  }
 });
 await test('extractPluginStackFrame-captures-lib-subdirectory-frames-and-filters-external-paths',async()=>{

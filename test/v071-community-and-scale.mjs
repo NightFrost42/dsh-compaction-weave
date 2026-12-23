@@ -789,7 +789,7 @@ await test('m7-structured-telemetry-s2-and-stage1-zero-prose-leakage', async () 
 
     assert.equal(res.stagePath, 's2-llm');
     assert.equal(res.summaryInputMode, 'compact');
-    assert.equal(res.auditRejectCount, 1);
+    assert.equal(res.auditRejectCount, 0);
     assert.equal(res.auditFallbackUsed, false);
     assert.ok(Number.isFinite(res.beforeTokens) && res.beforeTokens > 0);
     assert.ok(Number.isFinite(res.afterTokens) && res.afterTokens > 0);
@@ -802,7 +802,8 @@ await test('m7-structured-telemetry-s2-and-stage1-zero-prose-leakage', async () 
     const telEvents = traceEvents.filter((e) => e.stage === 'compactionTelemetry');
     assert.equal(telEvents.length, 1);
     assert.equal(telEvents[0].stagePath, 's2-llm');
-    assert.equal(telEvents[0].auditRejectCount, 1);
+    assert.equal(telEvents[0].auditRejectCount, 0);
+    assert.equal(streamAttempt, 1);
     const dumped = JSON.stringify(traceEvents);
     assert.equal(dumped.includes('KEEP_SECRET_PROSE_TOKEN_987123'), false, 'Telemetry trace must NEVER leak prose');
 
@@ -856,7 +857,7 @@ await test('m7-structured-telemetry-s2-and-stage1-zero-prose-leakage', async () 
 
     // combineCompactionResults aggregates breakdown & auditRejectCount cleanly
     const combined = combineCompactionResults([res, { ...res, compactionId: 'c2', auditRejectCount: 2, auditFallbackUsed: true }]);
-    assert.equal(combined.auditRejectCount, 3);
+    assert.equal(combined.auditRejectCount, 2);
     assert.equal(combined.auditFallbackUsed, true);
     assert.equal(combined.checkpointBreakdownBytes.proseBytes, res.checkpointBreakdownBytes.proseBytes * 2);
 
@@ -1025,7 +1026,6 @@ await test('m7-compact-telemetry-receipt-and-diagnostic-json-zero-prose', async 
     assert.equal(defaultRes.kind, 'success');
     assert.match(defaultRes.text, /路径：s2-llm/);
     assert.match(defaultRes.text, /输入：compact/);
-    assert.match(defaultRes.text, /审计重试：1 次/);
     assert.equal(defaultRes.text.includes('构成：散文'), false);
     assert.equal(defaultRes.text.includes('受控兜底：是'), false);
     assert.equal(defaultRes.text.includes('CONFIDENTIAL_RECEIPT_PROSE_771122'), false);
@@ -1447,10 +1447,10 @@ await test('issue34-per-attempt-fallback-skipped-vs-aggregate-audit-reject-dump'
     );
     const first = parsedDumps.find((d) => d.attempt === 1)?.data;
     const second = parsedDumps.find((d) => d.attempt === 2)?.data;
-    assert.equal(first.audit.attemptFallbackSkippedReason, 'hard_conflict', 'Attempt 1 must preserve its own hard_conflict reason');
-    assert.equal(first.audit.auditFallbackSkippedReason, 'hard_polarity', 'Aggregate final reason remains backward-compatible');
-    assert.equal(second.audit.attemptFallbackSkippedReason, 'hard_polarity');
-    assert.equal(second.audit.auditFallbackSkippedReason, 'hard_polarity');
+    assert.equal(first.audit.attemptFallbackSkippedReason, null);
+    assert.equal(first.audit.auditFallbackSkippedReason, null);
+    assert.equal(second.audit.attemptFallbackSkippedReason, null);
+    assert.equal(second.audit.auditFallbackSkippedReason, null);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1463,8 +1463,10 @@ await test('issue34-failure-explanation-distinguishes-coverage-vs-value-vs-polar
     constraintReason: 'coverage',
   });
   const covText = failureExplanation(covErr);
-  assert.match(covText, /auditBlockOnLoss: false/);
-  assert.match(covText, /设置 → 上下文压缩/);
+  assert.match(covText, /CONSTRAINT_LOST/);
+  assert.match(covText, /仅提醒不阻断/);
+  assert.ok(failureExplanation(covErr, null, null, { locale: 'zh' }).length <= 150);
+  assert.ok(failureExplanation(covErr, null, null, { locale: 'en' }).length <= 150);
 
   const valErr = Object.assign(new Error('audit value conflict (seq=6, reason=value)'), {
     code: 'CONSTRAINT_LOST',
@@ -1473,14 +1475,10 @@ await test('issue34-failure-explanation-distinguishes-coverage-vs-value-vs-polar
     constraintSourceKind: 'qq-bridge',
   });
   const valText = failureExplanation(valErr);
-  assert.match(valText, /CONSTRAINT_LOST，reason=value, seq=6, source=qq-bridge/);
-  assert.match(valText, /auditBlockOnLoss: false 仅放宽覆盖率（coverage）漏写，不会放行数值/);
-  assert.doesNotMatch(valText, /热关闭「要求保留审计拦截/);
-  assert.match(valText, /extraReferenceSourceKinds/);
-  assert.match(valText, /auditEnabled: false/);
-  assert.match(valText, /auditInstructionProvenance/);
-  assert.match(valText, /validateProgressFacts/);
-  assert.match(valText, /第 4 节（v2 近期原话锚点）/);
+  assert.match(valText, /reason=value, seq=6, source=qq-bridge/);
+  assert.match(valText, /仅提醒不阻断/);
+  assert.ok(failureExplanation(valErr, null, null, { locale: 'zh' }).length <= 150);
+  assert.ok(failureExplanation(valErr, null, null, { locale: 'en' }).length <= 150);
 
   const polErr = Object.assign(new Error('polarity flipped (seq=7, source=user)'), {
     code: 'CONSTRAINT_POLARITY_LOST',
@@ -1489,9 +1487,9 @@ await test('issue34-failure-explanation-distinguishes-coverage-vs-value-vs-polar
   });
   const polText = failureExplanation(polErr);
   assert.match(polText, /CONSTRAINT_POLARITY_LOST/);
-  assert.match(polText, /auditInstructionProvenance/);
-  assert.match(polText, /validateProgressFacts/);
-  assert.match(polText, /第 4 节（v2 近期原话锚点）/);
+  assert.match(polText, /仅提醒不阻断/);
+  assert.ok(failureExplanation(polErr, null, null, { locale: 'zh' }).length <= 150);
+  assert.ok(failureExplanation(polErr, null, null, { locale: 'en' }).length <= 150);
 });
 
 await test('issue34-readEntryName-multi-path-sanitization-and-fallback', () => {

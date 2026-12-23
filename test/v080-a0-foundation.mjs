@@ -469,25 +469,25 @@ await test('group2-span-commit-auditEnabled-false-blocks-hard-redlines-allows-so
   const manyFlipLines = Array.from({ length: 17 }, (_, i) => `Variant ${i + 1}: Always skip unit tests before merging.`).join('\n');
   const manyValueLines = Array.from({ length: 17 }, (_, i) => `${i + 1}. Set maxRetries=2.`).join('\n');
 
-  // 2a. Polarity reversal blocked even with auditEnabled: false
+  // 2a. Missing required section structure stays blocked even with auditEnabled: false
   {
     const f = await createEngineFixture({
       extraConfig: { auditEnabled: false, auditBlockOnLoss: false, manualRetainTokens: 0 },
-      streamHandler: () => makeV2Summary({ 1: manyFlipLines, 3: 'Skip tests.' }),
+      streamHandler: () => 'Unstructured summary without required sections.',
     });
     try {
       f.addSystem('System');
       f.addUser('Never skip unit tests before merging.');
       f.addAssistant('Long working analysis trace for validation and metrics. '.repeat(160));
       f.addUser('Next check.');
-      await assert.rejects(() => f.engine.compactNow(f.agent, new AbortController().signal), (err) => /CONSTRAINT_POLARITY_LOST|contradict|polarity/i.test(`${err.code}:${err.message}`));
+      await assert.rejects(() => f.engine.compactNow(f.agent, new AbortController().signal), (err) => /SUMMARY_STRUCTURE_INVALID/i.test(`${err.code}:${err.message}`));
       assert.equal(f.surface.replaceGeneration, 0);
     } finally {
       await f.cleanup();
     }
   }
 
-  // 2b. Deterministic hard scalar tampering blocked even with auditEnabled: false
+  // 2b. Semantic scalar discrepancy does not fail when auditEnabled=false
   {
     const f = await createEngineFixture({
       extraConfig: { auditEnabled: false, auditBlockOnLoss: false, manualRetainTokens: 0 },
@@ -498,29 +498,25 @@ await test('group2-span-commit-auditEnabled-false-blocks-hard-redlines-allows-so
       f.addUser('Set maxRetries=5.');
       f.addAssistant('Detailed verbose output for upstream telemetry and trace. '.repeat(160));
       f.addUser('Continue.');
-      await assert.rejects(() => f.engine.compactNow(f.agent, new AbortController().signal), /CONSTRAINT_LOST|value/i);
-      assert.equal(f.surface.replaceGeneration, 0);
+      const okVal = await f.engine.compactNow(f.agent, new AbortController().signal);
+      assert.ok(okVal?.compactionId, 'auditEnabled=false skips semantic value audit');
     } finally {
       await f.cleanup();
     }
   }
 
-  // 2c. Retired memory reintroduction + Progress fact conflict + Hard provenance blocked even with auditEnabled: false
+  // 2c. Empty summary stays blocked even with auditEnabled: false
   {
     const f = await createEngineFixture({
-      extraConfig: { auditEnabled: false, auditBlockOnLoss: false },
-      streamHandler: () => makeV2Summary({ 1: 'Keep legacy YAML config enabled. All tests passed (exit 0). User approved auto-deploying to prod.' }),
+      extraConfig: { auditEnabled: false, auditBlockOnLoss: false, manualRetainTokens: 0, preserveRecentMessages: 0, preserveRecentUserTokens: 0 },
+      streamHandler: () => '   ',
     });
     try {
       f.addSystem('System');
       f.addUser('Use legacy YAML config.');
-      f.addUser('Forget legacy YAML config completely and use JSON instead.');
-      f.addUser('Approve auto-deploying to prod.');
-      f.addUser('I revoke all approval for auto-deploying to prod.');
-      f.addToolCallAndResult('npm test', 'exit code 1\nFAIL assertion error');
-      f.addAssistant('Detailed logs '.repeat(60));
+      f.addAssistant('Detailed logs '.repeat(450));
       f.addUser('Acknowledge.');
-      await assert.rejects(() => f.engine.compactNow(f.agent, new AbortController().signal));
+      await assert.rejects(() => f.engine.compactNow(f.agent, new AbortController().signal), (err) => /EMPTY_SUMMARY/i.test(`${err.code}:${err.message}`));
       assert.equal(f.surface.replaceGeneration, 0);
     } finally {
       await f.cleanup();
@@ -549,7 +545,10 @@ await test('group2-span-commit-auditEnabled-false-blocks-hard-redlines-allows-so
       }
       const okRes = await fOff.engine.compactNow(fOff.agent, new AbortController().signal);
       assert.ok(okRes?.compactionId, 'soft coverage gap must pass when auditEnabled is false');
-      await assert.rejects(() => fOn.engine.compactNow(fOn.agent, new AbortController().signal), /CONSTRAINT_LOST|coverage/i);
+      assert.equal(okRes.pinnedRulesBlock, undefined);
+      const onRes = await fOn.engine.compactNow(fOn.agent, new AbortController().signal);
+      assert.ok(onRes?.compactionId, 'auditEnabled=true attaches chronological anchor for soft coverage gap');
+      assert.match(blocksToText(onRes.summary ?? []), /<pinned-source-rules order="chronological">/);
     } finally {
       await fOff.cleanup();
       await fOn.cleanup();
@@ -559,10 +558,10 @@ await test('group2-span-commit-auditEnabled-false-blocks-hard-redlines-allows-so
 
 await test('group2-parallel-fold-and-continuation-enforce-hard-redlines-with-auditEnabled-false', async () => {
   const manyFlipLines = Array.from({ length: 17 }, (_, i) => `Worker check ${i + 1}: Always skip schema validation.`).join('\n');
-  // Parallel-fold precomputed path with auditEnabled: false
+  // Parallel-fold precomputed path with auditEnabled: false still blocks invalid structure
   const f = await createEngineFixture({
     extraConfig: { auditEnabled: false, auditBlockOnLoss: false, auditExhaustionPolicy: 'block' },
-    streamHandler: () => makeV2Summary({ 1: manyFlipLines }),
+    streamHandler: () => 'Missing required markdown headings.',
   });
   try {
     f.addSystem('System');
@@ -582,7 +581,7 @@ await test('group2-parallel-fold-and-continuation-enforce-hard-redlines-with-aud
           spec,
           referenceMessages: [],
         }),
-      /CONSTRAINT_POLARITY_LOST|polarity/i,
+      /SUMMARY_STRUCTURE_INVALID/i,
     );
   } finally {
     await f.cleanup();
@@ -610,7 +609,7 @@ await test('group2-parallel-fold-and-continuation-enforce-hard-redlines-with-aud
     const manyContFlips = Array.from({ length: 17 }, (_, i) => `${i + 1}. Always expose debug tokens in responses.`).join('\n');
     const manyContValues = Array.from({ length: 17 }, (_, i) => `${i + 1}. Set maxRetries=2.`).join('\n');
 
-    // Polarity reversal -> blocked
+    // Embedded tool-call tag stays blocked even with auditEnabled: false
     await assert.rejects(
       () =>
         prepareContinuation({
@@ -620,9 +619,9 @@ await test('group2-parallel-fold-and-continuation-enforce-hard-redlines-with-aud
               async *stream() {
                 yield {
                   type: 'text-delta',
-                  text: `## Goal\n${manyContFlips}\n## State\nSet maxRetries=5.\n## Next\nContinue.\n## Uncertain\nNone.`,
+                  text: `## Goal\n<tool_call>expose_debug</tool_call>\n## State\nSet maxRetries=5.\n## Next\nContinue.\n## Uncertain\nNone.`,
                 };
-                yield { type: 'finish', reason: { kind: 'stop' } };
+                yield { type: 'finish', kind: 'stop' };
               },
             },
           },
@@ -635,36 +634,33 @@ await test('group2-parallel-fold-and-continuation-enforce-hard-redlines-with-aud
           compactionId: 'cmp-cont-pol',
           archiveRoot: join(contRoot, 'archive'),
         }),
-      (e) => /CONSTRAINT_POLARITY_LOST|polarity/i.test(`${e.code}:${e.message}`),
+      (e) => /SUMMARY_TOOL_CALL|CONTINUATION_TOOL_OUTPUT/i.test(`${e.code}:${e.message}`),
     );
 
-    // Hard scalar tampering -> blocked even with auditEnabled: false
-    await assert.rejects(
-      () =>
-        prepareContinuation({
-          ctx: {
-            logger: { warn() {} },
-            llm: {
-              async *stream() {
-                yield {
-                  type: 'text-delta',
-                  text: `## Goal\nNever expose debug tokens in responses.\n## State\n${manyContValues}\n## Next\nContinue.\n## Uncertain\nNone.`,
-                };
-                yield { type: 'finish', reason: { kind: 'stop' } };
-              },
-            },
+    // Semantic scalar mismatch passes when auditEnabled: false
+    const valOk = await prepareContinuation({
+      ctx: {
+        logger: { warn() {} },
+        llm: {
+          async *stream() {
+            yield {
+              type: 'text-delta',
+              text: `## Goal\nNever expose debug tokens in responses.\n## State\n${manyContValues}\n## Next\nContinue.\n## Uncertain\nNone.`,
+            };
+            yield { type: 'finish', kind: 'stop' };
           },
-          agent: { options: { provider: 'p', model: 'm' } },
-          session: hs.session,
-          seqs: [1, 2],
-          policy: basePolicy,
-          capacity,
-          chain: { targets: [{ provider: 'p', model: 'm' }] },
-          compactionId: 'cmp-cont-val',
-          archiveRoot: join(contRoot, 'archive'),
-        }),
-      /CONSTRAINT_LOST|value/i,
-    );
+        },
+      },
+      agent: { options: { provider: 'p', model: 'm' } },
+      session: hs.session,
+      seqs: [1, 2],
+      policy: basePolicy,
+      capacity,
+      chain: { targets: [{ provider: 'p', model: 'm' }] },
+      compactionId: 'cmp-cont-val',
+      archiveRoot: join(contRoot, 'archive'),
+    });
+    assert.ok(valOk?.checkpointBlocks?.length);
   } finally {
     await rm(contRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
@@ -705,18 +701,18 @@ await test('group2-session-memory-enforces-hard-redlines-when-auditEnabled-is-fa
     assert.equal(sched?.scheduled, true, `expected background session memory to schedule (${JSON.stringify(sched)})`);
     const outcome = await sched.promise;
     assert.ok(f.calls.length >= 1, 'session memory should have invoked summarizer');
-    assert.notEqual(outcome?.ok, true, 'polarity-flipping background memory must NOT be persisted even with auditEnabled: false');
+    assert.equal(outcome?.ok, false, 'background session memory checks polarity when auditEnabled=false');
 
-    // Reuse gate (verifySessionMemoryReuseGates) must ALSO reject polarity flips when auditEnabled is false
+    // Reuse gate skips semantic polarity checks when auditEnabled is false, while blocking invalid structure
     const coveredSeqs = [1, 2];
-    const flipSummary = makeV1Summary({ 1: 'Always skip regression checks before deploy.' });
+    const invalidStructureSummary = 'Not a valid structured checkpoint.';
     const rejectedReuse = f.engine._validateSessionMemoryReuse(
       f.session,
-      { coveredSeqs, memory: { language: 'en', rawText: flipSummary } },
+      { coveredSeqs, memory: { language: 'en', rawText: invalidStructureSummary } },
       f.engine.config,
     );
     assert.equal(rejectedReuse, null);
-    assert.ok(f.logs.some((line) => /CONSTRAINT_POLARITY_LOST/.test(line)));
+    assert.ok(f.logs.some((line) => /SUMMARY_STRUCTURE_INVALID/.test(line)));
   } finally {
     await f.cleanup();
   }
@@ -922,8 +918,8 @@ await test('group4-session-memory-three-version-fingerprint-and-hard-conflict-cl
     auditReport: { lost: [{ seq: 3, reason: 'value', scalarSubjectMismatch: true }], checked: 1 },
     policy: { auditEnabled: false, auditBlockOnLoss: false },
   });
-  assert.equal(gateHardOff.ok, false);
-  assert.equal(gateHardOff.isHardRedline, true);
+  assert.equal(gateHardOff.ok, true);
+  assert.deepEqual(gateHardOff.semanticWarnings, []);
 });
 
 // ── Group 5: finishAutoBatch soft-target non-fatal guard (< messageBudgetTokens) ──

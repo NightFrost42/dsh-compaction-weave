@@ -1461,7 +1461,7 @@ await test('continuation-pending-source-changed-explanation-and-orphaned-pending
     assert.match(msg, /原对话历史完整保留未被破坏/);
     assert.match(msg, /\/compact discard/);
     assert.doesNotMatch(msg, /\/compact reset/);
-    assert.match(msg, /放弃/);
+    assert.match(msg, /清理旧断点|放弃/);
   }
 
   const f = await createFixture({ groups: 3, groupSize: 10000 });

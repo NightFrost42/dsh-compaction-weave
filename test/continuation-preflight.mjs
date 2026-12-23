@@ -57,7 +57,7 @@ for(const continuation of [true,false])await test('incremental-'+(continuation?'
  try{await f.engine._compactRegionCore(start,end,f.agent,new AbortController().signal,{manual:true,policy:f.engine.config,continuation});}catch(e){error=e;}
  assert.deepEqual(f.surface.nodes.slice(0,prefix.length),prefix);assert.deepEqual(prefix.map(seq=>JSON.stringify(f.session.deriveEventMessage(f.events[seq]))),frozen);
  if(error){assert.equal(f.surface.replaceGeneration,before);assert.ok(f.surface.nodes.includes(start));}
- else{assert.ok(!JSON.stringify(f.request()).includes('可以写库'));assert.ok(JSON.stringify(f.request()).includes('不要写库'));}
+ else{const txt=JSON.stringify(f.request());assert.match(txt,/pinned-source-rules order=\\"chronological\\"/);assert.match(txt,/earlier statements may have been updated|前面的内容可能已被后来的话|re-confirm|二次确认/i);assert.ok(txt.includes('不要写库'));}
  assert.ok(f.calls.some(c=>JSON.stringify(c.messages).includes('Other active requirements already visible outside this span')));
 });
 await test('bug08-usable-note-floor-under-heavy-constraints-and-cordis-patch-hint',()=>{
@@ -73,10 +73,10 @@ await test('bug08-usable-note-floor-under-heavy-constraints-and-cordis-patch-hin
   err=>err?.code==='CONTINUATION_REQUIREMENTS_TOO_LARGE'&&/cordis\.patch\.yml/.test(err.message)&&/262144/.test(err.message),
  );
  const explainReqTooLarge=failureExplanation({code:'CONTINUATION_REQUIREMENTS_TOO_LARGE',message:'exceeds'});
- assert.match(explainReqTooLarge,/cordis\.patch\.yml/);
+ assert.match(explainReqTooLarge,/windowFallback/);
  assert.match(explainReqTooLarge,/262144/);
  const explainPre=failureExplanation({code:'CONTINUATION_TOO_LARGE',throwSite:'continuation-preflight-budget',message:'exceeds'});
- assert.match(explainPre,/cordis\.patch\.yml/);
+ assert.match(explainPre,/continuationMaxBytes/);
  assert.match(explainPre,/262144/);
 });
 console.log(JSON.stringify({passed:rows.filter(r=>r.pass).length,failed:rows.filter(r=>!r.pass).length,results:rows},null,2));if(rows.some(r=>!r.pass))process.exitCode=1;

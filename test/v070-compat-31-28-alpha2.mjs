@@ -253,7 +253,7 @@ await test('issue28-surface-unregistered-sourceKind-and-guide-extraReferenceSour
       }),
     );
     assert.match(lossExplain, /memory-surface/);
-    assert.match(lossExplain, /extraReferenceSourceKinds/);
+    assert.match(lossExplain, /仅提醒不阻断/);
     assert.ok(!lossExplain.includes('staging database'));
 
     const polExplain = failureExplanation(
@@ -265,7 +265,7 @@ await test('issue28-surface-unregistered-sourceKind-and-guide-extraReferenceSour
       }),
     );
     assert.match(polExplain, /memory-surface/);
-    assert.match(polExplain, /extraReferenceSourceKinds/);
+    assert.match(polExplain, /仅提醒不阻断/);
 
     // End-to-end through summarizeWithChain: validator verdict carries `constraintSourceKinds` -> final error + explanation.
     await assert.rejects(
@@ -318,7 +318,7 @@ await test('issue28-surface-unregistered-sourceKind-and-guide-extraReferenceSour
         assert.equal(err.constraintSourceKind, 'memory-surface');
         assert.deepEqual(err.constraintSourceKinds, ['memory-surface']);
         assert.match(msg, /memory-surface/);
-        assert.match(msg, /extraReferenceSourceKinds/);
+        assert.match(msg, /仅提醒不阻断|audit-reject/);
         return true;
       },
     );

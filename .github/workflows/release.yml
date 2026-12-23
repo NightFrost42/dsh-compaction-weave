@@ -49,7 +49,18 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        dsh: ['0.2.2-rc.1', '0.2.2-rc.3']
+        dsh: ['0.2.2-rc.1', '0.2.2-rc.3', '0.3.0-rc.4']
+        include:
+          - dsh: '0.3.0-rc.4'
+            extra_packages: >-
+              @deepseek-ai/dsh-session-store@0.3.0-rc.4
+              @deepseek-ai/dsh-session-data@0.3.0-rc.4
+              @deepseek-ai/dsh-session-data-persisted@0.3.0-rc.4
+              @deepseek-ai/dsh-session-persistence-sqlite@0.3.0-rc.4
+              @deepseek-ai/dsh-session-checkpoint-policy@0.3.0-rc.4
+              @deepseek-ai/dsh-agent-instructions@0.3.0-rc.4
+              @deepseek-ai/dsh-tool-registry-native@0.3.0-rc.4
+              @deepseek-ai/dsh-attachment@0.3.0-rc.4
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -57,7 +68,7 @@ jobs:
           node-version: '24'
           package-manager-cache: false
       - name: Install isolated host dependencies
-        run: npm install --prefix .local/dsh-host --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh-session@${{ matrix.dsh }} @deepseek-ai/dsh-session-persistence-jsonl@${{ matrix.dsh }} @deepseek-ai/dsh-tools@${{ matrix.dsh }} @deepseek-ai/dsh-app-boot@${{ matrix.dsh }} @deepseek-ai/dsh-token-meter@${{ matrix.dsh }} @deepseek-ai/dsh-compaction@${{ matrix.dsh }} @deepseek-ai/dsh-llm-deepseek@${{ matrix.dsh }} @deepseek-ai/dsh-agent@${{ matrix.dsh }} @deepseek-ai/dsh-agent-loop@${{ matrix.dsh }}
+        run: npm install --prefix .local/dsh-host --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh-session@${{ matrix.dsh }} @deepseek-ai/dsh-session-persistence-jsonl@${{ matrix.dsh }} @deepseek-ai/dsh-tools@${{ matrix.dsh }} @deepseek-ai/dsh-app-boot@${{ matrix.dsh }} @deepseek-ai/dsh-token-meter@${{ matrix.dsh }} @deepseek-ai/dsh-compaction@${{ matrix.dsh }} @deepseek-ai/dsh-llm-deepseek@${{ matrix.dsh }} @deepseek-ai/dsh-agent@${{ matrix.dsh }} @deepseek-ai/dsh-agent-loop@${{ matrix.dsh }} @deepseek-ai/dsh-command-compact@${{ matrix.dsh }} @deepseek-ai/dsh-compaction-tool-result-pruner@${{ matrix.dsh }} ${{ matrix.extra_packages }}
       - name: Verify host integration and durable transactions
         run: node scripts/test.mjs --host-modules .local/dsh-host/node_modules
 

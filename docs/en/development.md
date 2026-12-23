@@ -7,6 +7,9 @@
 Use Node.js 24.9+ and npm. The plugin declares DSH compatibility as `>=0.2.2-rc.1 <1.0.0-0` (`0.2.x–0.x`). Local integration tests run across 6 DSH host runtimes: `0.2.2-rc.5`, `0.2.3-alpha.4`, `0.3.0-alpha.1`, `0.3.0-rc.1`, `0.3.0-rc.2`, and `0.3.0-rc.4`. The plugin uses JavaScript ES modules (`473` release source files, `120` ESM source modules under `lib/` plus generated `lib/client.js`, zero external runtime dependencies), and builds self-contained single-file HMR entry bundles (`lib/bundle-index.mjs`, `lib/bundle-engine.mjs`, `lib/client.js`) via `scripts/build-bundles.mjs` to eliminate in-place Plugin Manager reload races.
 
 ```bash
+git clone https://github.com/NightFrost42/dsh-compaction-weave.git
+cd dsh-compaction-weave
+npm install
 npm run build:bundles
 npm test
 npm run check
@@ -73,7 +76,7 @@ GitHub Actions runs checks, offline tests, packaging and isolated DSH `0.2.2-rc.
 
 The runtime package follows `package.json.files`; the source archive uses the explicit allowlist in [scripts/files.mjs](../../scripts/files.mjs) (excluding `scripts/phase2-v070-experiments.mjs`, `scripts/acon-prompt-eval.mjs`, `.local/`, `dist/`, and local scratch artifacts). Local reports, raw sessions, previous deliveries, and local configuration are kept out of both artifacts.
 
-## `v0.8.0 / v0.8.1` Landed Architecture & `v0.9.0` Roadmap
+## `v0.8.0 / v0.8.1` architecture record
 
 Final dispositions from the `v0.7.0` observation pool through `v0.8.0` and `v0.8.1`:
 
@@ -88,7 +91,7 @@ Final dispositions from the `v0.7.0` observation pool through `v0.8.0` and `v0.8
    - **ADR-039 / ADR-040 summarization contracts**: zero-text reasoning self-healing retries, conditional tool isolation (`flattenToolInputForIsolation`), and local checkpoint budget telemetry;
    - **Wave 1 / 2D & B13 hardening**: unidirectional bounded BPE drift calibration and inclusive `cacheReadTokens` dedup, Stage-1 open-turn unread recall protection with non-inverted `hardWallTokens`, `tryOpenTurnToolRescue` oldest-first rescue, `history_search` `order: 'chronological'` exact-hit stratification with `totalMatches`, plus cross-repo recovery, lock, re-injection, redaction, and clause bounds hardening.
 3. **Confirmed NO-GO items**: `persisted-output` remains conservatively at `32768` chars, DSH host probing confirmed **`B2-3` live `assistant/message` surface mutation is NO-GO**, and the experimental tail-slice disclaimer (Wave 3) was tripped and reverted cleanly.
-4. **Deferred to `v0.9.0` backlog**: Open-turn hysteresis margin redesign ahead of Stage-2 protection relaxation (ensuring rescue reduces cleanly to `reductionTarget` with safe margin rather than stopping near `thresholdTokens` as in `fea74ab`).
+4. **Deferred to a later version at the time**: Open-turn hysteresis margin redesign ahead of Stage-2 protection relaxation (ensuring rescue reduces cleanly to `reductionTarget` with safe margin rather than stopping near `thresholdTokens` as in `fea74ab`).
 
 ## Release process
 
@@ -99,7 +102,7 @@ Final dispositions from the `v0.7.0` observation pool through `v0.8.0` and `v0.8
 5. If publishing to npm manually from a local machine, publish the verified tarball (keep the leading `./` on npm 11+ so relative tarball paths are not parsed as GitHub `owner/repo` shorthand):
 
 ```bash
-npm publish ./dist/dsh-compaction-weave-0.8.26.tgz --tag latest --access public
+npm publish ./dist/dsh-compaction-weave-0.9.0.tgz --tag latest --access public
 ```
 
 Stable releases publish under the `latest` npm tag (prereleases honor `publishConfig.tag` such as `next` or `hotfix`).

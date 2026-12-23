@@ -2,7 +2,7 @@
 
 [简体中文](../ai-reference.md) · [English](ai-reference.md)
 
-This concise reference ships inside the `dsh-compaction-weave` npm package so session assistants (read with a single `read_file` call) and third-party memory/bridge plugin authors can diagnose `CONSTRAINT_LOST`, `CONSTRAINT_POLARITY_LOST`, and `provenance` rejections with **zero guesswork and zero misconfiguration**.
+This concise reference ships inside the `dsh-compaction-weave` npm package so session assistants (read with a single `read_file` call) and third-party memory/bridge plugin authors can diagnose `CONSTRAINT_LOST`, `CONSTRAINT_POLARITY_LOST`, and `provenance` warnings with **zero guesswork and zero misconfiguration**.
 
 ---
 
@@ -56,7 +56,7 @@ Neither `extraReferenceSourceKinds` nor `extraReferencePrefixes` appears in the 
   - 5 bracketed headers: `【记忆导引】`, `【长期记忆】`, `【记忆召回】`, `【记忆注入】`, `【相关记忆】` (plus optional `<= 40`-char subtitle before newline);
   - `=== ... ===` headers (`>= 3` `=` each side, case-insensitive): `Long-Term Memory`, `Memory Context`, `长期记忆`, `会话记忆`, `记忆召回`, `记忆上下文`, `相关记忆`, `历史记忆`.
 - **Built-in 5 IM bridge `source.kind` values**: `wechat`, `qq`, `wechat-bridge`, `qq-bridge`, `im-bridge` (in addition to first-party DSH V4 channels such as `runtime-context`, `session-reference`, `skill-catalog`, `agent-instructions`, `schedule`, `webhook`, etc.).
-- **Safety guard**: Normal main-chat users must **never** add `'user'`, common conversational openers, or short prefixes to bypass auditing. For legitimate prose summary misses, tune `auditCoverageScope` or `auditBlockOnLoss` as documented in [Configuration](configuration.md).
+- **Safety guard**: Normal main-chat users must **never** add `'user'`, common conversational openers, or short prefixes to bypass auditing. If the model simply left a requirement out of the summary, the audit only warns since `0.9.0` and does not block compaction. To see fewer of these warnings, try another summary model or adjust `auditCoverageScope` in [Configuration](configuration.md).
 
 ---
 
