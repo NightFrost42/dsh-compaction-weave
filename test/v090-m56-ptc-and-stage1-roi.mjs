@@ -319,8 +319,8 @@ await test('pressure skips a sufficient low-return sweep even with unserved para
 
 for (const [reason, options] of [
   ['at the low watermark', { thresholdTokens: 522059 }],
-  ['recent tool, suffix below 4x', { suffix: 120000 }],
-  ['exactly 4x', { suffix: 200000 }],
+  ['recent tool, suffix below 2x', { suffix: 90000 }],
+  ['exactly 2x', { suffix: 100000 }],
   ['prefix preservation disabled', { policy: { cachePreservePrefix: false } }],
   ['hard wall', { messageBudgetTokens: 435000 }],
   ['no Stage 2 candidates', { hasStage2Candidates: false }],
@@ -336,37 +336,50 @@ for (const [reason, options] of [
   });
 }
 
-await test('inclusive 65536 suffix floor, strict ratio and insufficient sweep', () => {
-  const largeThreshold = { total: 256000, thresholdTokens: 260000, saved: 10000 };
+await test('inclusive 65536 suffix cap, 200K scaled floor, strict 2x ratio and insufficient sweep', () => {
+  const largeThreshold = { total: 258000, thresholdTokens: 262144, saved: 10000 };
   assert.equal(estimatePressure({ ...largeThreshold, suffix: 65535 }).skippedForLowCacheRoi, false);
   assert.equal(estimatePressure({ ...largeThreshold, suffix: 65536 }).skippedForLowCacheRoi, true);
-  assert.equal(estimatePressure({ suffix: 200001 }).skippedForLowCacheRoi, true);
+  const mediumThreshold = { total: 165000, thresholdTokens: 160000, messageBudgetTokens: 192000, saved: 15000 };
+  assert.equal(estimatePressure({ ...mediumThreshold, suffix: 39999 }).skippedForLowCacheRoi, false);
+  assert.equal(estimatePressure({ ...mediumThreshold, suffix: 40000 }).skippedForLowCacheRoi, true);
+  assert.equal(estimatePressure({ suffix: 100001 }).skippedForLowCacheRoi, true);
   const insufficient = estimatePressure({ saved: 10000, parallel: true });
   assert.equal(insufficient.skippedForLowCacheRoi, false);
   assert.equal(insufficient.sufficient, false);
   assert.equal(insufficient.deferForParallel, true);
 });
 
-await test('W1-3 limits Stage 1 cache-ROI skip strictly to large windows (>=512K or threshold >=256K)', () => {
-  // 128K and 200K small/medium windows (and 1M routes with an explicit 200K soft cap)
-  // must NEVER skip sufficient free Stage 1 folding for low cache ROI.
+await test('Wave 7 extends Stage 1 cache-ROI skip to mid/large windows (>=96K threshold) while exempting tiny windows', () => {
+  // Tiny <=100K window (threshold < 96K) must NEVER skip sufficient free Stage 1 folding for low cache ROI.
+  const sweep100k = estimatePressure({
+    total: 85000, saved: 10000, suffix: 70000, thresholdTokens: 80000, messageBudgetTokens: 96000,
+    contextWindow: 100000, workingWindow: 100000,
+  });
+  assert.deepEqual([sweep100k.sufficient, sweep100k.skippedForLowCacheRoi], [true, false]);
+
+  // 128K, 200K, and 1M with 200K soft cap protect against >2x inverted rewrites.
   const sweep128k = estimatePressure({
     total: 105000, saved: 10000, suffix: 90000, thresholdTokens: 102400, messageBudgetTokens: 120000,
     contextWindow: 128000, workingWindow: 128000,
   });
-  assert.deepEqual([sweep128k.sufficient, sweep128k.skippedForLowCacheRoi], [true, false]);
+  assert.equal(sweep128k.skippedForLowCacheRoi, true);
 
   const sweep200k = estimatePressure({
     total: 165000, saved: 15000, suffix: 145000, thresholdTokens: 160000, messageBudgetTokens: 192000,
     contextWindow: 200000, workingWindow: 200000,
   });
-  assert.deepEqual([sweep200k.sufficient, sweep200k.skippedForLowCacheRoi], [true, false]);
+  assert.equal(sweep200k.skippedForLowCacheRoi, true);
+  assert.equal(estimatePressure({
+    total: 165000, saved: 15000, suffix: 29000, thresholdTokens: 160000, messageBudgetTokens: 192000,
+    contextWindow: 200000, workingWindow: 200000,
+  }).skippedForLowCacheRoi, false);
 
   const sweep1mSmallSoft = estimatePressure({
     total: 165000, saved: 15000, suffix: 145000, thresholdTokens: 160000, messageBudgetTokens: 192000,
     contextWindow: 1000000, workingWindow: 200000,
   });
-  assert.deepEqual([sweep1mSmallSoft.sufficient, sweep1mSmallSoft.skippedForLowCacheRoi], [true, false]);
+  assert.equal(sweep1mSmallSoft.skippedForLowCacheRoi, true);
 
   // 512K physical window and 1M (600K soft cap) large window retain low-ROI protection with real candidates.
   const sweep512k = estimatePressure({
@@ -603,29 +616,59 @@ await test('A2-01 step/end then pre-step preserves the JIT budget for a single o
   verifyParallelStepBudget(root, false));
 await test('A2-01 the same parallel tail allows JIT reuse of a closed prefix', root =>
   verifyParallelStepBudget(root, true));
-await test('W1-3 200K small/medium window runs free Stage 1 instead of skipping for cache ROI', async root => {
-  const session = createParallelStepSession(true, 10);
-  const fixture = createHarness(root, session, {
-    window: 200000, config: { language: 'en' },
+await test('Wave 7 tiny 100K window runs free Stage 1 while 200K inverted sweep skips for cache ROI', async root => {
+  const tinyRoot = join(root, 'tiny');
+  const root200k = join(root, '200k');
+  await mkdir(tinyRoot, { recursive: true });
+  await mkdir(root200k, { recursive: true });
+  const tinySession = createParallelStepSession(true, 10);
+  tinySession.id = 'wave7-tiny-100k';
+  const tinyFixture = createHarness(tinyRoot, tinySession, {
+    window: 100000, config: { language: 'en', headroomTokens: 0 },
     respond: () => buildDraft(['Review files.', 'Reviewed.', 'Check the results.']),
   });
-  const { engine, calls } = fixture;
   try {
-    const { spec, measurement } = await resolveBudget(fixture);
+    const tinyNodes = [...tinySession.surface.nodes];
+    const tinyPrices = new Map(tinyNodes.map((seq) => [seq, 400]));
+    const batch1Results = tinyNodes.filter((seq) => tinySession.eventAt(seq)?.type === 'tool/result').slice(0, 4);
+    for (const seq of batch1Results) tinyPrices.set(seq, 6000);
+    tinyPrices.set(tinyNodes.at(-1), 51000);
+    tinyFixture.engine.ctx.tokenMeter.measure = (target) => {
+      const nodes = target.surface.nodes.map((seq) => ({ seq, tokens: tinyPrices.get(seq) ?? 400 }));
+      return { nodes, totalTokens: nodes.reduce((sum, n) => sum + n.tokens, 0) };
+    };
+    const { spec, measurement } = await resolveBudget(tinyFixture);
     const preview = estimateStage1Sweep({
-      session, measurement, policy: spec.policy, spec, retainTokens: spec.retainTokens, previewOnly: true,
+      session: tinySession, measurement, policy: spec.policy, spec, retainTokens: spec.retainTokens, previewOnly: true,
     });
     assert.equal(preview.skippedForLowCacheRoi, false);
     assert.equal(preview.sufficient, true);
-    const { stages } = await runConsecutiveStepHooks(fixture);
+    const { stages } = await runConsecutiveStepHooks(tinyFixture);
     assert.deepEqual(stages, ['s1-mask']);
-    assert.equal(calls.length, 0);
+    assert.equal(tinyFixture.calls.length, 0);
   } finally {
-    engine.dispose();
+    tinyFixture.engine.dispose();
+  }
+
+  const session200k = createParallelStepSession(true, 10);
+  session200k.id = 'wave7-200k';
+  const fixture200k = createHarness(root200k, session200k, {
+    window: 200000, config: { language: 'en' },
+    respond: () => buildDraft(['Review files.', 'Reviewed.', 'Check the results.']),
+  });
+  try {
+    const { spec, measurement } = await resolveBudget(fixture200k);
+    const preview = estimateStage1Sweep({
+      session: session200k, measurement, policy: spec.policy, spec, retainTokens: spec.retainTokens, previewOnly: true,
+    });
+    assert.equal(preview.skippedForLowCacheRoi, true);
+    assert.equal(preview.sufficient, false);
+  } finally {
+    fixture200k.engine.dispose();
   }
 });
 
-await test('A2-02 preview and pass zero agree at the 4x boundary without cancelling JIT', async root => {
+await test('A2-02 preview and pass zero agree at the 2x boundary without cancelling JIT', async root => {
   const { runAutoStage1Masking } = await readPrivateExports('engine/auto-pressure.js', ['runAutoStage1Masking']);
   const session = createSession([
     buildMessage('user', 'Review files.'), ...buildToolBatch(['x'.repeat(160000)]),
@@ -635,7 +678,7 @@ await test('A2-02 preview and pass zero agree at the 4x boundary without cancell
   try {
     // The old preview ID saves a few extra tokens, enough to reverse the decision here.
     const nodes = session.surface.nodes;
-    const prices = [65100, 1000, 50000, 148900];
+    const prices = [113900, 1000, 50000, 100100];
     const pricedBySeq = new Map(nodes.map((seq, i) => [seq, prices[i]]));
     const trace = [];
     await withStageTraceContext({ enabled: true, onEvent: e => trace.push(e.stage) },

@@ -418,6 +418,8 @@ if (!supports030Loop) {
         }).await();
         await ctx.plugin(AgentLoop, {}).await();
         await ctx.plugin(gatePlugin, { mode: 'replace', engine: {}, storageDir: path.join(workDir, 'weave-state') }).await();
+        // Wave 7 tightens the default <=250K narrow-window checkpoint cap to 2;
+        // explicitly set 4 here to exercise multi-generation byte-identical cp1 prefix stability on this 40K stub E2E.
         await ctx.plugin(enginePlugin, {
           auto: true,
           thresholdRatio: 0.55,
@@ -427,6 +429,7 @@ if (!supports030Loop) {
           archiveDir: path.join(workDir, 'weave-archive'),
           language: 'en',
           cachePreservePrefix: true,
+          cacheMaxCheckpoints: 4,
         }).await();
         return { ctx };
       }
