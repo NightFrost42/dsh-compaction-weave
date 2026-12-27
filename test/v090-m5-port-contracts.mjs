@@ -691,7 +691,7 @@ await runCheck('P3 / capacity await uses the replacement surface for candidate s
 await runCheck('P3 / debug output scales reserve inside the soft working window', async root => {
   const session = createSession([buildMessage('user', 'pressure')], { id: 'pressure', maxTokens: 384000 });
   const { engine, agent, calls } = createHarness(root, session, {
-    window: 1000000, unitCost: 417000, config: { debug: true, minGrowthTokens: 1000 },
+    window: 1000000, unitCost: 336600, config: { debug: true, minGrowthTokens: 1000 },
   });
   const logs = [];
   try {
@@ -702,10 +702,10 @@ await runCheck('P3 / debug output scales reserve inside the soft working window'
         ...await resolveSpec(...args), rawReservedCompletionTokens: undefined,
       });
       logs.length = 0;
-      engine._lastTotal.set(session, 416999);
+      engine._lastTotal.set(session, 336599);
       await engine.compactIfNeeded(agent, 'pressure', new AbortController().signal);
       const line = logs.find(text => text.startsWith('capacity:'));
-      assert.ok(line?.includes('working window 600000 (soft cap), reserved output 150000, message budget 450000, headroom 33000'),
+      assert.ok(line?.includes('working window 600000 (soft cap), reserved output 230400, message budget 369600, headroom 33000'),
         JSON.stringify(logs));
     }
     assert.deepEqual(calls, []);

@@ -20,7 +20,7 @@ import { EN_V2_SECTION_TITLES } from '../lib/validate.js';
 import { withStageTraceContext } from '../lib/stage-trace.js';
 import { capacityLimit, resolveSummaryCapacity } from '../lib/summary-budget.js';
 import { SessionStateStore } from '../lib/state.js';
-import { lockWindow, lookupProviderWindow, resetWindowCache } from '../lib/window.js';
+import { lockWindow, lookupProviderWindow, resetWindowCache, resolveScaledReservedCompletionTokens } from '../lib/window.js';
 
 const testBaseRoot = process.env.WEAVE_TEST_ROOT ?? tmpdir();
 const results = [];
@@ -262,12 +262,11 @@ await test('lockWindow-and-summary-capacity-tier-priority-and-conservative-min',
   assert.equal(capWildcard.windowLookupFailure, undefined);
 });
 
-for (const [key, cap, headerMax] of [
-  ['p/m', 196608], ['p/m', 200000], ['p/m', 196608, 256000], ['p/*', 200000],
+for (const [key, cap, budget, headerMax] of [
+  ['p/m', 196608, 148608], ['p/m', 200000, 151172], ['p/m', 196608, 148608, 256000], ['p/*', 200000, 151172],
 ]) {
   await test(`mapped-reserve-${key}-${cap}-${headerMax ? 'header' : 'default'}-survives-reopen`, async () => {
     const root = await mkdtemp(join(testBaseRoot, 'weave-mapped-reserve-'));
-    const budget = cap - Math.floor(cap / 4);
     const open = () => {
       const h = makeSessionHarness(root, {
         resolveModelInfo: async () => ({ contextWindow: 1048576, defaultMaxTokens: headerMax ? 8192 : 256000 }),
@@ -350,14 +349,61 @@ await test('mapped-reserve-never-hides-unknown-or-impossible-physical-budgets', 
   }
 });
 
-await test('unmapped-reserves-are-unchanged-and-mapped-reserves-must-exceed-half', async () => {
+await test('mapped reserve grows monotonically in both inputs and leaves room for messages', () => {
+  const scale = (rawReserved, safetyWindow, adapterWindow = 1000000) =>
+    resolveScaledReservedCompletionTokens({ rawReserved, safetyWindow, adapterWindow, matchedMap: { value: safetyWindow } });
+  for (const safety of [1, 2, 4096, 200000, 600000, 999999]) {
+    let previous = 0;
+    for (const raw of [1, 8192, 65536, 99999, 100000, 100001, 131072, 299999, 300000, 300001, 700000, 999999]) {
+      const scaled = scale(raw, safety);
+      assert.ok(previous <= scaled && scaled <= raw && safety - scaled >= 1);
+      previous = scaled;
+    }
+  }
+  for (const raw of [1, 63, 128, 255]) {
+    let previous = 0;
+    for (let safety = 1; safety <= 256; safety++) {
+      const scaled = scale(raw, safety, 256);
+      assert.ok(scaled >= previous && scaled <= previous + 1);
+      previous = scaled;
+    }
+    assert.equal(previous, raw);
+  }
+  assert.deepEqual([299999, 300000, 300001].map(raw => scale(raw, 600000)), [179999, 180000, 180000]);
+  assert.deepEqual([999999, 1000000].map(safety => scale(700000, safety)), [699999, 700000]);
+  assert.equal(scale(9000, 96000), 864);
+  assert.equal(scale(500000001, 499999999, 1000000000), 249999999);
+  assert.equal(scale(10.9, 96, 100), 10);
+  assert.equal(scale(90, 96.8, 100), 87);
+  assert.equal(scale(50, 96, 100.5), 47);
+  for (const safety of [NaN, Infinity, -Infinity, 0, -1, undefined]) {
+    assert.equal(scale(9000, safety), 9000);
+  }
+});
+
+await test('reserve scaling requires an active cap and a physically valid reserve', () => {
+  const route = { adapterWindow: 1000000, safetyWindow: 200000, rawReserved: 128000, matchedMap: { value: 200000 } };
+  for (const change of [
+    { matchedMap: null }, { matchedMap: { value: 300000 } }, { adapterWindow: NaN }, { adapterWindow: Infinity },
+    { adapterWindow: 200000 }, { adapterWindow: 180000 },
+    ...[0, -1, NaN, Infinity, 1000000, 1000001].map(rawReserved => ({ rawReserved })),
+  ]) {
+    const input = { ...route, ...change };
+    assert.equal(resolveScaledReservedCompletionTokens(input), input.rawReserved);
+  }
+});
+
+await test('unmapped hard reserves stay unchanged and mapped reserves scale on both sides of half', async () => {
   const root = await mkdtemp(join(testBaseRoot, 'weave-reserve-baseline-'));
   try {
     for (const [contextWindow, defaultMaxTokens, budget, threshold, cap, largeWindowSoftCapTokens] of [
       [128000, 8192, 119808, 86808], [200000, 8192, 191808, 158808],
       [1048576, 8192, 1040384, 838860, undefined, 0], [1048576, 256000, 792576, 759576, undefined, 0],
-      [1048576, 8192, 1040384, 480000], [1048576, 256000, 792576, 311000],
-      [1048576, 100000, 100000, 67000, 200000], [1048576, 100001, 150000, 117000, 200000],
+      [1048576, 8192, 1040384, 480000], [1048576, 256000, 792576, 420516],
+      [1048576, 100000, 180927, 147927, 200000], [1048576, 100001, 180927, 147927, 200000],
+      [1000000, 100000, 180000, 147000, 200000], [1000000, 100001, 180000, 147000, 200000],
+      [1000000, 256000, 148800, 115800, 200000], [1000000, 384000, 123200, 90200, 200000],
+      [1000000, 700000, 60000, 45000, 200000],
       [200000, 120000, 80000, 56500, 200000],
     ]) {
       const h = makeSessionHarness(root, {

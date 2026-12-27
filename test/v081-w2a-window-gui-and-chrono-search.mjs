@@ -868,12 +868,13 @@ await test('v0822-window-budget-guard-blocks-negative-allows-1m-map-and-warns-na
     assert.equal(getRes.value.windowStatus.adapterWindow, 1048576);
     assert.equal(getRes.value.windowStatus.reservedCompletionTokens, 256000);
 
-    // 1) Backend RPC allows windowProviderMap p/m-1m=200000 (scaled reserved=50000, effectiveBudget=150000 > 0)
+    // 1) A 200000 cap on 1048576 scales the 256000 reserve to 48828.
     const allowMapRes = await callRpc({
       method: 'set',
       params: { sessionId, windowProviderMap: { 'p/m-1m': 200000 } },
     });
     assert.equal(allowMapRes.ok, true, '1M model with p/m-1m=200000 must be allowed via reserve scaling');
+    assert.equal(allowMapRes.value.windowStatus.thresholdTokens, 118172);
 
     // 2) Active 1M adapter route is NOT blocked by windowFallback=196608 (runtime stays at 1048576 -> 792576 > 0),
     //    while switching to an unknown fallback route drops stale 1M/256K spec AND blocks windowFallback=196608 when rawReserved=256000!
@@ -951,7 +952,7 @@ await test('v0822-window-budget-guard-blocks-negative-allows-1m-map-and-warns-na
     });
     assert.equal(unrelatedRouteRes.ok, true, 'adding unrelated q/m-other=100000 or saving retryCount must not be blocked');
 
-    // 2c) Clearing or emptying p/*=200000 on locked p/m-1m (1M adapter, 256K reserve -> +150k -> -56k without scaling!)
+    // 2c) Removing the 200000 wildcard on a locked route restores the raw reserve and leaves -56000.
     //     MUST be hard-rejected across clear:['windowProviderMap'], {}, and null!
     for (const clearParams of [
       { sessionId, clear: ['windowProviderMap'] },

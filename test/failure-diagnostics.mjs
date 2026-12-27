@@ -193,6 +193,29 @@ await test('window-lookup-failure-is-recorded-sanitized-and-surfaced-on-local-ca
  assert.match(explanation,/windowFallback=200000/);
  assert.match(failureExplanation(Object.assign(new Error('local rejection'),{code:'CONTEXT_WINDOW_EXCEEDED',localCapacityRejection:true,windowLookupFailure:capMissing.windowLookupFailure})),/missing-resolver/);
 });
+await test('long routes, cancellation reasons and receipt metadata follow a bounded localized lead', () => {
+  const provider = 'provider-'.repeat(16);
+  const model = 'model-'.repeat(22);
+  const hookReason = 'Maintenance in progress '.repeat(16).trim();
+  const blockTypes = Object.fromEntries(Array.from({ length: 12 }, (_, i) => ['message_block_' + i, i]));
+  for (const [error, detail] of [
+    [{ code: 'CONTEXT_WINDOW_EXCEEDED', localCapacityRejection: true, windowLookupFailure: {
+      reason: 'missing-window', provider, model, fallbackWindow: 200000, usedFallback: true,
+    } }, provider + '/' + model],
+    [{ hookCancelled: true, hookReason }, hookReason],
+    [{ code: 'MEMORY_SOURCE_UNAVAILABLE', memorySourceMeta: { seq: 42, blockTypes } }, 'message_block_11'],
+  ]) {
+    const explain = locale => failureExplanation(error, null, null, { locale });
+    const zh = explain('zh');
+    const en = explain('en');
+    assert.equal(explain('bilingual'), zh + ' ' + en);
+    for (const message of [zh, en]) {
+      const lead = message.split(/。|\. /, 1)[0];
+      assert.ok(lead.length > 0 && lead.length <= 200, lead);
+      assert.ok(message.slice(lead.length).includes(detail), message);
+    }
+  }
+});
 await test('engine-resolveSpec-tracks-and-clears-windowLookupFailure-in-diagnosticContext',async()=>{
  const engineDir=join(root,'engine-wlf');
  const makeEngine=(resolveModelInfo)=>new WeaveCompactionEngine(

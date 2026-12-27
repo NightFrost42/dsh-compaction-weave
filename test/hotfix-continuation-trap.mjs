@@ -531,15 +531,19 @@ await test('4-agent-pre-step-non-blocking-below-threshold-and-blocking-above-thr
     assert.equal(nextCalls, 1, 'pre-step must let chat proceed when totalTokens < thresholdTokens');
     assert.equal(fxBudget.calls.length, callsBefore, 'spent budget check must make 0 LLM calls');
 
-    // Now clear resumableCompaction so pre-step invokes compactIfNeeded('pressure') directly on exhausted continuationPending:
+    // Without its job the receipt must stay untouched until explicit confirmation.
+    const savedJob = readResumableCompaction(fxBudget.engine.sessionState, fxBudget.session.id);
+    assert.equal(savedJob.status, 'paused_budget');
     clearResumableCompaction(fxBudget.engine.sessionState, fxBudget.session.id);
     const msgBelowDirect = { id: 'msg-below-direct', role: 'user', content: [{ type: 'text', text: 'Another below-threshold turn' }] };
     await preStep({ agent: fxBudget.agent, signal: new AbortController().signal, messages: [msgBelowDirect] }, async () => {
       nextCalls += 1;
       return { kind: 'enter' };
     });
-    assert.equal(nextCalls, 2, 'pre-step must also allow chat when compactIfNeeded throws zero-new-request CONTINUATION_CALL_BUDGET below threshold');
-    assert.equal(fxBudget.calls.length, callsBefore, 'direct pressure check below threshold must make 0 LLM calls');
+    assert.equal(nextCalls, 2, 'pre-step must allow chat with an orphan below threshold');
+    assert.equal(fxBudget.calls.length, callsBefore, 'an orphan must not trigger any LLM calls');
+    assert.deepEqual(readPendingContinuation(fxBudget.engine.sessionState, fxBudget.session), pending);
+    writeResumableCompaction(fxBudget.engine.sessionState, fxBudget.session.id, savedJob);
 
     // Above thresholdTokens: agent/pre-step MUST STILL block with COMPACTION_AUTOMATIC_BLOCKED and restore claimed input.
     while (fxBudget.measure().totalTokens < 161000) {

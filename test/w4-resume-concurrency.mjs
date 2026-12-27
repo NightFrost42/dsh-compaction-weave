@@ -17,7 +17,8 @@ import {
   writeResumableCompaction,
   publicResumableSummary,
 } from '../lib/state.js';
-import { freezeContinuation, readPendingContinuation } from '../lib/continuation-pending.js';
+import { bindContinuationProgress, clearPendingContinuation, freezeContinuation, readPendingContinuation } from '../lib/continuation-pending.js';
+import { ContinuationProgressStore } from '../lib/continuation-progress.js';
 import { hasContinuation } from '../lib/continuation.js';
 import { createSessionBackup, summarizeBackups } from '../lib/session-backup.js';
 import { apply as applyRootPlugin, SUMMARY_RPC_PATH } from '../lib/index.js';
@@ -1452,6 +1453,234 @@ await test('w4-12-resume-cancel-and-abort-emit-zero-diagnostics-and-zero-failure
   }
 });
 
+function seedOrphan(f, pages = 0) {
+  const { engine, session } = f;
+  engine._agentBySession.set(session, f.agent);
+  const receipt = freezeContinuation(engine.sessionState, session, session.surface.nodes.slice(1, -1), 8000);
+  if (!pages) return receipt;
+  const key = 'a'.repeat(64);
+  bindContinuationProgress(engine.sessionState, session, receipt.id, key);
+  new ContinuationProgressStore(join(f.root, 'continuation-progress'), session.id, key).write({ next: pages }, 0);
+  const pending = readPendingContinuation(engine.sessionState, session);
+  assert.equal(engine._readPendingContinuationAcceptedPages(session, pending), pages);
+  return pending;
+}
+
+for (const phase of ['source stat', 'manual preparation', 'continuation planning']) {
+  await test('confirmed orphan rejects a changed receipt during ' + phase, async () => {
+    const f = await createFixture({ groups: 4, groupSize: 12000 });
+    try {
+      const { engine, session, calls } = f;
+      const { rpc } = createRpcHarness(f.root, engine, session);
+      const sessionId = session.id;
+      let discard, replacement = null, owned = false;
+      // A durable writer can invalidate a receipt even when this process holds the session.
+      const invalidate = async () => {
+        owned = engine._busy.has(session);
+        discard = await rpc('discard-resume', { sessionId, confirmDiscard: true });
+        clearPendingContinuation(engine.sessionState, sessionId);
+        if (phase !== 'source stat') replacement = freezeContinuation(engine.sessionState, session, [3, 4, 5, 6], 8000);
+      };
+      if (phase === 'source stat') {
+        session.header = { id: sessionId, cwd: f.root };
+        const original = addUser(session, '');
+        const checkpoint = addUser(session, 'Earlier checkpoint');
+        checkpoint.data.source = { kind: 'compact-checkpoint', memorySources: [
+          { seq: original.seq, layout: { version: 2, originSha256: 'b'.repeat(64) } },
+        ] };
+        engine.checkpointSourcePersistence = { stat: invalidate };
+      } else if (phase === 'manual preparation') {
+        const resolveSpec = engine._resolveSpec.bind(engine);
+        engine._resolveSpec = async (...args) => {
+          await invalidate();
+          return resolveSpec(...args);
+        };
+      } else {
+        const compactRegion = engine._compactRegionCore.bind(engine);
+        engine._compactRegionCore = async (...args) => {
+          await invalidate();
+          return compactRegion(...args);
+        };
+      }
+      const pending = seedOrphan(f);
+      const surface = structuredClone(session.surface);
+      const result = await rpc('resume-compaction', { sessionId, pendingId: pending.id, confirmResume: true });
+      assert.equal(owned, true);
+      assert.equal(discard.error?.code, 'busy');
+      assert.equal(result.error?.code, 'CONTINUATION_PENDING_CHANGED');
+      assert.equal(calls.length, 0);
+      assert.deepEqual(session.surface, surface);
+      assert.equal(engine._busy.has(session), false);
+      assert.equal(readResumableCompaction(engine.sessionState, sessionId), null);
+      assert.deepEqual(readPendingContinuation(engine.sessionState, session), replacement);
+      assert.throws(() => freezeContinuation(engine.sessionState, session, replacement?.seqs ?? pending.seqs, 8000, pending.id),
+        { code: 'CONTINUATION_PENDING_CHANGED' });
+      assert.deepEqual(readPendingContinuation(engine.sessionState, session), replacement);
+    } finally {
+      await f.dispose();
+    }
+  });
+}
+
+for (const [label, pages, recovery] of [['healthy', 0, false], ['recovery required', 1, true], ['partially completed', 1, false]]) {
+  await test('ordinary chat preserves ' + label + ' orphan without automatic summary calls', async () => {
+    const f = await createFixture({ groups: 3, groupSize: 12000, openTurn: true, config: { auto: true } });
+    try {
+      const { engine, session, agent, calls, listeners } = f;
+      const pending = seedOrphan(f, pages);
+      const surface = structuredClone(session.surface);
+      if (recovery) engine.sessionState.update(session.id, s => ({ ...s, lastFailureCode: 'RECOVERY_REQUIRED' }));
+      let sends = 0;
+      const send = () => listeners.get('agent/pre-step')[0](
+        { agent, signal: new AbortController().signal, messages: [] }, () => { sends++; });
+      const signal = new AbortController().signal;
+      const measurement = await engine._measure(session);
+      const spec = await engine._resolveSpec(agent, measurement, signal);
+      assert.ok(measurement.totalTokens < spec.thresholdTokens);
+      if (recovery) {
+        await assert.rejects(send(), { code: 'RECOVERY_REQUIRED' });
+        await assert.rejects(engine.compactIfNeeded(agent, 'pressure', signal), { code: 'RECOVERY_REQUIRED' });
+        assert.equal(sends, 0);
+      } else {
+        await send();
+        for (const trigger of ['pressure', 'context-overflow']) {
+          assert.equal(await engine.compactIfNeeded(agent, trigger, signal), null);
+        }
+        engine._measure = async () => ({ ...measurement, totalTokens: spec.thresholdTokens + 1 });
+        await send();
+        engine._measure = async () => ({ ...measurement, totalTokens: spec.messageBudgetTokens });
+        await assert.rejects(send(), { failureCode: 'COMPACTION_REQUEST_BUDGET_EXCEEDED' });
+        assert.equal(sends, 2);
+      }
+      assert.equal(calls.length, 0);
+      assert.deepEqual(session.surface, surface);
+      assert.deepEqual(readPendingContinuation(engine.sessionState, session), pending);
+      assert.equal(engine._readPendingContinuationAcceptedPages(session, pending), pages);
+      assert.equal(readResumableCompaction(engine.sessionState, session.id), null);
+    } finally {
+      await f.dispose();
+    }
+  });
+}
+
+for (const [label, pages, failure] of [
+  ['healthy', 1, null], ['recovery required', 1, 'RECOVERY_REQUIRED'], ['source changed', 0, 'CONTINUATION_PENDING_SOURCE_CHANGED'],
+]) {
+  await test('stopped breaker retry preserves ' + label + ' orphan and breaker state', async () => {
+    const f = await createFixture({ groups: 3, groupSize: 12000 });
+    try {
+      const { engine, session, calls, agent } = f;
+      const { rpc } = createRpcHarness(f.root, engine, session);
+      const sessionId = session.id;
+      const pending = seedOrphan(f, pages);
+      if (failure === 'CONTINUATION_PENDING_SOURCE_CHANGED') session.eventAt(pending.seqs[0]).data.content[0].text += ' changed';
+      engine.sessionState.update(sessionId, s => ({ ...s, stopped: true, failures: 4, lastFailureCode: failure ?? 'HTTP_503' }));
+      engine._restoreState(session);
+      const surface = structuredClone(session.surface);
+      const readState = () => engine.sessionState.read(sessionId, { bypassCache: true });
+      const before = readState();
+      const status = (await rpc('status', { sessionId })).body;
+      assert.equal(status.resumable.discardOnly, Boolean(failure));
+      assert.equal(status.resumable.orphanedPending, true);
+      const code = 'ORPHAN_PENDING_CONFIRMATION_REQUIRED';
+      assert.equal((await rpc('retry-compaction', { sessionId })).error.code, code);
+      assert.equal((await rpc('retry-compaction', { sessionId, confirmResume: true, pendingId: pending.id })).error.code, code);
+      await assert.rejects(engine.retryCompactionFor(session, { agent }), { code });
+      assert.equal(engine._stopped.get(engine._keyOf(session)), true);
+      assert.equal(engine._failures.get(engine._keyOf(session)), 4);
+      assert.deepEqual(readState(), before);
+      assert.equal(engine._readPendingContinuationAcceptedPages(session, pending), pages);
+      assert.deepEqual(session.surface, surface);
+      assert.equal(calls.length, 0);
+    } finally {
+      await f.dispose();
+    }
+  });
+}
+
+await test('orphan resume checks the current receipt, writer and journal before any model call', async () => {
+  const f = await createFixture({
+    groups: 3, groupSize: 12000,
+    streamHandler: async function* () {
+      yield { type: 'text-delta', text: makeValidContinuation() };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  });
+  try {
+    const { engine, session, agent, calls } = f;
+    const { rpc } = createRpcHarness(f.root, engine, session);
+    const sessionId = session.id;
+    const tail = session.surface.nodes.at(-1);
+    const pending = freezeContinuation(engine.sessionState, session, session.surface.nodes.slice(1, -1), 8000);
+    const params = { sessionId, confirmResume: true, pendingId: pending.id };
+    const status = async () => (await rpc('status', { sessionId })).body.resumable;
+    const assertBlocked = async code => {
+      assert.equal((await status()).discardOnly, true);
+      assert.equal((await rpc('resume-compaction', params)).error.code, code);
+      assert.equal(calls.length, 0);
+    };
+    await assertBlocked('ENGINE_UNAVAILABLE');
+    engine._agentBySession.set(session, agent);
+    const healthy = await status();
+    assert.equal(healthy.orphanedPending, true);
+    assert.equal(healthy.discardOnly, false);
+    assert.equal(healthy.canAutoResume, false);
+    assert.equal(healthy.verificationState, 'verified_valid');
+    assert.equal((await rpc('resume-compaction', { sessionId })).error.code, 'CONFIRMATION_REQUIRED');
+    assert.equal((await rpc('resume-compaction', { ...params, pendingId: 'stale' })).error.code, 'CONTINUATION_PENDING_CHANGED');
+
+    const update = changes => engine.sessionState.update(sessionId, state => ({ ...state, ...changes }));
+    update({ continuationPending: { ...pending, seqs: [1, 1] } });
+    await assertBlocked('CONTINUATION_PENDING_INVALID');
+    const progressKey = 'a'.repeat(64);
+    const ledger = new ContinuationProgressStore(join(f.root, 'continuation-progress'), sessionId, progressKey);
+    ledger.write({ next: 1 }, 0);
+    await writeFile(ledger.file, '{broken');
+    update({ continuationPending: { ...pending, progressKey } });
+    await assertBlocked('CONTINUATION_PROGRESS_INVALID');
+    update({ continuationPending: pending, lastFailureCode: 'RECOVERY_REQUIRED' });
+    await assertBlocked('RECOVERY_REQUIRED');
+    update({ lastFailureCode: null });
+    const adapter = engine.transactionAdapter;
+    engine.transactionAdapter = { blocked: new Set([sessionId]) };
+    await assertBlocked('RECOVERY_REQUIRED');
+    engine.transactionAdapter = adapter;
+    const readJournal = engine.journal.pending;
+    engine.journal.pending = async () => [{ corrupt: true }];
+    await assertBlocked('RECOVERY_REQUIRED');
+    engine.journal.pending = async () => { throw new Error('I/O'); };
+    await assertBlocked('RECOVERY_REQUIRED');
+    engine.journal.pending = async () => {
+      engine._recoveryBlocked.add(sessionId);
+      return [];
+    };
+    await assertBlocked('RECOVERY_REQUIRED');
+    engine._recoveryBlocked.delete(sessionId);
+    engine.journal.pending = readJournal;
+    assert.equal(calls.length, 0);
+    assert.deepEqual(readPendingContinuation(engine.sessionState, session), pending);
+    const runMaintenance = agent.runMaintenance;
+    agent.runMaintenance = fn => {
+      update({ continuationPending: { ...pending, id: 'replacement' } });
+      return runMaintenance(fn);
+    };
+    assert.equal((await rpc('resume-compaction', params)).error.code, 'CONTINUATION_PENDING_CHANGED');
+    assert.equal(calls.length, 0);
+    agent.runMaintenance = runMaintenance;
+    update({ continuationPending: pending });
+    const resumed = await rpc('resume-compaction', params);
+    assert.equal(resumed.ok, true, JSON.stringify(resumed.error));
+    assert.equal(resumed.body.continuedPending, true);
+    assert.equal(resumed.body.completed, true);
+    assert.ok(calls.length > 0);
+    assert.ok(hasContinuation(session));
+    assert.equal(session.surface.nodes.at(-1), tail);
+    assert.equal(readPendingContinuation(engine.sessionState, session), null);
+  } finally {
+    await f.dispose();
+  }
+});
+
 // ── CONTINUATION_PENDING_SOURCE_CHANGED explanation & orphaned pending status/discard RPC ──
 await test('continuation-pending-source-changed-explanation-and-orphaned-pending-status-discard', async () => {
   for (const code of [
@@ -1482,6 +1711,7 @@ await test('continuation-pending-source-changed-explanation-and-orphaned-pending
     const res1 = st1.body?.resumable;
     assert.ok(res1, 'status must expose orphaned continuationPending summary');
     assert.equal(res1.orphanedPending, true);
+    assert.equal(res1.discardOnly, true);
     assert.equal(res1.sourceChanged, true);
     assert.equal(res1.canAutoResume, false);
     assert.equal(res1.remainingNodes, targetSeqs.length);

@@ -11,6 +11,7 @@ import { blocksToText } from '../lib/meter.js';
 import { formatMissingFilesStubSuffix, formatShortMissingFilesStubSuffix } from '../lib/attachments.js';
 import { buildToolPreview, codePointLength } from '../lib/tool-preview.js';
 import { CompactionArchive } from '../lib/history.js';
+import { writeResumableCompaction } from '../lib/state.js';
 import { commitVisibleImageOffload, planVisibleImageOffload } from '../lib/image-budget.js';
 import { __test as tools } from '../lib/tools.js';
 import { MAX_MASK_STUB_BYTES, MAX_MASK_STUB_TEXT_BYTES, planObservationMask, commitObservationMask } from '../lib/observation-mask.js';
@@ -876,7 +877,13 @@ for (const [providerError, reasonCode] of [
         assert.deepEqual(frozen.seqs, prefix);
         assert.deepEqual(session.surface.nodes, before);
         assert.equal(calls.length, 1);
+        assert.equal(await run(), null, 'a bare frozen prefix requires confirmation');
+        assert.equal(calls.length, 1);
+        assert.deepEqual(engine.sessionState.read(session.id).continuationPending, frozen);
         if (!reasonCode) return;
+        writeResumableCompaction(engine.sessionState, session.id, {
+          jobId: 'prefix-retry', trigger: 'pressure', status: 'interrupted', remainingSeqs: frozen.seqs,
+        });
       }
       const pending = frozen;
       const failedCalls = Number(providerError);

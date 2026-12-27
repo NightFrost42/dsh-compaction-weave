@@ -320,11 +320,11 @@ await runExample('S5.card.other-choice', row => assert.equal(row.evidence.grant.
 await runExample('S5.retry', row => assert.deepEqual(row.actual, row.expected));
 await runExample('S5.grant', row => assert.equal(row.evidence.grant.constraintReason, 'provenance'));
 await runExample('S6.route.1000000.128000.38', row => {
-  assert.deepEqual(row.expected, { retain: 24000, range: { start: 1, end: 30 } });
+  assert.deepEqual(row.expected, { retain: 27904, range: { start: 1, end: 28 } });
   assert.deepEqual(row.actual, row.expected);
 });
 await runExample('S6.route.1000000.8192.38', row => {
-  assert.deepEqual(row.actual, { retain: 30689, range: { start: 1, end: 27 } });
+  assert.deepEqual(row.actual, { retain: 31737, range: { start: 1, end: 27 } });
   assert.deepEqual(row.actual, row.expected);
 });
 await runExample('S6.75.tokens160001', row => assert.ok(row.actual.split));

@@ -35,6 +35,7 @@ import { approxTokens, blocksToText } from '../lib/meter.js';
 import { buildCompactionInstruction } from '../lib/prompt.js';
 import { EN_V2_SECTION_TITLES, ZH_V2_SECTION_TITLES } from '../lib/validate.js';
 import { renderArchivePointer } from '../lib/region.js';
+import { writeResumableCompaction } from '../lib/state.js';
 import { handleSummaryConfigRpc, validateSummaryConfig } from '../lib/summary-config.js';
 import { __test as toolsTest } from '../lib/tools.js';
 
@@ -862,6 +863,9 @@ await test('group9-pending-continuation-at-entry-defers-non-fatal-summary-failur
 
     const pending = freezeContinuation(f.engine.sessionState, f.session, [u1.seq, a2.seq], 5000);
     bindContinuationProgress(f.engine.sessionState, f.session, pending.id, 'a'.repeat(64));
+    writeResumableCompaction(f.engine.sessionState, f.session.id, {
+      jobId: 'pressure-deferral', trigger: 'pressure', status: 'interrupted', remainingSeqs: pending.seqs,
+    });
 
     let nextError = Object.assign(new Error('all targets failed'), {
       code: 'SUMMARY_ALL_FAILED',

@@ -583,9 +583,9 @@ await runCheck('foreground and JIT budgets agree after mapped window scaling', a
   for (const count of [38, 40]) {
     const input = routeCases.find(item => item.id === 'S6.route.1000000.128000.' + count);
     const { expected, actual } = await runRoute(input, root);
-    assert.deepEqual([expected.retain, actual.retain], [24000, 24000]);
+    assert.deepEqual([expected.retain, actual.retain], [27904, 27904]);
     assert.deepEqual(actual.range, expected.range);
-    assert.deepEqual([actual.range.start, actual.range.end], [1, count - 8]);
+    assert.deepEqual([actual.range.start, actual.range.end], [1, count - 10]);
   }
 });
 

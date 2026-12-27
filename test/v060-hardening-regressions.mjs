@@ -2858,6 +2858,8 @@ await test('goal-round2-P1-1-map-reduce-continuation-auto-and-manual-resume', as
   assert.equal(savedAuto?.mode, 'map-reduce');
   assert.ok((savedAuto?.pageNotes?.length ?? 0) >= 2, `expected >= 2 pageNotes, got ${savedAuto?.pageNotes?.length}`);
   hAuto.stopFailing();
+  const savedJob = readResumableCompaction(hAuto.engine.sessionState, hAuto.session.id);
+  assert.ok(savedJob);
   hAuto.engine.sessionState.update(hAuto.session.id, st => {
     const next = { ...st };
     delete next.resumableCompaction;
@@ -2866,6 +2868,11 @@ await test('goal-round2-P1-1-map-reduce-continuation-auto-and-manual-resume', as
   hAuto.session.append('turn/start', { turn: 99 });
   let autoRes;
   try {
+    const before = hAuto.calls.length;
+    assert.equal(await hAuto.engine.compactIfNeeded(hAuto.agent, 'pressure', signal()), null);
+    assert.equal(hAuto.calls.length, before);
+    assert.deepEqual(readPendingContinuation(hAuto.engine.sessionState, hAuto.session), pendingAuto);
+    writeResumableCompaction(hAuto.engine.sessionState, hAuto.session.id, savedJob);
     autoRes = await hAuto.engine.compactIfNeeded(hAuto.agent, 'pressure', signal());
   } finally {
     hAuto.session.append('turn/end', { turn: 99, reason: { kind: 'completed' } });

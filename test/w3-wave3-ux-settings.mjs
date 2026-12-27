@@ -215,9 +215,10 @@ await test('W3-2: skip-once consumes once, skips soft pressure, refuses RECOVERY
     const cmdBlocked = await cmd.handler({ agent, rawArgs: 'skip-once', commandId: 'c2', locale: 'en', signal: new AbortController().signal });
     assert.equal(cmdBlocked.kind, 'error');
     assert.match(cmdBlocked.text, /BREAKER_BLOCK_POLICY/);
-    // Even if skip token were somehow planted before breaker tripped, pre-step refuses to bypass block mode.
-    engine._skipOnceSessions.set(session.id, { state: 'armed' });
-    await assert.rejects(preStep());
+    // The original lease predates the breaker. The public rejection must retain the policy code.
+    assert.equal(engine.isSkipCompactionOnceArmed(session), true);
+    await assert.rejects(preStep(), { code: 'BREAKER_BLOCK_POLICY' });
+    assert.equal(engine.isSkipCompactionOnceArmed(session), false);
     assert.equal(nextCalls, 2);
     engine.config = { ...engine.config, pressureBreakerAction: prevAction };
     engine._stopped.delete(session.id);
@@ -285,6 +286,7 @@ await test('W3-3: window lock re-probe, wildcard removal, and exact-only allowWi
     allowWindowMapAboveAdapter: false,
   }).entry;
   assert.equal(capped.safetyWindow, 128000);
+  assert.equal(capped.mappedWindow, undefined);
 
   // allowWindowMapAboveAdapter=true raises ONLY exact keys, NEVER wildcards.
   const exactRaised = projectLockedWindow({
@@ -294,6 +296,25 @@ await test('W3-3: window lock re-probe, wildcard removal, and exact-only allowWi
   }).entry;
   assert.equal(exactRaised.safetyWindow, 512000);
   assert.equal(exactRaised.adapterCeiling, 128000);
+  assert.equal(exactRaised.mappedWindow, 512000);
+  assert.equal(exactRaised.overrideAboveAdapter, true);
+
+  for (const adapterWindow of [128000, undefined, 1000000]) {
+    const route = { provider: 'acme', model: 'm1', adapterWindow, allowWindowMapAboveAdapter: false };
+    const providerMap = { 'acme/m1': 512000 };
+    const revoked = projectLockedWindow({ ...route, previous: exactRaised, providerMap }).entry;
+    assert.equal(revoked.window, 128000);
+    assert.equal(revoked.safetyWindow, 128000);
+    assert.equal(Object.hasOwn(revoked, 'mappedWindow'), false);
+    assert.equal(Object.hasOwn(revoked, 'overrideAboveAdapter'), false);
+    assert.deepEqual(projectLockedWindow({ ...route, previous: revoked, providerMap }).entry, revoked);
+    for (const cap of [96000, 128000]) {
+      const active = projectLockedWindow({ ...route, previous: revoked, providerMap: { 'acme/m1': cap } }).entry;
+      assert.equal(active.mappedWindow, cap);
+      assert.equal(active.safetyWindow, cap);
+      assert.equal(active.overrideAboveAdapter, undefined);
+    }
+  }
 
   // P1-1: revoking exact map and allowWindowMapAboveAdapter with NO live adapter immediately drops 512K -> 128K.
   const revokedNoMeta = projectLockedWindow({
@@ -351,7 +372,7 @@ await test('W3-4: /compact resume & RPC resume-compaction auto-continue valid co
   try {
     const { engine, ctx } = makeEngine(root);
     const session = makeMemorySession('res-cont-1');
-    const agent = { session };
+    const agent = { session, runMaintenance: fn => fn(new AbortController().signal) };
     ctx.sessions.set(session.id, session);
     engine._agentBySession.set(session, agent);
     const pending = freezeContinuation(engine.sessionState, session, [0, 1], 4096);
@@ -409,15 +430,43 @@ await test('W3-4: /compact resume & RPC resume-compaction auto-continue valid co
     };
     const inspector = createStatusInspector(mount);
     const rpc = createRuntimeRpcHandler(mount, inspector);
-    await assert.rejects(rpc({ method: 'resume-compaction', params: { sessionId: session.id } }));
+    const params = { sessionId: session.id, confirmResume: true, pendingId: pending.id };
+    await assert.rejects(rpc({ method: 'resume-compaction', params }), { code: 'CONTINUATION_PENDING_SOURCE_CHANGED' });
     engine.sessionState.update(session.id, s => ({ ...s, continuationPending: pending }));
-    const rpcOk = await rpc({ method: 'resume-compaction', params: { sessionId: session.id } });
+    await assert.rejects(rpc({ method: 'resume-compaction', params: { sessionId: session.id } }), { code: 'CONFIRMATION_REQUIRED' });
+    assert.equal(compactNowCalls, 1);
+    const rpcOk = await rpc({ method: 'resume-compaction', params });
     assert.equal(rpcOk.continuedPending, true);
     assert.equal(compactNowCalls, 2);
 
     engine.dispose();
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+await test('backup I/O failures leave status unknown, including after successful discard', async () => {
+  const fail = () => { throw new Error('private storage path'); };
+  for (const readPendingRestore of [fail, async () => fail()]) {
+    const cmd = decorateCompactCommand({ name: 'compact', handler: async () => {} }, {
+      backupStore: { list: () => [], readPendingRestore },
+    });
+    const result = await cmd.handler({ agent: { session: { id: 'io' } }, rawArgs: 'backups' });
+    assert.equal(result.kind, 'error');
+    assert.match(result.text, /无法确认备份状态.*Unable to confirm backup status/);
+    assert.doesNotMatch(result.text, /暂无|no full|private storage path/i);
+  }
+  for (const storage of [{ listSessionBackupsFor: fail }, { backupStore: { list: async () => fail() } }]) {
+    const cmd = decorateCompactCommand({ name: 'compact', handler: async () => {} }, {
+      ...storage, discardResumableFor: () => ({ discarded: true }),
+    });
+    for (const rawArgs of ['backups', 'discard']) {
+      const result = await cmd.handler({ agent: { session: { id: 'io' } }, rawArgs });
+      assert.equal(result.kind, rawArgs === 'backups' ? 'error' : 'success');
+      assert.match(result.text, /无法确认备份状态/);
+      assert.match(result.text, /Unable to confirm backup status/);
+      assert.doesNotMatch(result.text, /暂无|no full|private storage path/i);
+    }
   }
 });
 
@@ -532,6 +581,8 @@ await test('W3-6: modelPolicies hot-save roundtrip and safetyWindow heuristic fi
   assert.equal(pct1m, 25);
 
   // Editor parser validates mutual exclusion & pair rules via lib/config.js.
+  assert.deepEqual(parseAndValidateModelPolicyRows([], k => k), { ok: true, value: [] });
+  assert.equal(parseAndValidateModelPolicyRows([{ provider: '', model: '' }], k => k).ok, false);
   const goodRows = decodeModelPoliciesRows([{ provider: 'acme', model: 'm1', thresholdRatio: 0.72, retainRatio: 0.15 }]);
   const okParsed = parseAndValidateModelPolicyRows(goodRows, (k) => k);
   assert.equal(okParsed.ok, true);

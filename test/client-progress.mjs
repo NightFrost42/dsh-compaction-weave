@@ -1739,7 +1739,8 @@ for (const language of ['zh', 'en']) {
       const orphanedPending = verificationState === 'verified_valid';
       const resumable = {
         jobId: 'pending', trigger: 'pressure', status: 'interrupted', remainingNodes: 2,
-        lastErrorCode: 'CONTINUATION_PENDING_RANGE', verificationState, sourceChanged: false, orphanedPending,
+        lastErrorCode: orphanedPending ? null : 'CONTINUATION_PENDING_RANGE', verificationState, sourceChanged: false,
+        orphanedPending, discardOnly: false,
       };
       const h = mountProgressCard({ language, handler: () => ({
         active: false, phase: 'idle', resumable, lastFailureCode: 'CONTINUATION_PENDING_RANGE',
@@ -1752,7 +1753,7 @@ for (const language of ['zh', 'en']) {
       if (verificationState === 'unverified_unloaded') {
         assert.match(textOf(banner), language === 'zh' ? /暂未核验.*尚未载入/ : /not yet verified.*not loaded/i);
       }
-      assert.equal(Boolean(h.byAction(banner, 'resume-compaction')), verificationState === 'range_conflict');
+      assert.equal(Boolean(h.byAction(banner, 'resume-compaction')), verificationState !== 'unverified_unloaded');
       h.byAction(banner, 'discard-resume').props.onClick();
       const confirm = await h.settle();
       assert.ok(h.byAction(confirm, 'discard-resume-confirm'));
@@ -1760,6 +1761,71 @@ for (const language of ['zh', 'en']) {
       h.unmount();
     });
   }
+
+  for (const [label, lastErrorCode, pages] of [
+    ['healthy', null, 1], ['recovery', 'RECOVERY_REQUIRED', 1], ['changed', 'CONTINUATION_PENDING_SOURCE_CHANGED', 0],
+  ]) {
+    await test(`${language}-stopped-breaker-hides-retry-for-${label}-orphan`, async () => {
+      const resumable = {
+        jobId: 'pending', trigger: 'pressure', status: 'paused_failure', orphanedPending: true,
+        verificationState: label === 'changed' ? 'source_changed' : 'verified_valid',
+        lastErrorCode, sourceChanged: label === 'changed', discardOnly: Boolean(lastErrorCode),
+        completedChunks: pages, canAutoResume: false,
+      };
+      const h = mountProgressCard({ language, handler: () => ({
+        active: false, phase: 'idle', breaker: { stopped: true, failures: 4 }, resumable,
+      }) });
+      h.render({ sessionId: 'stopped-orphan' });
+      const tree = await h.settle();
+      assert.ok(find(tree, node => node.props?.['data-breaker-banner'] === 'blocked'));
+      assert.equal(h.byAction(tree, 'retry-compaction'), null);
+      assert.equal(Boolean(h.byAction(tree, 'resume-compaction')), !lastErrorCode);
+      assert.ok(h.byAction(tree, 'discard-resume'));
+      assert.equal(h.requests.some(r => ['retry-compaction', 'resume-compaction', 'discard-resume'].includes(r.method)), false);
+      h.unmount();
+    });
+  }
+
+  await test(`${language}-orphan-resume-requires-current-confirmation-and-warns-about-billing`, async () => {
+    let resumable = {
+      jobId: 'verified-1', status: 'paused_failure', trigger: 'pressure', orphanedPending: true,
+      verificationState: 'verified_valid', canAutoResume: false, discardOnly: false, seqRange: [1, 4],
+    };
+    const h = mountProgressCard({ language, handler: payload => payload.method === 'resume-compaction'
+      ? { accepted: true, continuedPending: true } : { active: false, phase: 'idle', resumable } });
+    h.render({ sessionId: 'orphan' });
+    let tree = await h.settle();
+    const resumes = () => h.requests.filter(r => r.method === 'resume-compaction');
+    h.byAction(tree, 'resume-compaction').props.onClick();
+    tree = h.render();
+    const bar = find(tree, n => n.props?.['data-confirm'] === 'resume-compaction');
+    assert.match(textOf(bar), language === 'zh' ? /摘要模型.*费用/ : /summary model.*charges/i);
+    h.byAction(bar, 'resume-compaction-cancel').props.onClick();
+    tree = h.render();
+    assert.equal(resumes().length, 0);
+    h.byAction(tree, 'resume-compaction').props.onClick();
+    resumable = { ...resumable, jobId: 'verified-2' };
+    tree = await h.fireNextTimer();
+    assert.equal(h.byAction(tree, 'resume-compaction-confirm'), null);
+    h.byAction(tree, 'resume-compaction').props.onClick();
+    tree = h.render();
+    assert.equal(resumes().length, 0);
+    h.byAction(tree, 'resume-compaction-confirm').props.onClick();
+    await h.settle();
+    assert.deepEqual(resumes().map(r => r.params), [
+      { sessionId: 'orphan', confirmResume: true, pendingId: 'verified-2', locale: language },
+    ]);
+    for (const patch of [
+      { discardOnly: true }, { discardOnly: undefined }, { discardOnly: false, lastErrorCode: 'RECOVERY_REQUIRED' },
+      { verificationState: 'invalid', sourceChanged: true },
+    ]) {
+      resumable = { ...resumable, ...patch };
+      tree = await h.fireNextTimer();
+      assert.equal(h.byAction(tree, 'resume-compaction'), null);
+      assert.ok(h.byAction(tree, 'discard-resume'));
+    }
+    h.unmount();
+  });
 
   await test(`${language}-resumable-source-changed-and-orphaned-pending-one-click-discard`, async () => {
     let resumable = {

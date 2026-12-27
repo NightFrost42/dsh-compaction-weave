@@ -97,9 +97,9 @@ await test('scaled reserve, cold lookup, explicit zero and stale route', async (
   for (const [index, input] of routeCases.slice(0, 2).entries()) {
     const { actual, expected } = await runRoute(input, root);
     assert.deepEqual(actual, expected);
-    assert.equal(actual.retain, 24000);
+    assert.equal(actual.retain, 27904);
     assert.equal(actual.range.start, 1);
-    assert.equal(actual.range.end, 30 + index * 2);
+    assert.equal(actual.range.end, 28 + index * 2);
   }
   const input = routeCases[0];
   await withHarness(root, input.events, input, async (fixture) => {
@@ -107,11 +107,11 @@ await test('scaled reserve, cold lookup, explicit zero and stale route', async (
     const { engine, session, agent } = fixture;
     engine._lastSpec.delete(session);
     const resolveRetain = (policy, candidate) => resolveRetainTokens(engine, session, agent, measurement, policy, candidate);
-    assert.equal(resolveRetain(spec.policy), 24000);
+    assert.equal(resolveRetain(spec.policy), 27904);
     assert.equal(resolveRetain({ ...spec.policy, retainTokens: 0 }, spec), 0);
     assert.equal(resolveRetain(spec.policy, { ...spec, retainTokens: 0 }), 0);
-    assert.equal(resolveRetain(spec.policy, { ...spec, provider: 'other', retainTokens: 1 }), 24000);
-    assert.equal(resolveRetain(spec.policy, { ...spec, safetyWindow: 10000, retainTokens: 1 }), 24000);
+    assert.equal(resolveRetain(spec.policy, { ...spec, provider: 'other', retainTokens: 1 }), 27904);
+    assert.equal(resolveRetain(spec.policy, { ...spec, safetyWindow: 10000, retainTokens: 1 }), 27904);
   });
 });
 
@@ -788,10 +788,15 @@ await test('expansion permits ordinary fold with prior source provenance and rea
 await test('large routes share hard capacity, soft pressure and cold background range', async (root) => {
   const events = Array.from({ length: 40 }, (_, i) => assistant('step ' + i));
   for (const [window, maxTokens, hard, threshold, retain] of [
-    [1000000, 8192, 991808, 480000, 94689],
-    [1000000, 65536, 934464, 480000, 85514],
-    [1000000, 131072, 868928, 435928, 75028],
-    [1000000, 384000, 616000, 417000, 72000],
+    [1000000, 8192, 991808, 480000, 95213],
+    [1000000, 65536, 934464, 480000, 89708],
+    [1000000, 128000, 872000, 480000, 83712],
+    [1000000, 131072, 868928, 480000, 83417],
+    [1000000, 256000, 744000, 413400, 71424],
+    [1000000, 300000, 700000, 387000, 67200],
+    [1000000, 300001, 699999, 387000, 67200],
+    [1000000, 384000, 616000, 336600, 59136],
+    [1000000, 700000, 300000, 147000, 28800],
     [512000, 8192, 503808, 409600, 80609],
     [511999, 8192, 503807, 409599, 80609],
   ]) {
@@ -807,7 +812,7 @@ await test('large routes share hard capacity, soft pressure and cold background 
       assert.equal(spec.effectiveMinimumReductionRatio, large ? 0.25 : 0.2);
       assert.equal((await engine._resolveSpec(agent, measurement, signal(), { budgetOnly: true })).messageBudgetTokens, hard);
       assert.equal(engine.sessionState.read(session.id).window.safetyWindow, window);
-      if (maxTokens === 384000) assert.equal(spec.pressureBudgetTokens, 417000);
+      if (maxTokens === 384000) assert.equal(spec.pressureBudgetTokens, 336600);
       engine._lastSpec.delete(session);
       const background = resolveRetainTokens(engine, session, agent, measurement, spec.policy);
       assert.equal(background, retain);
@@ -842,7 +847,7 @@ await test('soft window respects mapped locks, global and model overrides, and h
   }
   const route = { policy: DEFAULT_CONFIG, safetyWindow: 1000000, rawReserved: 8192 };
   assert.equal(resolveEffectiveCompactSpec({ ...route, windowSource: 'config' }).largeWindowSoftCapApplied, false);
-  assert.equal(resolveEffectiveCompactSpec({ ...route, rawReserved: 700000 }).thresholdTokens, 267000);
+  assert.equal(resolveEffectiveCompactSpec({ ...route, rawReserved: 700000 }).thresholdTokens, 147000);
   assert.equal(resolveCompactSpec(DEFAULT_CONFIG, 1000000, 8192).thresholdTokens, 800000);
   assert.throws(() => resolveEffectiveCompactSpec({ ...route, policy: { ...DEFAULT_CONFIG, retainTokens: 800000 } }),
     { code: 'COMPACTION_RETAIN_EXCEEDS_THRESHOLD' });
@@ -1095,18 +1100,22 @@ await test('#75 JIT summarizes and stores the complete two-chunk prefix in one r
     assert.deepEqual(session.surface.nodes, [0, 1, 2, 3]);
   }));
 
-for (const [label, window, config] of [
-  ['native', 256000, {}],
-  ['mapped', 1000000, { windowProviderMap: { 'p/m': 256000 } }],
-  ['soft cap', 1000000, { largeWindowSoftCapTokens: 256000 }],
+// A 32K reserve scales to the native 8192. With raw 8192 the next 1K message
+// moves the retained tail across the 40624 boundary, exposing one more exchange.
+for (const [label, window, config, maxTokens, retain, jitEnd] of [
+  ['native', 256000, {}, 8192, 39649, 39],
+  ['mapped', 1000000, { windowProviderMap: { 'p/m': 256000 } }, 32000, 39649, 39],
+  ['soft cap', 1000000, { largeWindowSoftCapTokens: 256000 }, 32000, 39649, 39],
+  ['mapped prefix', 1000000, { windowProviderMap: { 'p/m': 256000 } }, 8192, 40624, 37],
+  ['soft cap prefix', 1000000, { largeWindowSoftCapTokens: 256000 }, 8192, 40624, 37],
 ]) {
-  await test('#75 JIT and pressure share the last completed answer without a checkpoint, ' + label, async (root) => {
+  await test('#75 pressure reuses JIT through a completed answer without a checkpoint, ' + label, async (root) => {
     const events = Array.from({ length: 21 }, () => [user('u'.repeat(2048)), assistant('a'.repeat(30720))]).flat();
     events.push(user('u'.repeat(104000)), assistant('a'.repeat(24000)));
-    await withHarness(root, events, { id: 'jit-answer-' + window + '-' + label, window, config }, async (fixture) => {
+    await withHarness(root, events, { id: 'jit-answer-' + window + '-' + label, window, config, maxTokens }, async (fixture) => {
       const { engine, agent, session } = fixture;
       const { spec, measurement } = await resolveBudget(fixture);
-      assert.deepEqual([measurement.totalTokens, spec.thresholdTokens, spec.retainTokens], [204032, 204800, 39649]);
+      assert.deepEqual([measurement.totalTokens, spec.thresholdTokens, spec.retainTokens], [204032, 204800, retain]);
       const manager = engine.sessionMemory;
       // Hold the refresh until foreground admission so the actual wait and cancellation paths run.
       const release = Promise.withResolvers();
@@ -1139,9 +1148,11 @@ for (const [label, window, config] of [
         });
         assert.deepEqual([planned.start, planned.end, planned.softWaveToleranceApplied], [0, 39, true]);
         assert.deepEqual([ticket.range.start, ticket.range.end, outcome?.status, outcome?.reason, controller.signal.aborted],
-          [planned.start, planned.end, 'completed', undefined, false]);
+          [planned.start, jitEnd, 'completed', undefined, false]);
         assert.ok(outcome.result.ok, JSON.stringify(outcome.result));
-        assert.equal(manager.matchForSpan(session, prep.initialTargetSeqs, prep.spec.policy)?.mode, 'exact');
+        const match = manager.matchForSpan(session, prep.initialTargetSeqs, prep.spec.policy, { allowPrefixSplit: true, spec });
+        assert.deepEqual(match.coveredSeqs, ticket.coveredSeqs);
+        assert.deepEqual([match.mode, match.tailSeqs], jitEnd === planned.end ? ['exact', []] : ['prefix', [38, 39]]);
       } finally {
         engine._busy.delete(session);
         release.resolve();
@@ -1245,7 +1256,7 @@ await test('a locked 1M route invalidates retention when an equal-sized mapping 
     engine.config = resolveConfig({ archiveDir }).config;
     const unmappedRetain = resolveBackgroundRetain(engine.config);
     assert.deepEqual([spec.safetyWindow, mapped.safetyWindow, mapped.windowSource], [1000000, 1000000, 'locked']);
-    assert.deepEqual([mapped.retainTokens, spec.retainTokens], [158689, 94689]);
+    assert.deepEqual([mapped.retainTokens, spec.retainTokens], [158689, 95213]);
     assert.deepEqual([mappedRetain, unmappedRetain], [mapped.retainTokens, spec.retainTokens]);
     assert.equal(resolveBackgroundRetain(spec.policy, { ...initial.spec, retainTokens: 0 }), spec.retainTokens);
   }));
