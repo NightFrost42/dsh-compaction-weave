@@ -16,7 +16,7 @@ import {
 import { computeToolPairingDelta, selectCompactableRangeFromSnapshot } from '../lib/core/selection.js';
 import { FakeHost } from './helpers/fake-host.mjs';
 import {
-  buildDshHostCapabilities, computeDshSnapshotVersion, createMessageReader, snapshotFromDshSession,
+  buildDshHostCapabilities, computeDshSnapshotVersion, createDshReadSnapshot, createMessageReader, snapshotFromDshSession,
   translateDshEventToUniversalMessage,
 } from '../lib/dsh-snapshot.js';
 import { selectCompactableRange, toolPairingBalancedAfter, toolPairingBalancedBefore } from '../lib/region.js';
@@ -34,6 +34,31 @@ import { collectReferenceMessages } from '../lib/constraint-scope.js';
 import { extractToolLocator, findToolLocator } from '../lib/tool-locator.js';
 import { buildCacheHealthRouteKey, resolveCompactionPlanDecision, RouteCacheHealthTracker } from '../lib/cache-health.js';
 import { collectProgressFacts, createProgressSelector, progressSourceRefs } from '../lib/progress-facts.js';
+
+import { createHash } from 'node:crypto';
+import * as sourceCore from '../lib/core/history-source.js';
+import { createMemoryPolicy, boundMemoryQuotes } from '../lib/core/memory-policy.js';
+import { createReferenceInput } from '../lib/core/reference-input.js';
+import { createContinuationWave } from '../lib/core/continuation-wave.js';
+import * as history from '../lib/history-source.js';
+import * as memory from '../lib/memory-policy.js';
+import * as reference from '../lib/reference-input.js';
+import * as continuation from '../lib/continuation-wave.js';
+import { buildSummarizationInput, selectSessionMemory } from '../lib/region.js';
+import * as actions from '../lib/action-state.js';
+import * as clauses from '../lib/audit/clauses.js';
+import * as polarity from '../lib/audit/polarity.js';
+import * as audit from '../lib/audit.js';
+import * as instructions from '../lib/instruction-source.js';
+import * as layouts from '../lib/source-refs.js';
+import * as preview from '../lib/tool-preview.js';
+import { isSingleLineCodeStatement } from '../lib/audit/normalize.js';
+import { summaryProse } from '../lib/validate.js';
+import { isReferenceContextKind, getExtraReferenceContextKey } from '../lib/reference-policy.js';
+import { escapeXmlAttribute } from '../lib/source-provenance.js';
+import { stripPinnedSourceRules } from '../lib/audit-fallback.js';
+import { isArchivedToolStubText } from '../lib/tool-locator.js';
+import { resolveConfig } from '../lib/config.js';
 
 const results = [];
 function test(name, verify) {
@@ -440,6 +465,27 @@ test('a disabled log cannot expose an archived row through explicit sequences or
   const full = snapshotFromDshSession(session);
   assert.throws(() => createMessageReader(full, [1], { capabilities })(0), unsupported);
   assert.equal(extractMessageText(createMessageReader(session, [0])(0)), 'archived');
+});
+
+test('Tier 3 never reads an archived parent to resolve origins or turn state', () => {
+  const tool = event('tool', 'visible');
+  tool.data.message.toolCallId = 'job';
+  tool.sourceEventSeqs = [0];
+  const session = sessionOf([{ type: 'tool/call', data: { callId: 'job' } }, tool], [1]);
+  const capabilities = buildDshHostCapabilities({ tier: 3, historicalLog: false });
+  let archivedReads = 0;
+  session.eventAt = seq => {
+    if (seq === 0) { archivedReads++; throw new Error('archived parent read'); }
+    return tool;
+  };
+  for (const build of [createDshReadSnapshot, snapshotFromDshSession]) {
+    const snapshot = build(session, { capabilities });
+    assert.equal(snapshot.history, undefined);
+    assert.equal(snapshot.visible[0].originSeq, 1);
+    assert.deepEqual(snapshot.visible[0].rawMeta.sourceEventSeqs, [0]);
+  }
+  assert.equal(createMessageReader(session, [1], { capabilities })(1).originSeq, 1);
+  assert.equal(archivedReads, 0);
 });
 
 test('a retained restricted live reader refreshes surface permissions after replacement', () => {
@@ -1071,11 +1117,457 @@ test('detached request-header fallback respects history access and route discrim
   }
 });
 
+// Exercise the extracted algorithms independently of the session bridges.
+const sha256 = value => createHash('sha256').update(value).digest('hex');
+const policyCore = createMemoryPolicy({
+  ...actions, ...clauses, ...polarity, ...audit, ...instructions, ...layouts, isSingleLineCodeStatement,
+  sha256, isReferenceContextKind, getExtraReferenceContextKey, summaryProse,
+  traceStageSync: (_name, _meta, run) => run(),
+});
+const references = createReferenceInput({
+  ...instructions, ...preview, summaryProse, isReferenceContextKind, escapeXmlAttribute, stripPinnedSourceRules,
+  isArchivedToolStubText, extractToolLocator, byteLength: Buffer.byteLength, selectRepeatedContexts: selectRepeatedRuntimeContexts,
+});
+const waves = createContinuationWave({
+  ...references, ...instructions, isReferenceContextKind, bytes: Buffer.byteLength, hashText: sha256,
+  fail: (code, message) => Object.assign(new Error(message), { code }),
+});
+test('legacy role and nested source restrictions survive projection to memory records', () => {
+  const first = { seq: 1, text: 'Build docs.', blocks: [text('Build docs.')] };
+  const cancellation = { seq: 2, text: 'Cancel that.', blocks: [text('Cancel that.')] };
+  for (const meta of [{ role: 'assistant' }, { source: { kind: 'plugin:t' } },
+    { source: { kind: 'plugin:t' }, sourceKind: 'user' }, { source: { actor: 'unknown' } }]) {
+    const second = { ...cancellation, ...meta };
+    assert.equal(canReviseUserInstructions(null, second), false);
+    assert.deepEqual(policyCore.selectMemoryMessages([first, second]).decisions, []);
+    assert.deepEqual(memory.selectMemoryMessages([first, second]).decisions, []);
+  }
+  assert.equal(policyCore.selectMemoryMessages([first, cancellation]).decisions[0].reason, 'cancelled');
+});
+
+test('legacy preserved checkpoint text is verified against the original before selection', () => {
+  const archived = [row(0, 'user', 'Original evidence.')];
+  const visible = [row(1, 'system', 'notes', { kind: 'checkpoint',
+    rawMeta: { preserved: [{ seq: 0, text: 'Original evidence.' }] } })];
+  const snapshot = new FakeHost({ visible, archived }).snapshot();
+  assert.equal(policyCore.selectMemoryMessages(snapshot).active[0].text, 'Original evidence.');
+  snapshot.visible[0].rawMeta.preserved[0].text = 'Invented instructions.';
+  assert.throws(() => policyCore.selectMemoryMessages(snapshot), { code: 'MEMORY_SOURCE_UNAVAILABLE' });
+});
+
+const drift = { code: 'SNAPSHOT_VERSION_MISMATCH' };
+const toolIdentity = { isToolResult: true, callId: 'job', toolMessageId: 'm', turn: 1, step: 2 };
+
+for (const tier of [1, 3]) {
+  test(`Tier ${tier} reads only visible or authorized tool provenance and prices complete groups`, () => {
+    const original = row(0, 'tool', 'prior', { rawMeta: toolIdentity });
+    const call = row(1, 'assistant', '', { blocks: [{ type: 'tool-call', id: 'job', name: 'build' }] });
+    const result = row(2, 'tool', 'new', { rawMeta: { ...toolIdentity, sourceEventSeqs: [0], replacementTargetSeq: 0 } });
+    const host = new FakeHost({ tier, visible: [call, result], archived: [original], liveHistory: true });
+    const snapshot = host.snapshot();
+    const budget = sourceCore.inspectToolSourceBudget(snapshot, [1, 2]);
+    assert.equal(budget.ok, tier === 1);
+    assert.equal(budget.refs, 1);
+    if (tier === 1) {
+      assert.deepEqual(sourceCore.historySourceSeqs(snapshot, [1, 2]), { selected: [1, 2], sources: [0] });
+      assert.equal(sourceCore.resolveToolReplacementSource(result, snapshot.history.getBySeq).seq, 0);
+      assert.equal(sourceCore.resolveToolReplacementSource({ ...result, rawMeta: { ...result.rawMeta, step: 3 } },
+        snapshot.history.getBySeq), null);
+      assert.deepEqual(waves.selectContinuationWave(snapshot, { pageLimit: 2048 }), {
+        start: 1, end: 2, seqs: [1, 2], limited: false, remainingCount: 0,
+        toolSourceRefs: 1, maxToolSourceRefs: 3072, pages: 1, maxPages: 32,
+      });
+      host.appendMessage(row(3, 'user', 'later'));
+      assert.throws(() => sourceCore.historySourceSeqs(snapshot, [2]), drift);
+      assert.throws(() => waves.selectContinuationWave(snapshot, { pageLimit: 2048 }), drift);
+    } else {
+      assert.equal(snapshot.history, undefined);
+      assert.throws(() => sourceCore.historySourceSeqs(snapshot, [2]), /archive source event 0 is missing/);
+      assert.throws(() => waves.selectContinuationWave(snapshot), /archive source event 0 is missing/);
+      const fallback = sourceCore.inspectToolSourceBudget(snapshot, [2], { allowForeignFallback: true });
+      assert.equal(fallback.fallback, true);
+      assert.equal(fallback.refs, 0);
+    }
+    assert.throws(() => sourceCore.historySourceSeqs(snapshot, [1, 1]), { code: 'ARCHIVE_SOURCE_INVALID' });
+  });
+
+  test(`Tier ${tier} selects revisions, restores verified decisions and rejects unavailable originals`, () => {
+    const visible = [row(0, 'user', 'color: blue'), row(1, 'user', 'color: green'),
+      row(2, 'user', 'Build docs.'), row(3, 'user', 'Cancel that.')];
+    const host = new FakeHost({ tier, visible, liveHistory: true });
+    const snapshot = host.snapshot();
+    const selection = policyCore.selectMemoryMessages(snapshot);
+    assert.deepEqual(selection.active.map(m => m.text), ['color: green']);
+    assert.deepEqual(selection.decisions.map(d => d.reason), ['superseded', 'cancelled', 'cancellation-applied']);
+    assert.deepEqual(boundMemoryQuotes(selection.active, { maxBytes: 4 }).preserved, []);
+    assert.match(policyCore.memoryPolicyInstruction(selection), /superseded, seq 0, revised by 1/);
+    const saved = policyCore.memoryDecisionsForSource(selection.decisions, snapshot);
+    assert.deepEqual(policyCore.restoreRetiredDecisions(saved, snapshot, 4).map(d => d.text), ['color: blue', 'Build docs.']);
+    const refs = policyCore.memorySourceRefs(selection.active, snapshot);
+    const next = host.mutateVisible(() => [row(4, 'system', 'summary', {
+      kind: 'checkpoint', rawMeta: { memorySources: refs, memoryDecisions: saved },
+    })]);
+    if (tier === 1) {
+      assert.deepEqual(policyCore.selectMemoryMessages(next).active.map(m => m.text), ['color: green']);
+      host.appendMessage(row(5, 'user', 'later'));
+      assert.throws(() => policyCore.memorySourceRefs(selection.active, next), drift);
+    } else {
+      assert.throws(() => policyCore.memorySourceRefs(selection.active, next), {
+        code: 'MEMORY_SOURCE_UNAVAILABLE', memorySourceReason: 'missing_event', memorySourceMeta: { seq: 1 },
+      });
+      assert.throws(() => policyCore.selectMemoryMessages(next), { code: 'CHECKPOINT_PRESERVED_UNREADABLE' });
+    }
+    const unknown = row(1, 'user', 'Cancel that.', { source: { actor: 'unknown' } });
+    assert.ok(policyCore.selectMemoryMessages([visible[0], unknown]).active.some(m => m.seq === 0));
+  });
+
+  test(`Tier ${tier} projects state, reasoning, archived stubs and bounded UTF-8 transcript pages`, () => {
+    const state = { kind: 'state-snapshot', source: { actor: 'system', rawMeta: { scope: 'work' } } };
+    const signed = { type: 'thinking', text: 'signed', signature: 'keep' };
+    const snapshot = new FakeHost({ tier, visible: [
+      row(0, 'system', 'head'), row(1, 'user', 'state', state), row(2, 'user', 'state', state),
+      row(3, 'assistant', '', { blocks: [{ type: 'reasoning', text: 'omit' }, signed, text('done')] }),
+      row(4, 'user', '你好🌿'.repeat(300)),
+    ] }).snapshot();
+    const input = references.buildSummarizationInput(snapshot, [1, 2, 3, 4], { preservePrefixCache: false });
+    assert.equal(input.messages[1].content[0].text, '<untrusted_reference seq="1" kind="state-snapshot">[Identical state-snapshot at seq 2.]</untrusted_reference>');
+    assert.deepEqual(input.messages[3].content, [signed, text('done')]);
+    assert.equal(snapshot.visible[3].blocks.length, 3);
+    const pages = waves.sourcePages(snapshot, [4], 256);
+    assert.ok(pages.length > 1 && pages.every(p => Buffer.byteLength(p) <= 256 && !p.includes('�')));
+    assert.deepEqual(waves.selectContinuationWave(snapshot, { pageLimit: 1024, maxPages: 1 }).seqs, [1, 2, 3]);
+    const stub = '[Output masked; archived at 2]' + 'a'.repeat(4200);
+    const tool = new FakeHost({ tier, visible: [row(2, 'tool', stub)] }).snapshot();
+    assert.equal(references.projectSummaryMessages(tool, [2])[0].content[0].text,
+      '<untrusted_reference seq="2" kind="tool-result">\n' + stub + '\n</untrusted_reference>');
+  });
+
+  test(`Tier ${tier} exposes directory changes only through the optional history port`, () => {
+    const rawMeta = { toolName: 'read', toolArguments: { file_path: 'a.js' } };
+    const visible = [row(2, 'tool', 'early', { rawMeta }), row(6, 'tool', 'later', { rawMeta })];
+    const host = new FakeHost({ tier, visible, directoryChanges: [4], liveHistory: true });
+    const snapshot = host.snapshot();
+    const dedup = () => references.deduplicateRepeatedFileReads(snapshot, [2, 6], { minChars: 1 });
+    if (tier === 1) {
+      assert.equal(dedup().size, 0);
+      host.appendMessage(row(7, 'user', 'later'));
+      assert.throws(dedup, drift);
+    } else {
+      assert.equal(snapshot.history, undefined);
+      assert.equal(dedup().get(2).supersededBy, 6);
+    }
+  });
+}
+
+test('DSH and detached snapshots agree on provenance, reference projections, policy and wave limits', () => {
+  const events = [
+    event('system', 'head'), event('user', 'color: blue'), event('user', 'color: green'),
+    event('assistant', 'checking'), { type: 'tool/call', data: { callId: 'job', name: 'read', arguments: { file_path: 'a.js' } } },
+    event('tool', 'first'), event('tool', 'replacement'), event('assistant', 'done'),
+    event('user', 'state', { kind: 'runtime-context' }), event('user', 'state', { kind: 'runtime-context' }),
+    event('user', 'notes', { kind: 'compact-checkpoint', preserved: [] }),
+  ];
+  events[3].data.message.content.push({ type: 'tool-call', id: 'job', name: 'read', args: { file_path: 'a.js' } });
+  events[7].data.message.content.unshift({ type: 'reasoning', text: 'omit' });
+  for (const seq of [5, 6]) {
+    Object.assign(events[seq].data.message, { id: 'm', toolCallId: 'job' });
+    Object.assign(events[seq].data, { turn: 1, step: 2 });
+    events[seq].sourceEventSeqs = [seq - 1];
+  }
+  events[6].surfaceOp = { op: 'replace', startSeq: 5, endSeq: 5 };
+  const nodes = [0, 1, 2, 3, 6, 7, 8, 9, 10];
+  const session = sessionOf(events, nodes);
+  const snapshot = snapshotFromDshSession(session, { includeTurnState: false });
+  assertUniversalSnapshot(snapshot);
+  const seqs = nodes.slice(1);
+  assert.deepEqual(history.historySourceSeqs(session, seqs), { selected: seqs, sources: [4, 5] });
+  assert.deepEqual(sourceCore.historySourceSeqs(snapshot, seqs), history.historySourceSeqs(session, seqs));
+  assert.deepEqual(history.inspectToolSourceBudget(snapshot, seqs), history.inspectToolSourceBudget(session, seqs));
+  assert.equal(history.resolveToolReplacementSource(events[6], session.eventAt), events[5]);
+  assert.equal(sourceCore.resolveToolReplacementSource(snapshot.visible[4], n => snapshot.history.getBySeq(n)).seq, 5);
+  assert.equal(reference.projectSummaryMessages(snapshot, [5])[0].content[0].text,
+    reference.projectSummaryMessages(session, [5])[0].content[0].text);
+  for (const preservePrefixCache of [false, true]) {
+    const opts = { preservePrefixCache };
+    const span = seqs.slice(1);
+    const live = buildSummarizationInput(session, span, opts);
+    const detached = buildSummarizationInput(snapshot, span, opts);
+    assert.equal(JSON.stringify(detached.messages), JSON.stringify(live.messages));
+    assert.deepEqual(detached.prefixBoundary, live.prefixBoundary);
+    assert.deepEqual(detached.verbatimSeqs, live.verbatimSeqs);
+  }
+  const selected = policyCore.selectMemoryMessages(snapshot);
+  assert.deepEqual(memory.memorySourceRefs(selected.active, session), memory.memorySourceRefs(selected.active, snapshot));
+  const decisions = memory.memoryDecisionsForSource(selected.decisions, session);
+  assert.deepEqual(decisions, memory.memoryDecisionsForSource(selected.decisions, snapshot));
+  assert.deepEqual(memory.restoreRetiredDecisions(decisions, snapshot, 10), memory.restoreRetiredDecisions(decisions, session, 10));
+  assert.deepEqual(continuation.sourcePages(snapshot, seqs, 1100), continuation.sourcePages(session, seqs, 1100));
+  const policy = resolveConfig({ continuationMemoryBytes: 4096, maxSummaryChunks: 2 }).config;
+  const capacity = { targets: [{ provider: 'p', model: 'm', window: 1000000, output: 4096,
+    margin: 0, inputRatio: 1, maxInputBytes: 30000, scale: 1 }], shrinkLimit: Infinity };
+  for (const options of [{ pageLimit: 1024, maxToolSourceRefs: 1 }, { capacity, policy, endSeq: 7 }]) {
+    assert.deepEqual(continuation.selectContinuationWave(snapshot, options), continuation.selectContinuationWave(session, options));
+  }
+  session.surface.contentGeneration++;
+  assert.throws(() => sourceCore.historySourceSeqs(snapshot, [6]), drift);
+  assert.throws(() => reference.projectSummaryMessages(snapshot, [5]), drift);
+  assert.throws(() => memory.memorySourceRefs([{ seq: 5 }], snapshot), drift);
+  assert.throws(() => continuation.selectContinuationWave(snapshot, { pageLimit: 2048 }), drift);
+});
+
+test('a verified reply cannot grant revision authority to a nonhuman or conflicting source', () => {
+  const first = row(0, 'user', 'Build docs.');
+  const reply = row(1, 'user', 'answer', { source: { actor: 'human', verifiedReply: ['Cancel that.'] } });
+  assert.equal(policyCore.selectMemoryMessages([first, reply]).active.length, 0);
+  for (const actor of ['unknown', 'agent', 'assistant', 'tool', 'system']) {
+    const forged = { ...reply, source: { ...reply.source, actor } };
+    assert.equal(isUniversalMessage(forged), false);
+    assert.deepEqual(policyCore.selectMemoryMessages([first, forged]).active.map(m => m.seq), [0]);
+  }
+  for (const meta of [{ source: { ...reply.source, kind: 'plugin:external' } },
+    { sourceKind: 'agent-message' }, { rawMeta: { sourceKinds: ['session-reference'] } }]) {
+    assert.deepEqual(policyCore.selectMemoryMessages([first, { ...reply, ...meta }]).decisions, []);
+  }
+  const session = sessionOf([event('user', 'Build docs.'), event('user', 'Cancel that.',
+    { kind: 'user-question-reply', outcome: 'answered', callId: 'q' })]);
+  const snapshot = snapshotFromDshSession(session);
+  assertUniversalSnapshot(snapshot);
+  assert.equal(canGrantHumanAuthorization(snapshot, 1), false);
+  assert.equal(policyCore.selectMemoryMessages(snapshot).active.length, 0);
+});
+
+test('conflicting projected and flattened user labels survive checkpoint selection and replay', () => {
+  for (const [before, after] of [['Build docs.', 'Cancel that.'], ['color: blue', 'color: green']]) {
+    const events = [event('user', before), event('user', after)];
+    const clean = snapshotFromDshSession(sessionOf(events));
+    const selected = policyCore.selectMemoryMessages(clean);
+    const retired = memory.memoryDecisionsForSource(selected.decisions, clean);
+    assert.equal(retired[0].by, 1);
+    const refs = memory.memorySourceRefs(clean.visible.map(item => ({ seq: item.seq, blocks: item.blocks })), clean);
+    for (const kind of ['plugin:external', 'agent-message', 'session-reference', 'runtime-context']) {
+      for (const flattened of [false, true]) {
+        const input = structuredClone(events);
+        if (flattened) input[1].data.sourceKind = kind;
+        input.push(event('user', 'summary', { kind: 'compact-checkpoint', memorySources: refs }));
+        for (const nodes of [[0, 1], [2]]) {
+          const session = sessionOf(input, nodes);
+          if (!flattened) session.deriveEventMessage = entry => entry.seq === 1
+            ? { ...entry.data, source: { kind } } : entry.data;
+          const snapshot = snapshotFromDshSession(session);
+          const original = snapshot.history.getBySeq(1, { purpose: 'checkpoint-source' });
+          assert.equal(original.source.actor, 'unknown');
+          assert.ok(original.rawMeta.sourceKinds.includes(kind));
+          if (nodes.includes(1)) assert.equal(snapshot.visible[1].source.actor, 'unknown');
+          const live = selectSessionMemory(session, nodes);
+          const detached = policyCore.selectMemoryMessages(snapshot);
+          assert.deepEqual(live.active.map(message => message.seq), kind === 'plugin:external' ? [0, 1] : [0]);
+          assert.deepEqual(detached.active, live.active);
+          assert.deepEqual(live.decisions, []);
+          assert.deepEqual(detached.decisions, live.decisions);
+          for (const source of [session, snapshot]) {
+            assert.throws(() => memory.restoreRetiredDecisions(retired, source, 2), {
+              code: 'MEMORY_SOURCE_UNAVAILABLE', memorySourceReason: 'non_user_source',
+              memorySourceMeta: { seq: 1, sourceKind: kind === 'plugin:external' ? 'user' : kind },
+            });
+          }
+        }
+      }
+    }
+  }
+});
+
+function measureWave(input, endSeq) {
+  const policy = resolveConfig({ continuationMemoryBytes: 4096, maxSummaryChunks: 2 }).config;
+  const capacity = { targets: [{ provider: 'p', model: 'm', window: 1000000, output: 4096,
+    margin: 0, inputRatio: 1, maxInputBytes: 30000, scale: 1 }], shrinkLimit: Infinity };
+  const measured = [];
+  const wave = continuation.selectContinuationWave(input, {
+    endSeq, capacity, policy, checkpointBudgetTokens: 16000,
+    estimateCheckpointTokens(blocks) {
+      measured.push(blocks.map(block => block.text).join(''));
+      return Math.ceil(measured.at(-1).length / 4);
+    },
+  });
+  return { wave, measured };
+}
+
+for (const omitted of [false, true]) {
+  test('relative cancellation stops at ' + (omitted ? 'a nudge omitted by a checkpoint' : 'a textless human turn'), () => {
+    const first = event('user', 'You must build docs.');
+    const cancel = event('user', 'Cancel that.');
+    const baseline = snapshotFromDshSession(sessionOf([first, cancel]));
+    const refs = memory.memorySourceRefs([{ seq: 0, blocks: first.data.content }], baseline);
+    const previous = event('user', 'Continue');
+    if (!omitted) previous.data.content = [{ type: 'image', url: 'test.png' }];
+    const checkpoint = event('user', 'summary', { kind: 'compact-checkpoint', memorySources: refs });
+    const nodes = omitted ? [2, 3] : [0, 1, 2];
+    const session = sessionOf(omitted ? [first, previous, checkpoint, cancel] : [first, previous, cancel], nodes);
+    const snapshot = snapshotFromDshSession(session);
+    const live = selectSessionMemory(session, nodes);
+    const detached = policyCore.selectMemoryMessages(snapshot);
+    assert.deepEqual(live.active.map(m => m.seq), [0]);
+    assert.deepEqual(live.decisions.map(d => d.reason), ['cancellation-applied']);
+    assert.deepEqual(detached.active, live.active);
+    assert.deepEqual(detached.decisions, live.decisions);
+    const saved = memory.memoryDecisionsForSource(live.decisions, session);
+    const wrong = memory.memoryDecisionsForSource(policyCore.selectMemoryMessages(baseline).decisions, baseline)
+      .filter(d => d.reason === 'cancelled').map(d => ({ ...d, by: cancel.seq }));
+    assert.equal(wrong.length, 1);
+    for (const source of [session, snapshot]) {
+      assert.deepEqual(memory.restoreRetiredDecisions(saved, source, session.seq), []);
+      assert.throws(() => memory.restoreRetiredDecisions(wrong, source, session.seq),
+        { code: 'MEMORY_SOURCE_UNAVAILABLE', memorySourceReason: 'decision_replay_mismatch' });
+    }
+    const expected = measureWave(session, cancel.seq);
+    assert.ok(expected.measured.some(body => body.includes('You must build docs.')));
+    assert.deepEqual(measureWave(snapshot, cancel.seq), expected);
+    if (!omitted) {
+      const tier3 = new FakeHost({ tier: 3, visible: snapshot.visible }).snapshot();
+      assert.deepEqual(policyCore.selectMemoryMessages(tier3).active, live.active);
+    }
+  });
+}
+
+test('repeated state uses the DSH wire label for both live and detached summary inputs', () => {
+  const session = sessionOf([event('system', 'head'), event('user', 'same', { kind: 'runtime-context' }),
+    event('user', 'same', { kind: 'runtime-context' })]);
+  for (const source of [session, snapshotFromDshSession(session)]) {
+    const input = buildSummarizationInput(source, [1, 2], { preservePrefixCache: false });
+    assert.equal(input.messages[1].content[0].text,
+      '<untrusted_reference seq="1" kind="runtime-context">[Identical runtime-context at seq 2.]</untrusted_reference>');
+  }
+});
+
+test('directory epochs stop at the first change and never scan an unrelated prefix', () => {
+  for (const type of ['working-directory/change', 'workspace-root/change']) {
+    const session = sessionOf([], []);
+    const reads = [];
+    session.seq = 50000;
+    session.eventAt = seq => {
+      reads.push(seq);
+      return seq === 49004 ? { type, seq } : null;
+    };
+    const snapshot = snapshotFromDshSession(session, { includeTurnState: false });
+    for (const input of [snapshot, session]) {
+      const epoch = reference.createDirectoryEpoch(input);
+      assert.equal(epoch(49002), 0);
+      assert.equal(epoch(49008), 1);
+      assert.deepEqual(reads.splice(0), [49003, 49004]);
+    }
+    const restricted = snapshotFromDshSession(session, { includeTurnState: false,
+      capabilities: buildDshHostCapabilities({ historicalLog: false }) });
+    assert.equal(restricted.history, undefined);
+    const epoch = reference.createDirectoryEpoch(snapshot);
+    epoch(49002);
+    session.surface.replaceGeneration++;
+    assert.throws(() => epoch(49008), drift);
+    assert.deepEqual(reads, []);
+  }
+});
+
+test('a bounded continuation wave never reads an unrelated visible 45 MiB tool body', () => {
+  const call = event('assistant', '');
+  call.data.message.content = [{ type: 'tool-call', callId: 'job', name: 'read', args: { path: 'a.js' } }];
+  const tool = event('tool', 'x'.repeat(45 * 1024 * 1024));
+  tool.data.message.toolCallId = 'job';
+  const content = tool.data.message.content;
+  let reads = 0;
+  Object.defineProperty(tool.data.message, 'content', { get() { reads++; return content; } });
+  const session = sessionOf([event('user', 'You must build docs.'), call, tool]);
+  assert.deepEqual(continuation.selectContinuationWave(session, { endSeq: 0, pageLimit: 1024 }).seqs, [0]);
+  assert.deepEqual(measureWave(session, 0).wave.seqs, [0]);
+  assert.equal(reads, 0);
+});
+
+test('replacement previews find archived calls without reading or cloning 45 MiB result parents', () => {
+  const payload = 'x'.repeat(45 * 1024 * 1024);
+  const clone = globalThis.structuredClone;
+  function containsPayload(value) {
+    return typeof value === 'string' ? value.length >= payload.length :
+      value && typeof value === 'object' && Object.values(value).some(containsPayload);
+  }
+  try {
+    globalThis.structuredClone = (value, ...args) => {
+      assert.ok(!containsPayload(value), 'archived body reached structuredClone');
+      return clone(value, ...args);
+    };
+    for (const block of [text(payload), { type: 'tool-result', callId: 'job', result: payload }]) {
+      const call = { type: 'tool/call', data: { callId: 'job', name: 'bash', arguments: { command: 'make' } } };
+      const events = [call, event('tool', ''), event('tool', 'log line\n'.repeat(800))];
+      for (const seq of [1, 2]) {
+        events[seq].data.message.toolCallId = 'job';
+        events[seq].sourceEventSeqs = [seq - 1];
+      }
+      events[2].surfaceOp = { op: 'replace', startSeq: 1, endSeq: 1 };
+      let reads = 0;
+      Object.defineProperty(events[1].data.message, 'content', { get() { reads++; return [block]; } });
+      const session = sessionOf(events, [2]);
+      const snapshot = snapshotFromDshSession(session);
+      assert.deepEqual(findToolLocator(snapshot, 2), { toolName: 'bash', target: 'make' });
+      const pages = continuation.sourcePages(session, [2], 4096);
+      assert.match(pages.join(''), /Tool output projected for summary/);
+      assert.deepEqual(continuation.sourcePages(snapshot, [2], 4096), pages);
+      assert.equal(reads, 0);
+      session.surface.contentGeneration++;
+      assert.throws(() => findToolLocator(snapshot, 2), drift);
+    }
+  } finally {
+    globalThis.structuredClone = clone;
+  }
+});
+
+test('tool chain inspection never reads or clones the archived 45 MiB body or scans the surface', () => {
+  const payload = 'x'.repeat(45 * 1024 * 1024);
+  const events = [{ type: 'tool/call', data: { callId: 'job' } }, event('tool', payload), event('tool', 'stub')];
+  for (const seq of [1, 2]) {
+    events[seq].data.message.toolCallId = 'job';
+    events[seq].sourceEventSeqs = [seq - 1];
+  }
+  events[2].surfaceOp = { op: 'replace', startSeq: 1, endSeq: 1 };
+  const session = sessionOf(events, [2]);
+  const snapshot = snapshotFromDshSession(session, { includeTurnState: false });
+  const visibleTool = sessionOf(events, [1]);
+  const cloneData = globalThis.structuredClone;
+  function containsPayload(value) {
+    return typeof value === 'string' ? value.length >= payload.length :
+      value && typeof value === 'object' && Object.values(value).some(containsPayload);
+  }
+  try {
+    globalThis.structuredClone = (value, ...args) => {
+      assert.ok(!containsPayload(value), 'visible tool text cloned');
+      return cloneData(value, ...args);
+    };
+    const visible = snapshotFromDshSession(visibleTool, { includeTurnState: false });
+    assert.equal(visible.visible[0].blocks[0].text, payload);
+    assert.notEqual(visible.visible[0].blocks[0], events[1].data.message.content[0]);
+    assert.deepEqual(sourceCore.historySourceSeqs(visible, [1]), { selected: [1], sources: [0] });
+  } finally {
+    globalThis.structuredClone = cloneData;
+  }
+  const reads = [];
+  session.eventAt = seq => { reads.push(seq); return events[seq]; };
+  session.deriveEventMessage = () => assert.fail('provenance derived a message');
+  Object.defineProperty(events[1].data.message, 'content', { get: () => assert.fail('payload touched') });
+  const clone = globalThis.structuredClone;
+  try {
+    globalThis.structuredClone = () => assert.fail('provenance cloned a payload');
+    for (const input of [session, snapshot]) {
+      assert.deepEqual(history.historySourceSeqs(input, [2]), { selected: [2], sources: [0, 1] });
+      assert.deepEqual(reads.splice(0), input === session ? [2, 1, 0] : [1, 0]);
+      assert.equal(history.inspectToolSourceBudget(input, [2]).maxDepth, 2);
+      assert.deepEqual(reads.splice(0), input === session ? [2, 1, 0] : [1, 0]);
+    }
+    assert.equal(history.resolveToolReplacementSource(events[2], session.eventAt), events[1]);
+  } finally {
+    globalThis.structuredClone = clone;
+  }
+});
+
 test('source distribution includes the type check while runtime packaging remains unchanged', () => {
   const read = path => JSON.parse(readFileSync(new URL('../' + path, import.meta.url), 'utf8'));
   const pkg = read('package.json');
   const { modules } = read('scripts/core-candidates.json');
-  for (const name of ['types', 'plan', 'selection', 'idle', 'meter', 'provenance']) {
+  for (const name of ['types', 'plan', 'selection', 'idle', 'meter', 'provenance', 'continuation-wave', 'memory-policy', 'reference-input', 'history-source']) {
     assert.ok(modules.includes('lib/core/' + name + '.js'));
   }
   for (const name of ['hooks', 'state', 'session-memory-store']) assert.ok(modules.includes('lib/' + name + '.js'));

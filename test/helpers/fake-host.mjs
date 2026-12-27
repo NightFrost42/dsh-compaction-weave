@@ -9,24 +9,55 @@ export class FakeHost {
   #visible;
   #history;
   #turnState;
+  #directoryChanges;
+  #liveHistory;
   #version = crypto.randomUUID();
 
-  constructor({ tier = 1, visible = [], turnState = {}, historicalLog = tier === 1 } = {}) {
+  constructor({ tier = 1, visible = [], archived = [], directoryChanges = [], liveHistory = false,
+    turnState = {}, historicalLog = tier === 1 } = {}) {
     if (tier !== 1 && tier !== 3) throw new RangeError('FakeHost supports Tier 1 and Tier 3');
     this.capabilities = createHostCapabilities({ tier, historicalLog });
     this.#turnState = structuredClone(turnState);
+    this.#directoryChanges = [...directoryChanges];
+    this.#liveHistory = liveHistory;
     this.#visible = visible.map(message => createUniversalMessage(structuredClone(message)));
     this.#history = new Map(this.#visible.map(message => [message.seq, message]));
     if (this.#history.size !== this.#visible.length) throw new TypeError('Duplicate visible sequence');
+    for (const item of archived) {
+      const message = createUniversalMessage(structuredClone(item));
+      if (this.#history.has(message.seq)) throw new TypeError('Duplicate archived sequence');
+      this.#history.set(message.seq, message);
+    }
   }
 
   snapshot() {
     const log = this.#history;
+    const version = this.#version;
+    const checkVersion = () => {
+      if (this.#liveHistory && version !== this.#version) {
+        throw Object.assign(new Error('History revision changed'), { code: 'SNAPSHOT_VERSION_MISMATCH' });
+      }
+    };
     return createUniversalSnapshot({
       visible: structuredClone(this.#visible),
       snapshotVersion: this.#version,
       turnState: structuredClone(this.#turnState),
-      history: { getBySeq: seq => structuredClone(log.get(seq) ?? null) },
+      history: {
+        getBySeq(seq, options) {
+          checkVersion();
+          const message = log.get(seq);
+          if (!message) return null;
+          if (options?.purpose === 'provenance') {
+            const { seq, role, kind, rawMeta, turn, source } = message;
+            return structuredClone({ seq, role, kind, rawMeta, turn, source, blocks: [] });
+          }
+          return structuredClone(message);
+        },
+        hasDirectoryChange: (after, before) => {
+          checkVersion();
+          return this.#directoryChanges.some(seq => after < seq && seq < before);
+        },
+      },
     }, this.capabilities);
   }
 

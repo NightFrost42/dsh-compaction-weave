@@ -636,7 +636,7 @@ await test('fix7-issue98-bounded-unique-reanchor-and-fail-closed-guards', async 
 await test('item7-core-candidates-allowlist-and-source-entries-valid', async () => {
   const allow = JSON.parse(readFileSync(join(REPO_ROOT, 'scripts/core-candidates.json'), 'utf8'));
   assert.equal(allow.version, 1);
-  assert.equal(allow.modules.length, 53);
+  assert.equal(allow.modules.length, 57);
   for (const excluded of ['lib/engine-entry.js', 'lib/engine/idle-resume.js', 'lib/summary.js', 'lib/transaction-host.js']) {
     assert.equal(allow.modules.includes(excluded), false, `host-coupled module must not be in allowlist: ${excluded}`);
   }
