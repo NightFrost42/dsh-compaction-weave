@@ -92,7 +92,7 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 
 ## 代码导航
 
-`lib/**/*.js` 共 `125` 个文件，包含 `124` 个 ESM 源模块和生成的 `lib/client.js`。`scripts/check.mjs` 将全部源模块（含 `lib/client/` 的 `10` 个模块）纳入 **0 环 DAG** 校验。三个运行入口为 `bundle-index.mjs`、`bundle-engine.mjs` 和 `client.js`。
+`487` 个发布源文件中，`lib/**/*.js` 共 `128` 个文件，包含 `127` 个 ESM 源模块和生成的 `lib/client.js`。`scripts/check.mjs` 将全部源模块（含 `lib/client/` 的 `10` 个模块）纳入 **0 环 DAG** 校验。三个运行入口为 `bundle-index.mjs`、`bundle-engine.mjs` 和 `client.js`。
 
 | 目录或模块 | 职责 |
 | --- | --- |
@@ -105,6 +105,7 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 | `lib/engine.js`、`lib/engine/*.js`（12 模块）、`checkpoint-compile.js`、`idle-compaction.js` | 规划期统一决策、v2/v1 统一检查点编译、Stage-2 边界对齐、断点续传、并发折叠与事务提交 |
 | `lib/observation-mask.js`、`tool-preview.js` | 滞回 Stage-1 工具输出归档折叠、Tier-Test/Tier-Build 与 Tier-4 散文/骨架预览 |
 | `lib/core/types.js`、`lib/core/plan.js`、`lib/core/selection.js` | 通用消息与快照、方案能力和版本校验、按工具配对与轮次边界选区。由 `tsconfig.core.json` 检查 JSDoc 类型。 |
+| `lib/core/meter.js`、`lib/core/idle.js`、`lib/core/provenance.js` | 估算投影消息的 token 和可见图片大小，按轮次状态和投递时间判断空闲间隔，依据消息来源区分通道。未知身份不能授权。 |
 | `lib/dsh-snapshot.js` | 将 DSH 事件和表面投影转换为通用快照，解析未结束轮次，按宿主能力开放历史读取。 |
 | `lib/cache-health.js`、`cache-policy.js`、`window.js`、`region.js`、`date-grounding.js` | 缓存健康校准、前缀复用、四级窗口锁定（含 `provider/*` 与 `missing-window`）、工具配对与日期锚定 |
 | `lib/source-provenance.js`、`instruction-source.js`、`reference-input.js` | 宿主通道分类、`<untrusted_reference>` / `<channel-provenance>` XML 隔离 |

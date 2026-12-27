@@ -24,6 +24,16 @@ import { selectRepeatedRuntimeContexts } from '../lib/runtime-context.js';
 import { collectWorkReport, workReportRef } from '../lib/work-report.js';
 import { instructionText } from '../lib/instruction-source.js';
 import { renderDateGrounding } from '../lib/date-grounding.js';
+import { estimateUniversalMessageTokens, measureUniversalSnapshot, scanVisibleImagesFromSnapshot } from '../lib/core/meter.js';
+import { estimateHostHeuristicSpan, estimateMessageTokens, scanVisibleImages } from '../lib/meter.js';
+import { evaluateIdleResumeFromSnapshot } from '../lib/core/idle.js';
+import { idleResumeDue } from '../lib/idle-compaction.js';
+import { canGrantHumanAuthorization, canReviseUserInstructions, canTriggerIdleCompaction,
+  classifyEventChannel, renderChannelProvenance, sourceKindOf } from '../lib/source-provenance.js';
+import { collectReferenceMessages } from '../lib/constraint-scope.js';
+import { extractToolLocator, findToolLocator } from '../lib/tool-locator.js';
+import { buildCacheHealthRouteKey, resolveCompactionPlanDecision, RouteCacheHealthTracker } from '../lib/cache-health.js';
+import { collectProgressFacts, createProgressSelector, progressSourceRefs } from '../lib/progress-facts.js';
 
 const results = [];
 function test(name, verify) {
@@ -131,6 +141,13 @@ test('data guards reject direct and nested callbacks and gate the only read port
   assert.ok(!('history' in createUniversalSnapshot(snapshot)));
   assert.ok(!('history' in createUniversalSnapshot(snapshot, createHostCapabilities())));
   assert.ok(createUniversalSnapshot(snapshot, createHostCapabilities({ historicalLog: true })).history);
+  const history = { ...snapshot.history, getCompactionRecords: () => assert.fail('validation read history') };
+  assert.equal(isUniversalSnapshot({ ...snapshot, history }), true);
+  assert.equal(isUniversalSnapshot({ ...snapshot, history }, createHostCapabilities()), false);
+  assert.equal(isUniversalSnapshot({ ...snapshot, history: { ...history, getCompactionRecords: [] } }), false);
+  assert.equal(isUniversalSnapshot({ ...snapshot, history: { ...history, unexpected: () => [] } }), false);
+  Object.defineProperty(history, 'compactionRecords', { enumerable: true, get: () => assert.fail('accessor invoked') });
+  assert.equal(isUniversalSnapshot({ ...snapshot, history }), false);
   assert.equal(isUniversalSnapshot({ ...snapshot, snapshotVersion: ' ' }), false);
   assert.equal(isUniversalSnapshot({ ...snapshot, deriveEventMessage }), false);
   assert.equal(isUniversalSnapshot({ ...snapshot, visible: [message, message] }), false);
@@ -159,6 +176,178 @@ test('all span readers accept a host-free snapshot without history', () => {
   assert.deepEqual(selectRepeatedRuntimeContexts(snapshot, seqs), new Map([[0, 2]]));
   assert.equal(collectWorkReport(snapshot, seqs).text, 'Completed checks.');
   assert.equal(renderDateGrounding(snapshot, seqs), expectedDate);
+});
+
+test('one detached surface supplies prices, image indexes, dates, channels, targets and route decisions', () => {
+  const image = { type: 'image', attachment: { bytes: 71, width: 2001, height: 100 } };
+  const host = new FakeHost({ tier: 3, visible: [
+    row(8, 'system', '  '),
+    row(1, 'user', 'tomorrow', { time: timestamp, source: { actor: 'human', clientTimeZone: 'Asia/Shanghai' } }),
+    row(7, 'assistant', '', { blocks: [{ type: 'tool-call', id: 'a', name: 'read', args: { path: 'a.md' } }] }),
+    row(3, 'tool', '', { blocks: [{ type: 'tool-result', callId: 'a', result: 'x'.repeat(300) },
+      { ...image, offloaded: true }, image] }),
+    row(4, 'assistant', 'verifiedCount: 42'),
+  ] });
+  const snapshot = host.snapshot();
+  const seqs = snapshot.visible.map(message => message.seq);
+  const measurement = measureUniversalSnapshot(snapshot);
+  assert.deepEqual(measurement.nodes.slice(0, 2), [{ seq: 8, tokens: 0 }, { seq: 1, tokens: 10 }]);
+  assert.equal(measurement.totalTokens, snapshot.visible.reduce((sum, m) => sum + estimateUniversalMessageTokens(m), 0));
+  assert.equal(estimateHostHeuristicSpan(snapshot, seqs), measurement.totalTokens);
+  assert.equal(estimateMessageTokens(snapshot.visible[1]), 10);
+  const images = scanVisibleImages(snapshot);
+  assert.deepEqual(images, scanVisibleImagesFromSnapshot(snapshot));
+  assert.deepEqual([images.visibleImageCount, images.visibleImageBytes, images.oversizedEdgeImageCount], [1, 71, 1]);
+  assert.equal(images.entries[0].imageIndex, 1);
+  assert.equal(scanVisibleImages(snapshot, [1]).visibleImageCount, 0);
+  assert.equal(renderDateGrounding(snapshot, seqs), expectedDate);
+  assert.equal(collectProgressFacts(snapshot, seqs).local[0].value, 42);
+  assert.deepEqual(collectReferenceMessages(snapshot, [3]), [{ seq: 3, text: 'x'.repeat(300) }]);
+  for (const locate of [findToolLocator, extractToolLocator]) {
+    assert.deepEqual(locate(snapshot, 3, snapshot.visible[3]), { toolName: 'read', target: 'a.md' });
+  }
+  const decision = resolveCompactionPlanDecision({ session: snapshot, seqs: [7, 3], measurement });
+  assert.equal(decision.workloadProfile, 'tool_heavy');
+  assert.equal(decision.preservedPrefixTokens, 10);
+  assert.equal(classifyEventChannel(snapshot, 1).channel, 'verified_user_message');
+  assert.match(renderChannelProvenance(snapshot, seqs), /entries="3:tool-result"/);
+});
+
+test('idle checks trust the adapter boundary and earliest original delivery, with explicit agent opt-in', () => {
+  const state = { lastActivitySeq: 3, lastActivityMs: 100, idleEligible: true, compactedAfterLastActivity: false };
+  const snapshot = new FakeHost({ turnState: state }).snapshot();
+  const human = row(8, 'user', 'continue', { arrivedAt: 61_000, time: 70_000 });
+  const agent = row(9, 'user', 'delivered', { source: { actor: 'agent' }, time: 65_000 });
+  const options = { idleNonHumanWakeupEnabled: true };
+  const due = { lastActivitySeq: 3, lastActivityAt: 100, arrivedAt: 61_000, elapsedMs: 60_900 };
+  for (const evaluate of [idleResumeDue, evaluateIdleResumeFromSnapshot]) {
+    assert.deepEqual(evaluate(snapshot, [human], 1, 70_000), due);
+    assert.deepEqual(evaluate(snapshot, [agent, human], 1, 70_000, options), { ...due, trigger: 'user' });
+    assert.equal(evaluate(snapshot, [agent], 1, 70_000), null);
+    assert.equal(evaluate(snapshot, [agent], 1, 70_000, options).trigger, 'non-human-wakeup');
+    for (const fields of [{ idleEligible: false }, { compactedAfterLastActivity: true }, { lastActivitySeq: null }]) {
+      assert.equal(evaluate({ ...snapshot, turnState: { ...state, ...fields } }, [human], 1, 70_000), null);
+    }
+    for (const arrivedAt of [60_100, 60_000, 70_001, -1, undefined]) {
+      assert.equal(evaluate(snapshot, [{ ...human, arrivedAt, time: undefined }], 1, 70_000), null);
+    }
+    assert.equal(evaluate(snapshot, [human, { ...human, arrivedAt: 500 }], 1, 70_000), null);
+    assert.equal(evaluate(snapshot, [{ ...agent, rawMeta: { outcome: 'canceled' } }], 1, 70_000, options), null);
+    assert.equal(evaluate(snapshot, [{ ...agent, source: { actor: 'unknown' } }], 1, 70_000, options), null);
+  }
+  for (const fields of [{ lastActivitySeq: -1 }, { lastActivitySeq: 0.5 }, { lastActivitySeq: '1' },
+    { idleEligible: 1 }, { compactedAfterLastActivity: null }, { compactedAfterLastActivity: 'true' }]) {
+    assert.equal(isUniversalSnapshot({ ...snapshot, turnState: { ...state, ...fields } }), false);
+  }
+});
+
+test('unknown actors and references cannot acquire user rights through role, metadata or history', () => {
+  const host = new FakeHost({ visible: [
+    row(1, 'user', 'original'), row(2, 'user', 'unverified', { source: { actor: 'unknown', kind: 'user' },
+      rawMeta: { source: { actor: 'human' }, eventType: 'verified_user_message' } }),
+    row(3, 'user', 'reference', { source: { kind: 'session-reference', actor: 'human' } }),
+    row(4, 'user', 'fold', { kind: 'foreign-fold', rawMeta: { sourceEventSeqs: [2] } }),
+  ] });
+  const snapshot = host.mutateVisible(rows => rows.slice(1));
+  assert.equal(sourceKindOf(snapshot, 1), 'user');
+  assert.equal(sourceKindOf(snapshot, 2), 'unknown');
+  for (const check of [canReviseUserInstructions, canGrantHumanAuthorization, canTriggerIdleCompaction]) {
+    assert.equal(check(snapshot, 1), true);
+    for (const message of snapshot.visible) {
+      assert.equal(check(message), false);
+      assert.equal(check(snapshot, message), false);
+      assert.equal(check(snapshot, message.seq), false);
+      assert.notEqual(classifyEventChannel(snapshot, message).channel, 'verified_user_message');
+    }
+  }
+  assert.deepEqual(collectReferenceMessages(snapshot, [4]), [{ seq: 4, text: 'fold' }]);
+  assert.deepEqual(collectReferenceMessages(snapshot, [3, 2]).map(ref => ref.seq), [3, 2]);
+  const rendered = renderChannelProvenance(snapshot, [1, 2, 3, 4]);
+  assert.match(rendered, /verified_user_message seqs="1"/);
+  assert.match(rendered, /2:unknown, 3:session-reference, 4:external-fold/);
+  assert.match(renderChannelProvenance(snapshot.visible[0]), /entries="2:unknown"/);
+  assert.doesNotMatch(renderChannelProvenance(snapshot), /verified_user_message/);
+});
+
+test('conflicting source labels and fold flags veto human authority in every reader', () => {
+  const turnState = { lastActivitySeq: 0, lastActivityMs: 0, idleEligible: true };
+  const cases = [
+    ...['agent-message', 'runtime-context', 'compact-checkpoint'].map(sourceKind => [sourceKind, { sourceKind }]),
+    ['runtime-context', { source: { actor: 'human', kind: 'runtime-context' } }],
+    ['agent-message', { source: { actor: 'human', kind: 'user' }, rawMeta: { sourceKinds: ['user', 'agent-message'] } }],
+    ['external-fold', { externalFold: true }],
+    ['external-fold', { rawMeta: { externalFold: true } }],
+  ];
+  for (const [kind, fields] of cases) {
+    const message = row(1, 'user', 'jobCount: 42', { time: 120_000, ...fields });
+    const snapshot = new FakeHost({ visible: [message], turnState }).snapshot();
+    const expected = { channel: kind === 'external-fold' ? 'external_fold' : 'untrusted_reference', kind };
+    for (const args of [[message], [null, message], [snapshot, snapshot.visible[0]], [snapshot, 1]]) {
+      for (const check of [canGrantHumanAuthorization, canReviseUserInstructions, canTriggerIdleCompaction]) {
+        assert.equal(check(...args), false, kind);
+      }
+      assert.equal(sourceKindOf(...args), kind);
+      assert.deepEqual(classifyEventChannel(...args), expected);
+    }
+    const rendered = renderChannelProvenance(snapshot, [1]);
+    assert.ok(rendered.includes('entries="1:' + kind + '"'));
+    assert.doesNotMatch(rendered, /verified_user_message/);
+    assert.deepEqual(collectProgressFacts(snapshot, [1]).effective, []);
+    assert.deepEqual(collectReferenceMessages(snapshot, [1]), [{ seq: 1, text: 'jobCount: 42' }]);
+    assert.equal(evaluateIdleResumeFromSnapshot(snapshot, snapshot.visible, 1, 120_000,
+      { idleNonHumanWakeupEnabled: true }), null);
+  }
+});
+
+test('history resolves matching calls and bounded, deduplicated shadow parents', () => {
+  const host = new FakeHost({ visible: [
+    row(0, 'tool', 'older'), row(1, 'assistant', '', { blocks: [
+      { type: 'tool-call', id: 'wrong', name: 'other' },
+      { type: 'tool-call', callId: 'match', toolName: 'search', input: { query: 'needle' } },
+    ] }),
+    row(40, 'tool', 'found', { rawMeta: { callId: 'match', sourceEventSeqs: [1, 41, 0] } }),
+    row(41, 'tool', 'newer'),
+    row(50, 'user', 'checkpoint', { kind: 'checkpoint', rawMeta: { compactionId: 'a', shadowedSeqs: [40] } }),
+  ] });
+  const snapshot = host.mutateVisible(rows => [rows[4], rows[2]]);
+  snapshot.history.compactionRecords = [{ seq: 45, compactionId: 'a', shadowedSeqs: [41, 40, 46] }];
+  assert.deepEqual(findToolLocator(snapshot, 40), { toolName: 'search', target: 'needle' });
+  assert.deepEqual(collectReferenceMessages(snapshot, [40]).map(ref => ref.seq), [40, 0]);
+  assert.deepEqual(collectReferenceMessages(snapshot, [50]).map(ref => ref.seq), [40, 0, 41]);
+  const fallback = row(9, 'tool', '', { rawMeta: { toolName: 'read', arguments: '{"path":"notes"}' } });
+  assert.deepEqual(extractToolLocator(snapshot, 9, fallback), { toolName: 'read', target: 'notes' });
+});
+
+test('progress inherits verified v1/v2 evidence and rejects changed hashes, identities and unavailable history', () => {
+  const host = new FakeHost({ visible: [row(1, 'assistant', 'checkedCount: 5'), row(2, 'user', 'todoCount: 9'),
+    row(3, 'assistant', 'checkedCount: 6', { kind: 'foreign-fold' })] });
+  const selection = createProgressSelector(host.snapshot(), [1, 2, 3])([1, 2]);
+  assert.deepEqual(selection.local.map(fact => fact.value), [5, 9]);
+  const refs = progressSourceRefs(selection);
+  const checkpoint = row(5, 'system', 'checkedCount: 100', { kind: 'checkpoint', rawMeta: { progressFacts: refs } });
+  const snapshot = host.mutateVisible(() => [checkpoint]);
+  const saved = snapshot.visible[0].rawMeta.progressFacts;
+  assert.deepEqual(collectProgressFacts(snapshot, [5]).local, selection.local);
+  const error = { code: 'PROGRESS_SOURCE_UNAVAILABLE',
+    message: 'Progress evidence cannot be restored from its original message source; context retained.' };
+  assert.throws(() => collectProgressFacts({ ...snapshot, history: undefined }, [5]), error);
+  saved.sources[0].ids = ['old-id'];
+  assert.throws(() => collectProgressFacts(snapshot, [5]), error);
+  saved.version = 1;
+  assert.deepEqual(collectProgressFacts(snapshot, [5]).local, selection.local);
+  saved.sources[0].sha256 = 'tampered';
+  assert.throws(() => collectProgressFacts(snapshot, [5]), error);
+  snapshot.visible[0].rawMeta.provider = 'local-script';
+  assert.deepEqual(collectProgressFacts(snapshot, [5]).local, []);
+});
+
+test('reasoning replay protection is preserved for snapshot workload classification', () => {
+  const snapshot = new FakeHost({ visible: [row(1, 'assistant', '', {
+    blocks: [{ type: 'reasoning', text: 'reason' }], rawMeta: { source: { replayState: { signature: 'protected' } } },
+  })] }).snapshot();
+  assert.equal(resolveCompactionPlanDecision({ snapshot }).workloadProfile, 'prose');
+  delete snapshot.visible[0].rawMeta.source.replayState;
+  assert.equal(resolveCompactionPlanDecision({ snapshot }).workloadProfile, 'reasoning_heavy');
 });
 
 function event(role, value, source = { kind: role }) {
@@ -584,12 +773,315 @@ test('date text is byte-identical after zone, reference and header filtering', (
   }
 });
 
+test('live and detached readers agree on a projected, non-monotonic surface', () => {
+  const call = event('assistant', '');
+  call.data.message.content = [{ type: 'tool-call', id: 'c', name: 'read', args: { path: 'log' } }];
+  const tool = event('tool', 'result'.repeat(40));
+  tool.data.message.toolCallId = 'c';
+  tool.data.message.content.push({ type: 'image', attachment: { width: 2000, bytes: 31 } });
+  const events = [event('user', 'tomorrow'), call, tool, event('assistant', 'verifiedCount: 7'),
+    event('user', 'context', { kind: 'session-reference' }), event('user', 'replacement')];
+  events[5].sourceEventSeqs = [4, 2, 5, 99];
+  const seqs = [0, 5, 1, 2, 3];
+  const session = sessionOf(events, seqs);
+  const config = { endpoint: 'https://relay.invalid/v1', protocol: 'custom',
+    get apiKey() { assert.fail('credential accessed'); }, get prompt() { assert.fail('prompt accessed'); } };
+  session.requestHeader = () => ({ config, get tools() { assert.fail('tools accessed'); } });
+  const snapshot = snapshotFromDshSession(session);
+  assertUniversalSnapshot(snapshot);
+  assert.deepEqual(snapshot.rawMeta, { headerConfig: {
+    baseURL: config.endpoint, apiFormat: config.protocol, adapter: '', proxyTarget: '',
+  } });
+  assert.deepEqual(scanVisibleImages(snapshot), scanVisibleImages(session));
+  assert.equal(estimateHostHeuristicSpan(snapshot, seqs), estimateHostHeuristicSpan(session, seqs));
+  assert.equal(renderChannelProvenance(snapshot, seqs), renderChannelProvenance(session, seqs));
+  for (const seq of [0, 2, 4]) {
+    assert.deepEqual(classifyEventChannel(snapshot, seq), classifyEventChannel(session, events[seq]));
+  }
+  assert.deepEqual(collectReferenceMessages(snapshot, [5]), collectReferenceMessages(session, [5]));
+  assert.deepEqual(collectReferenceMessages(snapshot, [5]).map(ref => ref.seq), [4, 2]);
+  assert.deepEqual(findToolLocator(snapshot, 2), extractToolLocator(session, 2, tool));
+  assert.deepEqual(collectProgressFacts(snapshot, seqs), collectProgressFacts(session, seqs));
+  const target = { provider: 'p', model: 'm' };
+  const routeKey = buildCacheHealthRouteKey(target, config);
+  const cacheHealth = new RouteCacheHealthTracker();
+  for (let i = 0; i < 2; i++) {
+    cacheHealth.recordObservation(routeKey, { inputTokens: 16384, preservePrefixCache: true, usage: { cacheReadTokens: 0 } });
+  }
+  const options = { seqs: [1, 2, 3], measurement: measureUniversalSnapshot(snapshot),
+    targets: target, durable: target, verbatimFits: true, cacheHealth };
+  const live = resolveCompactionPlanDecision({ session, ...options });
+  assert.match(routeKey, /^p\/m#[a-f0-9]{8}$/);
+  assert.equal(live.routeKey, routeKey);
+  assert.equal(live.summaryInputMode, 'compact-adaptive-cr0');
+  assert.deepEqual(resolveCompactionPlanDecision({ session: snapshot, ...options }), live);
+  assert.equal(resolveCompactionPlanDecision({ session: snapshot, ...options, headerConfig: null }).summaryInputMode, 'verbatim');
+});
+
+test('first-step timing agrees with live inbox replay and excludes an active loop and completed compaction', () => {
+  const input = { ...event('user', 'continue').data, id: 'new' };
+  const incoming = row(8, 'user', 'continue', { time: timestamp + 120_000 });
+  const now = timestamp + 180_000;
+  for (const mode of ['ready', 'active', 'compacted', 'failed']) {
+    const events = [event('assistant', 'previous'), { type: 'turn/end' }];
+    if (mode === 'compacted' || mode === 'failed') events.push({ type: 'compaction/end', data: { error: mode === 'failed' } });
+    events.push({ type: 'agent/inbox/spliced', time: incoming.time, data: { inserted: [input] } },
+      { type: 'turn/start', data: { turn: 2 } });
+    if (mode === 'active') events.push({ type: 'step/start' });
+    const session = sessionOf(events, [0]);
+    const snapshot = snapshotFromDshSession(session);
+    assert.equal(snapshot.turnState.idleEligible, mode !== 'active');
+    assert.equal(snapshot.turnState.compactedAfterLastActivity, mode === 'compacted');
+    assert.deepEqual(idleResumeDue(snapshot, [incoming], 1, now), idleResumeDue(session, [input], 1, now));
+  }
+});
+
+test('adapter-translated canceled agent deliveries cannot wake the session', () => {
+  const options = { idleNonHumanWakeupEnabled: true };
+  for (const outcome of ['delivered', 'canceled']) {
+    const delivery = event('user', 'continue', { kind: 'agent-message', outcome });
+    delivery.data.id = 'agent';
+    delivery.time += 120_000;
+    const session = sessionOf([event('assistant', 'prior'),
+      { type: 'agent/inbox/spliced', time: delivery.time, data: { target: 'next-turn', inserted: [delivery.data] } },
+      { type: 'turn/start', data: { turn: 2 } }, delivery], [0, 3]);
+    const snapshot = snapshotFromDshSession(session);
+    const incoming = snapshot.visible[1];
+    assert.equal(incoming.rawMeta.source.outcome, outcome);
+    const result = idleResumeDue(snapshot, [incoming], 1, delivery.time, options);
+    assert.deepEqual(result, idleResumeDue(session, [delivery.data], 1, delivery.time, options));
+    if (outcome === 'canceled') assert.equal(result, null);
+    else assert.equal(result.trigger, 'non-human-wakeup');
+  }
+});
+
+test('invalid recent activity never borrows an older time and disabled turn facts do not scan the log', () => {
+  const events = [event('user', 'old'), event('assistant', 'recent'), { type: 'turn/start', data: { turn: 3 } }];
+  delete events[1].time;
+  const session = sessionOf(events, [1]);
+  const { turnState } = snapshotFromDshSession(session);
+  assert.equal(turnState.lastActivitySeq, 1);
+  assert.equal(turnState.lastActivityMs, null);
+  assert.equal(turnState.idleEligible, false);
+  const reads = [];
+  session.eventAt = seq => { reads.push(seq); return events[seq]; };
+  snapshotFromDshSession(session, { includeTurnState: false });
+  assert.deepEqual(reads, [1]);
+});
+
+test('an absent projection contributes neither prices, images, references nor progress', () => {
+  const events = [event('assistant', 'checkedCount: 1'), event('tool', 'archived')];
+  events[1].data.message.content.push({ type: 'image', attachment: { bytes: 32 } });
+  const session = sessionOf(events);
+  session.deriveEventMessage = () => null;
+  for (const input of [session, snapshotFromDshSession(session)]) {
+    assert.equal(estimateHostHeuristicSpan(input, [0, 1]), 0);
+    assert.equal(scanVisibleImages(input).visibleImageCount, 0);
+    assert.deepEqual(collectReferenceMessages(input, [0, 1]), []);
+    assert.deepEqual(collectProgressFacts(input, [0, 1]).local, []);
+  }
+});
+
+test('missing foreign-fold projections hide the raw text and do not traverse the fold', () => {
+  const fold = event('user', 'private raw text', { kind: 'plugin:billion-context-dsh' });
+  fold.sourceEventSeqs = [0];
+  const session = sessionOf([event('tool', 'behind fold'), fold], [1]);
+  session.deriveEventMessage = entry => entry === fold ? null : entry.data.message;
+  const snapshot = snapshotFromDshSession(session);
+  assert.equal(snapshot.visible[0].kind, 'foreign-fold');
+  assert.equal(snapshot.visible[0].rawMeta.missingProjection, true);
+  assert.deepEqual(collectReferenceMessages(snapshot, [1]), []);
+});
+
+test('archived calls and summary records preserve direct parent and progress evidence', () => {
+  const events = [event('assistant', 'jobCount: 3'), { type: 'tool/call', data: {
+    name: 'read', arguments: '{"file":"log"}', callId: 'c',
+  } }, event('tool', 'result'), { type: 'compaction/summary', data: { compactionId: 'id', shadowedSeqs: [0, 2] } },
+    event('user', 'notes', { kind: 'compact-checkpoint', compactionId: 'id' })];
+  events[2].sourceEventSeqs = [1];
+  events[2].data.message.toolCallId = 'c';
+  events[4].sourceEventSeqs = [3];
+  const session = sessionOf(events, [4]);
+  const snapshot = snapshotFromDshSession(session);
+  assert.deepEqual(findToolLocator(snapshot, 2), findToolLocator(session, 2, events[2]));
+  assert.deepEqual(collectReferenceMessages(snapshot, [4]), collectReferenceMessages(session, [4]));
+  assert.deepEqual(collectProgressFacts(snapshot, [4]), collectProgressFacts(session, [4]));
+  const refs = progressSourceRefs(collectProgressFacts(session, [4]));
+  events[4].data.source.progressFacts = refs;
+  assert.deepEqual(collectProgressFacts(snapshotFromDshSession(session), [4]), collectProgressFacts(session, [4]));
+  refs.sources[0].sha256 = 'tampered';
+  assert.throws(() => collectProgressFacts(session, [4]), { code: 'PROGRESS_SOURCE_UNAVAILABLE' });
+  assert.throws(() => collectProgressFacts(snapshotFromDshSession(session), [4]), { code: 'PROGRESS_SOURCE_UNAVAILABLE' });
+});
+
+test('a checkpoint with saved progress reads one event over a 100,000-event archive', () => {
+  const seq = 100_000;
+  const checkpoint = event('user', 'notes', { kind: 'compact-checkpoint', compactionId: 'saved',
+    progressFacts: { version: 2, sources: [] } });
+  checkpoint.seq = seq;
+  const session = sessionOf([], [seq]);
+  session.seq = seq + 1;
+  let reads = 0;
+  session.eventAt = n => { reads++; return n === seq ? checkpoint : { seq: n, type: 'step/end' }; };
+  const snapshot = snapshotFromDshSession(session, { includeTurnState: false });
+  assert.equal(reads, 1);
+  assertUniversalSnapshot(snapshot);
+  assert.deepEqual(collectProgressFacts(snapshot, [seq]).effective, []);
+  assert.equal(reads, 1);
+  session.surface.contentGeneration++;
+  for (const read of [() => snapshot.history.getCompactionRecords(),
+    () => snapshot.history.getBySeq(0, { purpose: 'progress' })]) {
+    assert.throws(read, { code: 'SNAPSHOT_VERSION_MISMATCH' });
+  }
+  assert.equal(reads, 1);
+});
+
+test('archived 45 MiB tools stay out of progress and supply reference text and workload without cloning', () => {
+  const payload = 'x'.repeat(45 * 1024 * 1024);
+  const events = [event('tool', payload), event('assistant', 'jobCount: 7'),
+    { type: 'compaction/summary', data: { compactionId: 'id', shadowedSeqs: [0, 1] } },
+    event('user', 'notes', { kind: 'compact-checkpoint', compactionId: 'id' })];
+  events[3].sourceEventSeqs = [2];
+  const session = sessionOf(events, [3]);
+  let toolDerivations = 0;
+  session.deriveEventMessage = entry => {
+    if (entry === events[0]) toolDerivations++;
+    return entry.data.message ?? entry.data;
+  };
+  const snapshot = snapshotFromDshSession(session, { includeTurnState: false });
+  const clone = globalThis.structuredClone;
+  function hasPayload(value) {
+    if (typeof value === 'string') return value.length >= payload.length;
+    return value && typeof value === 'object' && Object.values(value).some(hasPayload);
+  }
+  try {
+    globalThis.structuredClone = (value, ...args) => {
+      assert.ok(!hasPayload(value), 'archived tool payload cloned');
+      return clone(value, ...args);
+    };
+    assert.equal(collectProgressFacts(snapshot, [3]).local[0].value, 7);
+    assert.equal(toolDerivations, 0);
+    assert.equal(collectReferenceMessages(snapshot, [3])[0].text, payload);
+    assert.equal(resolveCompactionPlanDecision({ session: snapshot, seqs: [0, 1] }).workloadProfile, 'tool_heavy');
+  } finally {
+    globalThis.structuredClone = clone;
+  }
+  const records = snapshot.history.getCompactionRecords();
+  records[0].shadowedSeqs.length = 0;
+  assert.deepEqual(events[2].data.shadowedSeqs, [0, 1]);
+  const restricted = snapshotFromDshSession(session, { capabilities: buildDshHostCapabilities({ historicalLog: false }) });
+  assert.equal(restricted.history, undefined);
+  assert.deepEqual(collectReferenceMessages(restricted, [3]), []);
+  assert.equal(resolveCompactionPlanDecision({ session: restricted, seqs: [0] }).workloadProfile, 'prose');
+});
+
+test('progress ignores tool payloads and workload and references borrow only requested projections', () => {
+  const events = [event('tool', 'x'.repeat(512 * 1024)), event('user', 'unrelated')];
+  const session = sessionOf(events, [0]);
+  Object.defineProperty(events[0].data.message.content[0], 'opaque', {
+    enumerable: true, get() { assert.fail('tool payload cloned or serialized'); },
+  });
+  const reads = [];
+  session.deriveEventMessage = entry => {
+    assert.equal(entry.seq, 0);
+    reads.push(entry.seq);
+    return entry.data.message;
+  };
+  assert.deepEqual(collectProgressFacts(session, [0]).local, []);
+  assert.deepEqual(reads, []);
+  assert.equal(resolveCompactionPlanDecision({ session, seqs: [0] }).workloadProfile, 'tool_heavy');
+  assert.equal(collectReferenceMessages(session, [0])[0].text.length, 512 * 1024);
+  assert.deepEqual(reads, [0, 0]);
+});
+
+test('detached request-header fallback respects history access and route discriminators strip credentials', () => {
+  const archivedHeader = {
+    seq: 0,
+    type: 'request/header',
+    data: { header: { config: {
+      provider: 'p',
+      model: 'm',
+      adapter: 'custom-adapter',
+      baseURL: 'https://user:secret@api.example.test/v1/?api_key=leak#frag',
+      proxyTarget: 'http://pxuser:pxpass@proxy.example.test:8080/?token=leak',
+      apiKey: 'sk-should-not-copy',
+    } } },
+  };
+  const visibleRow = event('user', 'visible');
+  visibleRow.seq = 1;
+  const detached = sessionOf([archivedHeader, visibleRow], [1]);
+  const reads = [];
+  const baseEventAt = detached.eventAt;
+  detached.eventAt = seq => { reads.push(seq); return baseEventAt(seq); };
+  detached.requestHeader = () => {
+    throw Object.assign(new Error('detached'), { code: 'SESSION_STATE_UNREGISTERED' });
+  };
+
+  const restricted = snapshotFromDshSession(detached, {
+    includeTurnState: false,
+    capabilities: buildDshHostCapabilities({ historicalLog: false }),
+  });
+  assert.deepEqual(reads, [1]);
+  assert.equal(restricted.rawMeta, undefined);
+  assert.equal(restricted.history, undefined);
+
+  const noHistory = snapshotFromDshSession(detached, { includeTurnState: false, includeHistory: false });
+  assert.deepEqual(reads, [1, 1]);
+  assert.equal(noHistory.rawMeta, undefined);
+
+  const withHistory = snapshotFromDshSession(detached, { includeTurnState: false });
+  assert.deepEqual(reads, [1, 1, 1]);
+  assert.equal(withHistory.rawMeta, undefined);
+  const lazyConfig = withHistory.history.getHeaderRouteConfig();
+  assert.equal(lazyConfig.adapter, 'custom-adapter');
+  assert.equal(lazyConfig.baseURL, 'https://api.example.test/v1');
+  assert.equal(lazyConfig.proxyTarget, 'http://proxy.example.test:8080');
+  assert.ok(!JSON.stringify(lazyConfig).match(/secret|leak|pxpass|sk-should-not-copy/));
+  assert.equal(
+    resolveCompactionPlanDecision({ session: withHistory, seqs: [1], targets: { targets: [{ provider: 'p', model: 'm' }] } }).routeKey,
+    resolveCompactionPlanDecision({ session: detached, seqs: [1], targets: { targets: [{ provider: 'p', model: 'm' }] } }).routeKey,
+  );
+  detached.surface.contentGeneration++;
+  assert.throws(() => withHistory.history.getHeaderRouteConfig(), { code: 'SNAPSHOT_VERSION_MISMATCH' });
+
+  const live = sessionOf([visibleRow], [0]);
+  live.requestHeader = () => ({ config: archivedHeader.data.header.config });
+  const liveSnap = snapshotFromDshSession(live, { includeTurnState: false });
+  const serialized = JSON.stringify(liveSnap.rawMeta);
+  assert.ok(!serialized.match(/secret|leak|pxpass|sk-should-not-copy/));
+  assert.equal(liveSnap.rawMeta.headerConfig.baseURL, 'https://api.example.test/v1');
+  assert.equal(liveSnap.rawMeta.headerConfig.proxyTarget, 'http://proxy.example.test:8080');
+
+  // Schemeless, protocol-relative, and email-username authority strings must strip all userinfo idempotently.
+  for (const [raw, expected] of [
+    ['pxuser:pxpass@proxy.example.test:8080?token=leak', 'proxy.example.test:8080'],
+    ['//user:DEMO_PASS@proxy.example.test:8080?tok=x#f', '//proxy.example.test:8080'],
+    ['member@example.test:DEMO_PASS@proxy.example.test:8080/@scope?tok=x#f', 'proxy.example.test:8080/@scope'],
+  ]) {
+    const proxySession = sessionOf([visibleRow], [0]);
+    proxySession.requestHeader = () => ({ config: { provider: 'p', model: 'm', baseURL: raw, proxyTarget: raw } });
+    const proxySnap = snapshotFromDshSession(proxySession, { includeTurnState: false });
+    assert.equal(proxySnap.rawMeta.headerConfig.baseURL, expected);
+    assert.equal(proxySnap.rawMeta.headerConfig.proxyTarget, expected);
+    assert.ok(!JSON.stringify(proxySnap.rawMeta).match(/pxuser|pxpass|DEMO_PASS|member@example|leak|tok=x/));
+    assert.equal(
+      resolveCompactionPlanDecision({ session: proxySnap, seqs: [0], targets: { targets: [{ provider: 'p', model: 'm' }] } }).routeKey,
+      resolveCompactionPlanDecision({ session: proxySession, seqs: [0], targets: { targets: [{ provider: 'p', model: 'm' }] } }).routeKey,
+    );
+  }
+});
+
 test('source distribution includes the type check while runtime packaging remains unchanged', () => {
   const read = path => JSON.parse(readFileSync(new URL('../' + path, import.meta.url), 'utf8'));
   const pkg = read('package.json');
   const { modules } = read('scripts/core-candidates.json');
-  for (const name of ['types', 'plan', 'selection']) assert.ok(modules.includes('lib/core/' + name + '.js'));
-  assert.ok(!modules.includes('lib/dsh-snapshot.js'));
+  for (const name of ['types', 'plan', 'selection', 'idle', 'meter', 'provenance']) {
+    assert.ok(modules.includes('lib/core/' + name + '.js'));
+  }
+  for (const name of ['hooks', 'state', 'session-memory-store']) assert.ok(modules.includes('lib/' + name + '.js'));
+  for (const name of ['dsh-snapshot', 'version', 'summary-config', 'file-reinject']) {
+    assert.ok(!modules.includes('lib/' + name + '.js'));
+  }
   assert.ok(sourceEntries.includes('tsconfig.core.json'));
   assert.ok(!pkg.files.includes('tsconfig.core.json'));
   assert.equal(pkg.dependencies, undefined);
