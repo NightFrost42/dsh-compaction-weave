@@ -8,7 +8,7 @@
 
 Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序执行：
 
-1. 读取当前消息表，测量输入规模（`engine/routing-budget.js` 结合实测返回用量做单向有界 BPE 漂移校准，并对包含式 `cacheReadTokens` 去重防双算）；在开启归档、历史检索工具可用且开启 `observationMaskingEnabled` 时，由滞回 Stage-1（`observation-mask.js` / `microcompact.js`）优先把近期热尾之外超过 4000 字的非报错工具输出存入归档并折叠为首尾预览（在存在前序可压历史且未达非倒挂 `hardWallTokens` 时保护当前未闭合轮次最新未读 `history_search`/`history_read` 结果，必要时由 `engine/auto-pressure.js` `tryOpenTurnToolRescue` 执行“清旧保新”掩码救生），若重新实测空间已降到触发线和目标内则直接结束、免调摘要模型，并附带 `history_read` 回查指针。
+1. 读取当前消息表，测量输入规模（`engine/routing-budget.js` 结合实测返回用量做非对称双向 BPE 漂移校准，仅对未被实测用量覆盖的节点调价，硬预算不计入下调量，并对包含式 `cacheReadTokens` 去重防双算）；在开启归档、历史检索工具可用且开启 `observationMaskingEnabled` 时，由滞回 Stage-1（`observation-mask.js` / `microcompact.js`）优先把近期热尾之外超过 4000 字的非报错工具输出存入归档并折叠为首尾预览（在存在前序可压历史且未达非倒挂 `hardWallTokens` 时保护当前未闭合轮次最新未读 `history_search`/`history_read` 结果，必要时由 `engine/auto-pressure.js` `tryOpenTurnToolRescue` 执行“清旧保新”掩码救生），若重新实测空间已降到触发线和目标内则直接结束、免调摘要模型，并附带 `history_read` 回查指针。
 2. 仍超水位时由规划期统一决策选出工具调用配对完整且边界合法的历史区间（`engine.js` / `command-compact.js` 对手动 `/compact` 应用统一尾部保留规则及 `--all` 一键全量折叠，并支持 `summary.js` / `summary-budget.js` / `region.js` / `engine/span-commit.js` 落地 ADR-039 零正文思考自愈与 ADR-040 条件性 `flattenToolInputForIsolation` 工具隔离及局部检查点预算）；默认 `sessionMemoryMode: 'jit'`（90% 高水位 + 步末预热）可直接复用兼容预热，否则在保留热尾与压缩目标的前提下，当摘要路由与主对话一致且预算允许时启用 `preservePrefixCache` 原样前缀复用（并在独立紧凑摘要中投影省略无签名 `reasoning` 块）。
 3. 从原始消息提取有效要求、近期原话锚点、XML 通道隔离元数据（`source-provenance.js` / `instruction-source.js` / `reference-input.js`：`user` 与 `<untrusted_reference>` / `<channel-provenance>`）和最新工作报告，建立来源引用。
 4. 通过 `singleTarget: true`（`CAP03`）向单一主摘要目标请求 v2 四节候选；大段历史可受控分块（`thresholdTokens > 160000` 时应用 48 条用户消息波次封顶），适用容量问题可进入后台分页接续。
@@ -92,7 +92,7 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 
 ## 代码导航
 
-`495` 个发布源文件中，`lib/**/*.js` 共 `136` 个文件，包含 `135` 个 ESM 源模块和生成的 `lib/client.js`。`scripts/check.mjs` 将全部源模块（含 `lib/client/` 的 `10` 个模块）纳入 **0 环 DAG** 校验。三个运行入口为 `bundle-index.mjs`、`bundle-engine.mjs` 和 `client.js`。
+`496` 个发布源文件中，`lib/**/*.js` 共 `136` 个文件，包含 `135` 个 ESM 源模块和生成的 `lib/client.js`。`scripts/check.mjs` 将全部源模块（含 `lib/client/` 的 `10` 个模块）纳入 **0 环 DAG** 校验。三个运行入口为 `bundle-index.mjs`、`bundle-engine.mjs` 和 `client.js`。
 
 `scripts/core-candidates.json` 的 `62` 个模块包含 `lib/core/` 下全部 `14` 个模块及 `lib/file-reinject.js`。核心读取有序可见消息和可选历史接口，`workspaceRoots.initial` 标识初始工作目录。DSH 适配器按需解析仅存在于日志中的 PTC 子调用和中断批次。`historicalLog: false` 时快照不提供历史接口。实时历史读取跨越版本时抛出 `SNAPSHOT_VERSION_MISMATCH`。
 
@@ -128,4 +128,4 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 | `lib/transaction*.js`、`journal.js`、`state.js`、`session-backup.js`、`bili-conflict.js` | 事务提交、并发锁、会话完整备份与 `billion-context` 兼容迁移 |
 | `lib/failure-diagnostics.js`、`audit-reject.js`、`audit-fallback.js`、`reconstruct.js` | 脱敏诊断、`missing-window` / `sourceKind` 透出、受控瞬时 Pin 兜底与确定性行重建 |
 | `lib/settings-schema.js`、`summary-config.js`、`locale.js`、`lib/client/*.js`（含 `model-policies-editor.js`）→ `lib/client.js` | 设置元数据、热配置存储、双语文本、模型策略编辑区与对话进度卡 |
-| `test/` | 离线回归（149 套）与 DSH 宿主集成测试（12 套；旧散文正则测试已归档至 `test/archived-regex/`） |
+| `test/` | 离线回归（150 套）与 DSH 宿主集成测试（12 套；旧散文正则测试已归档至 `test/archived-regex/`） |
