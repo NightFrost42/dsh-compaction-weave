@@ -3,7 +3,19 @@
 // Only the adapter fixtures below use event names or a live log.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import * as path from 'node:path';
+import * as diskCore from '../lib/core/disk-liveness.js';
+import * as collapseCore from '../lib/core/context-collapse.js';
+import * as microCore from '../lib/core/microcompact.js';
+import * as spillCore from '../lib/core/persisted-output.js';
+import * as disk from '../lib/disk-liveness.js';
+import * as collapse from '../lib/context-collapse.js';
+import * as micro from '../lib/microcompact.js';
+import * as spill from '../lib/persisted-output.js';
+import { addRuntimeDuplicates, planObservationMask } from '../lib/observation-mask.js';
+import { collectActiveWorkspaceFiles, resolveWorkspaceReinjectEnabled } from '../lib/file-reinject.js';
 import { sourceEntries } from '../scripts/files.mjs';
 import {
   assertHostCapabilities, assertUniversalSnapshot, createHostCapabilities, createUniversalMessage,
@@ -16,8 +28,8 @@ import {
 import { computeToolPairingDelta, selectCompactableRangeFromSnapshot } from '../lib/core/selection.js';
 import { FakeHost } from './helpers/fake-host.mjs';
 import {
-  buildDshHostCapabilities, computeDshSnapshotVersion, createDshReadSnapshot, createMessageReader, snapshotFromDshSession,
-  translateDshEventToUniversalMessage,
+  buildDshHostCapabilities, computeDshSnapshotVersion, createDshReadSnapshot, createMessageReader, createPlanningSnapshot,
+  snapshotFromDshSession, translateDshEventToUniversalMessage,
 } from '../lib/dsh-snapshot.js';
 import { selectCompactableRange, toolPairingBalancedAfter, toolPairingBalancedBefore } from '../lib/region.js';
 import { selectRepeatedRuntimeContexts } from '../lib/runtime-context.js';
@@ -1563,15 +1575,441 @@ test('tool chain inspection never reads or clones the archived 45 MiB body or sc
   }
 });
 
+const workspace = diskCore.createDiskLiveness({ ...path, realpathSync, statSync, windows: process.platform === 'win32' });
+const collapsePolicy = {
+  contextCollapseEnabled: true, contextCollapseMinTokens: 0, contextCollapseKeepRecentTokens: 0,
+  contextCollapseKeepRecentTurns: 1, contextCollapseMinSpanTokens: 1, contextCollapseMinSpanNodes: 1,
+};
+const stageOptions = { compactionId: 'wave5b', keepRecentTools: 0 };
+const stageSpec = { thresholdTokens: 50000, messageBudgetTokens: 100000 };
+const stageServices = {
+  ...preview, byteLength: Buffer.byteLength, largeWindowThresholdTokens: 512000,
+  estimateOpenTurnCheckpointMargin: () => 128, resolveEffectiveMinimumReductionRatio: () => 0.2,
+  selectRepeatedContexts: selectRepeatedRuntimeContexts,
+  buildStateStub: (original, seq, later) => ({ ...original, content: [text(`See ${later} for ${seq}`)] }),
+};
+
+function withWorkspace(fn) {
+  const root = mkdtempSync(path.join(tmpdir(), 'weave-5b-'));
+  try {
+    const other = path.join(root, 'other');
+    mkdirSync(other);
+    writeFileSync(path.join(root, 'notes.md'), 'initial copy');
+    writeFileSync(path.join(other, 'notes.md'), 'new copy');
+    writeFileSync(path.join(other, 'extra.md'), 'archived call');
+    fn(root, other);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+for (const tier of [1, 3]) {
+  test(`Tier ${tier} plans spills, masks, protected turns and balanced collapse on universal rows`, () => {
+    const call = { type: 'tool-call', id: 'one', name: 'read', args: { path: 'notes.md' } };
+    const host = new FakeHost({ tier, liveHistory: true, visible: [
+      row(0, 'system', 'head'), row(1, 'user', 'old'), row(2, 'assistant', 'done'),
+      row(3, 'user', 'now', { turn: 2 }),
+      row(4, 'assistant', '', { blocks: [call, { ...call, id: 'two' }], turn: 2 }),
+      row(7, 'tool', 'a'.repeat(40000), { rawMeta: { callId: 'one' }, turn: 2 }),
+      row(8, 'tool', 'b'.repeat(35000), { rawMeta: { callId: 'two' }, turn: 2 }),
+    ], turnState: { openTurn: 2, openTurnStartSeq: 3, tailBoundarySeq: 4, pendingBatch: { resultSeqs: [7, 8] } } });
+    const snapshot = host.snapshot();
+    const measured = { ...measure(snapshot), totalTokens: 60000 };
+    const before = structuredClone(snapshot.visible);
+    assert.deepEqual(spillCore.findNewTailToolResultSeqs(snapshot), [7, 8]);
+    const persisted = spillCore.planPersistedOutput(snapshot, stageOptions, stageServices);
+    assert.deepEqual(persisted.targets.map(item => item.seq), [7, 8]);
+    assert.deepEqual(persisted, spill.planPersistedOutput(snapshot, stageOptions));
+    assert.match(persisted.targets[0].nextContent[0].text, /Large tool output persisted/);
+    assert.equal(persisted.entriesTelemetry[0].category, 'code');
+    const plan = microCore.planMicrocompact(snapshot, measured, { ...stageOptions, keepRecentTools: 1 }, stageServices);
+    assert.deepEqual(plan.targets.map(item => item.seq), [7]);
+    assert.equal(plan.repeatedReadCount, 1);
+    assert.deepEqual(microCore.resolveProtectedParallelBoundary(snapshot, measured, stageSpec),
+      { nodes: [0, 1, 2, 3, 4, 7, 8], firstIdx: 1, openTurnIdx: 3, parallelStart: 4, boundaryIdx: 3 });
+    const sweep = microCore.estimateStage1Sweep({ snapshot, measurement: measured, policy: {}, spec: stageSpec }, stageServices);
+    assert.equal(sweep.deferForParallel, true);
+    assert.equal(sweep.microPlan, null);
+    assert.equal(sweep.maskPlan, null);
+    assert.equal(microCore.isTinyParallelPrefix(60000, 128, stageSpec, {}, stageServices.estimateOpenTurnCheckpointMargin), true);
+    const span = collapseCore.selectContextCollapseSpan(snapshot, measure(snapshot), collapsePolicy, {}, preview);
+    assert.deepEqual(span.seqs, [1, 2]);
+    assert.deepEqual(span.protectedTailSeqs, [3, 4, 7, 8]);
+    assert.deepEqual(span, collapse.selectContextCollapseSpan(snapshot, measure(snapshot), collapsePolicy));
+    assert.equal(collapseCore.shouldSkipFullIdleSummaryAfterCollapse({ beforeTokens: 1000, afterTokens: 700 }), true);
+    assert.deepEqual(snapshot.visible, before);
+    assert.equal(host.archivedReads, 0);
+    if (tier === 1) {
+      host.appendMessage(row(9, 'assistant', 'consumed'));
+      assert.throws(() => spillCore.findNewTailToolResultSeqs(snapshot), drift);
+      assert.throws(() => microCore.getProtectedParallelStartIndex(snapshot, measured, stageSpec), drift);
+    }
+  });
+
+  test(`Tier ${tier} disk checks and file reinjection honor root history and log capability`, () => withWorkspace((root, other) => {
+    const call = { type: 'tool-call', name: 'read', id: 'file', args: { path: 'notes.md' } };
+    const host = new FakeHost({ tier, liveHistory: true, workspaceRoots: { initial: root },
+      workspaceChanges: [{ seq: 2, path: other }], visible: [row(3, 'assistant', '', { blocks: [call], time: 1 })],
+      archived: [row(4, 'assistant', '', { blocks: [{ ...call, id: 'old', args: { path: 'extra.md' } }], time: 2 })],
+    });
+    const snapshot = host.snapshot();
+    const options = { snapshot, shadowedSeqs: [3, 4] };
+    const roots = workspace.resolveSessionRootRecords(snapshot);
+    assert.deepEqual(roots.map(item => item.real), (tier === 1 ? [root, other] : [root]).map(dir => realpathSync(dir)));
+    assert.equal(workspace.resolvePathInsideWorkspace('../../outside.md', roots), null);
+    const probe = workspace.probeDiskLiveness(options);
+    assert.deepEqual(probe.modified, tier === 1 ? ['notes.md', 'extra.md'] : ['notes.md']);
+    assert.deepEqual(disk.extractCandidatePaths(options), workspace.extractCandidatePaths(options));
+    const result = collectActiveWorkspaceFiles(options);
+    assert.deepEqual(result, collectActiveWorkspaceFiles({ ...options, session: snapshot, snapshot: undefined }));
+    assert.deepEqual(result.files.map(f => f.content).sort(), tier === 1 ? ['archived call', 'new copy'] : ['initial copy']);
+    assert.equal(resolveWorkspaceReinjectEnabled({ snapshot, workspaceOverrides: { [root]: false } }), false);
+    assert.equal(host.archivedReads > 0, tier === 1);
+    if (tier === 1) {
+      host.appendMessage(row(5, 'assistant', 'next'));
+      assert.throws(() => workspace.resolveSessionRootRecords(snapshot), drift);
+      assert.throws(() => collectActiveWorkspaceFiles({ ...options, workspaceRoots: [root] }), drift);
+      assert.throws(() => workspace.probeDiskLiveness({ ...options, workspaceRoots: [root] }), drift);
+    }
+  }));
+}
+
+test('a passive state duplicate can follow an older mask but cannot initiate a rewrite', () => {
+  const state = seq => row(seq, 'user', 'state '.repeat(2000), { kind: 'state-snapshot', source: { actor: 'system' } });
+  const host = new FakeHost({ visible: [
+    row(0, 'assistant', '', { blocks: [{ type: 'tool-call', id: 'a' }] }),
+    row(1, 'tool', 'ok '.repeat(2500)), state(2), state(3), row(4, 'user', 'new turn'),
+  ], turnState: { openTurn: 2, openTurnStartSeq: 4 } });
+  const snapshot = host.snapshot();
+  const plan = microCore.planMicrocompact(snapshot, measure(snapshot), stageOptions, stageServices);
+  assert.deepEqual(plan.targets.map(item => [item.seq, item.supersededBySeq]), [[1, undefined], [2, 3]]);
+  assert.equal(microCore.planMicrocompact(snapshot, measure(snapshot), { ...stageOptions, keepRecentTools: 1 }, stageServices), null);
+});
+
+test('workspace history follows successful subcalls, original closing results and directory changes', () => withWorkspace((root, other) => {
+  const call = { name: 'run_code', callId: 'nested', arguments: {} };
+  const dispatch = (name, isError = false) => ({ type: 'tool/ptc-dispatch',
+    data: { rootCallId: 'nested', name: 'read', arguments: { path: name }, isError } });
+  const result = event('tool', 'ok');
+  result.data.message.toolCallId = 'nested';
+  result.sourceEventSeqs = [2];
+  const session = sessionOf([
+    { type: 'working-directory/change', data: { cwd: other } },
+    { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'tool-call', ...call }] } } },
+    { type: 'tool/call', data: call }, dispatch('notes.md'), dispatch('extra.md', true), result,
+    dispatch('extra.md'), { type: 'step/end' },
+  ], [1, 5]);
+  session.header = { cwd: root };
+  const snapshot = snapshotFromDshSession(session);
+  assert.deepEqual(disk.resolveSessionWorkspaceRoots(session), disk.resolveSessionWorkspaceRoots(snapshot));
+  for (const seq of [1, 2, 5]) {
+    const live = collectActiveWorkspaceFiles({ session, shadowedSeqs: [seq] });
+    assert.deepEqual(live.files.map(file => file.content), ['new copy']);
+    assert.deepEqual(collectActiveWorkspaceFiles({ snapshot, shadowedSeqs: [seq] }), live);
+  }
+  const fallback = { workspaceRoot: 'remote/workspace', header: { cwd: 'remote/cwd' } };
+  for (const input of [fallback, snapshotFromDshSession(fallback)]) {
+    assert.equal(resolveWorkspaceReinjectEnabled({ session: input, workspaceOverrides: { 'remote/cwd': false } }), false);
+  }
+  session.surface.contentGeneration++;
+  for (const read of [() => snapshot.history.getWorkspaceChanges(), () => snapshot.history.getToolInvocations([1]),
+    () => snapshot.history.getSpanEndTime([1]), () => collectActiveWorkspaceFiles({ snapshot, shadowedSeqs: [1] })]) {
+    assert.throws(read, drift);
+  }
+}));
+
+test('a live pending parallel batch tracks original identities across a replacement and protects the declaring turn', () => {
+  const call = callId => ({ type: 'tool/call', data: { turn: 2, step: 1, callId, name: 'build' } });
+  const result = (callId, parent) => {
+    const entry = event('tool', callId.repeat(40000));
+    Object.assign(entry.data, { turn: 2, step: 1 });
+    Object.assign(entry.data.message, { id: callId, toolCallId: callId });
+    entry.sourceEventSeqs = [parent];
+    return entry;
+  };
+  const replacement = result('a', 7);
+  replacement.surfaceOp = { op: 'replace', startSeq: 7, endSeq: 7 };
+  const session = sessionOf([
+    event('system', 'head'), event('user', 'prior'), { type: 'turn/start', data: { turn: 2 } },
+    event('user', 'active'), { type: 'assistant/message', data: { message: { role: 'assistant',
+      content: ['a', 'b'].map(id => ({ type: 'tool-call', id, name: 'build' })) } } },
+    call('a'), call('b'), result('a', 5), result('b', 6), { type: 'step/end' }, replacement,
+  ], [0, 1, 3, 4, 10, 8]);
+  const snapshot = snapshotFromDshSession(session);
+  const measurement = { ...measure(snapshot), totalTokens: 60000 };
+  const options = { measurement, policy: {}, spec: stageSpec };
+  for (const input of [session, snapshot]) {
+    assert.deepEqual(spill.findTailToolResultSeqs(input), [8, 10]);
+    assert.equal(spill.planPersistedOutput(input, stageOptions).batchRefs, 5);
+    assert.deepEqual(micro.resolveProtectedParallelBoundary(input, measurement, stageSpec),
+      { nodes: [0, 1, 3, 4, 10, 8], firstIdx: 1, parallelStart: 3, openTurnIdx: 2, boundaryIdx: 2 });
+    assert.equal(micro.estimateStage1Sweep({ ...options, session: input }).deferForParallel, true);
+  }
+  assert.deepEqual(spill.planPersistedOutput(snapshot, stageOptions), spill.planPersistedOutput(session, stageOptions));
+  assert.deepEqual(micro.planMicrocompact(snapshot, measurement, stageOptions),
+    micro.planMicrocompact(session, measurement, stageOptions));
+  assert.deepEqual(micro.estimateStage1Sweep({ ...options, snapshot }), micro.estimateStage1Sweep({ ...options, session }));
+  const policy = { ...collapsePolicy, contextCollapseKeepRecentTurns: 0, contextCollapseMaxSpanTokens: 40 };
+  const span = collapse.inspectContextCollapseSpan(snapshot, measure(snapshot), policy);
+  assert.deepEqual(span.plan.seqs, [1, 3]);
+  assert.deepEqual(span, collapse.inspectContextCollapseSpan(session, measure(snapshot), policy));
+  session.surface.replaceGeneration++;
+  for (const read of [() => spill.planPersistedOutput(snapshot, stageOptions),
+    () => micro.planMicrocompact(snapshot, measurement, stageOptions),
+    () => micro.resolveProtectedParallelBoundary(snapshot, measurement, stageSpec),
+    () => snapshot.history.getToolLocator(8)]) assert.throws(read, drift);
+});
+
+test('disabled history never resolves archived calls, paths, times, model boundaries or origins', () => withWorkspace(root => {
+  const tool = event('tool', 'x'.repeat(40000));
+  tool.sourceEventSeqs = [1];
+  tool.data.message.toolCallId = 'job';
+  const session = sessionOf([{ type: 'turn/start', data: { turn: 1 } }, { type: 'tool/call',
+    data: { name: 'read', callId: 'job', arguments: { path: 'notes.md' } } }, tool], [2]);
+  session.header = { cwd: root };
+  const full = snapshotFromDshSession(session);
+  session.eventAt = seq => { assert.equal(seq, 2, 'archived lookup'); return tool; };
+  const capabilities = buildDshHostCapabilities({ historicalLog: false });
+  const snapshot = snapshotFromDshSession(session, { capabilities });
+  assert.equal(snapshot.history, undefined);
+  for (const input of [session, full, snapshot]) {
+    const options = { session: input, capabilities, shadowedSeqs: [1, 2] };
+    assert.deepEqual(collectActiveWorkspaceFiles(options).files, []);
+    assert.deepEqual(disk.probeDiskLiveness(options).existing, []);
+    assert.equal(spill.planPersistedOutput(input, { ...stageOptions, capabilities }), null);
+    assert.equal(micro.planMicrocompact(input, measure(snapshot), { ...stageOptions, capabilities, previewOnly: true }), null);
+  }
+  for (const input of [session, snapshot]) {
+    assert.equal(collapse.inspectContextCollapseSpan(input, [1, 2], collapsePolicy, { capabilities }).reason, 'invalid-session');
+  }
+}));
+
+test('locator, standalone call and workspace metadata reads do not clone 45 MiB archived outputs', () => {
+  const payload = 'x'.repeat(45 * 1024 * 1024);
+  const archived = row(0, 'tool', payload, { time: timestamp, rawMeta: { callId: 'job' } });
+  const host = new FakeHost({ archived: [archived, row(1, 'unknown', '', {
+    rawMeta: { isToolCall: true, callId: 'job', toolName: 'read', toolArguments: { path: 'notes.md' } },
+  })] });
+  const snapshot = host.snapshot();
+  const session = sessionOf([event('tool', payload), { type: 'tool/call', data: { callId: 'job', name: 'read',
+    arguments: { path: 'notes.md' } } }], []);
+  const adapter = snapshotFromDshSession(session, { includeTurnState: false });
+  session.deriveEventMessage = () => assert.fail('unrelated tool output derived');
+  const clone = globalThis.structuredClone;
+  const hasBody = value => typeof value === 'string' ? value.length >= payload.length :
+    value && typeof value === 'object' && Object.values(value).some(hasBody);
+  try {
+    globalThis.structuredClone = (value, ...args) => {
+      assert.ok(!hasBody(value), 'archived payload cloned');
+      return clone(value, ...args);
+    };
+    for (const { history } of [snapshot, adapter]) {
+      assert.deepEqual(history.getBySeq(0, { purpose: 'locator' }).blocks, []);
+      assert.equal(history.getBySeq(0, { purpose: 'tool-call' }), null);
+      assert.equal(history.getBySeq(1, { purpose: 'tool-call' }).rawMeta.toolName, 'read');
+      assert.equal(history.getToolInvocations([0, 1])[0].rawArgs.path, 'notes.md');
+      assert.equal(history.getSpanEndTime([0]), timestamp);
+    }
+  } finally {
+    globalThis.structuredClone = clone;
+  }
+});
+
+test('tail discovery skips cold bodies and stale reads fail even when the revision changes during a scan', () => {
+  const events = [{ type: 'turn/start', data: { turn: 1 } }, event('tool', 'old'),
+    { type: 'assistant/attempt' }, event('tool', 'x'.repeat(40000))];
+  const session = sessionOf(events, [1, 3]);
+  const derived = [];
+  session.deriveEventMessage = entry => {
+    derived.push(entry.seq);
+    return entry.data.message;
+  };
+  assert.deepEqual(spill.findNewTailToolResultSeqs(session), [3]);
+  assert.deepEqual(derived, []);
+  assert.equal(spill.planPersistedOutput(session, stageOptions).targets[0].seq, 3);
+  assert.deepEqual(derived, [3]);
+  for (const read of [port => port.getTailBoundary(), port => port.getPendingBatch(),
+    port => port.getWorkspaceChanges(), port => port.getToolInvocations([1]),
+    port => port.getSpanEndTime([1]), port => port.getToolLocator(3)]) {
+    const port = createDshReadSnapshot(session).history;
+    session.eventAt = seq => {
+      session.surface.contentGeneration++;
+      return events[seq];
+    };
+    assert.throws(() => read(port), drift);
+  }
+});
+
+test('live and detached microcompact piggyback the same passive duplicate and preserve error results', () => {
+  const state = () => event('user', 'state '.repeat(2000), { kind: 'runtime-context', version: 1 });
+  const error = event('tool', 'failure '.repeat(1000));
+  error.data.message.isError = true;
+  const call = { type: 'assistant/message', data: { message: { role: 'assistant',
+    content: [{ type: 'tool-call', id: 'old' }, { type: 'tool-call', id: 'failed' }] } } };
+  const session = sessionOf([call, event('tool', 'x'.repeat(10000)), error, state(), state(),
+    { type: 'turn/start', data: { turn: 3 } }, event('user', 'continue')], [0, 1, 2, 3, 4, 6]);
+  const snapshot = snapshotFromDshSession(session);
+  const plan = micro.planMicrocompact(session, measure(snapshot), stageOptions);
+  assert.deepEqual(plan.targets.map(item => [item.seq, item.supersededBySeq]), [[1, undefined], [3, 4]]);
+  assert.deepEqual(micro.planMicrocompact(snapshot, measure(snapshot), stageOptions), plan);
+});
+
+for (const tier of [1, 3]) {
+  test(`Tier ${tier} preserves sibling images and prices native tool result strings and arrays like plain text`, () => {
+    const output = 'x'.repeat(37500);
+    const image = { type: 'image', url: 'asset:chart' };
+    const wrapped = result => ({ type: 'tool-result', callId: 'job', result });
+    let baseline;
+    for (const block of [text(output), wrapped(output), wrapped([text(output)])]) {
+      const host = new FakeHost({ tier, visible: [
+        row(0, 'assistant', '', { blocks: [{ type: 'tool-call', id: 'job', name: 'build' }] }),
+        row(1, 'tool', '', { blocks: [block, image], rawMeta: { callId: 'job' } }),
+        row(2, 'user', 'x'),
+      ], turnState: { openTurn: 1, openTurnStartSeq: 0, tailBoundarySeq: 0 } });
+      const snapshot = host.snapshot();
+      const measurement = measure(snapshot);
+      const options = { ...stageOptions, onlySeqs: new Set([1]) };
+      const plans = [
+        spill.planPersistedOutput(snapshot, stageOptions),
+        micro.planMicrocompact(snapshot, measurement, options),
+        planObservationMask(snapshot, measurement, 0, options),
+      ];
+      const span = collapse.inspectContextCollapseSpan(snapshot, undefined, collapsePolicy);
+      assert.equal(span.totalTokens, 9376);
+      assert.deepEqual(span.plan.seqs, [0, 1]);
+      for (const plan of plans) {
+        assert.deepEqual(plan.targets.map(target => target.seq), [1]);
+        const { nextContent } = plan.targets[0];
+        assert.deepEqual(nextContent.map(item => item.type), ['text', 'image']);
+        assert.deepEqual(nextContent[1], image);
+        assert.ok(nextContent[0].text.length < output.length);
+      }
+      baseline ??= { plans, span };
+      assert.deepEqual({ plans, span }, baseline);
+      assert.deepEqual(snapshot.visible[1].blocks, [block, image]);
+      assert.equal(host.archivedReads, 0);
+    }
+  });
+}
+
+test('hot planning queries skip unrelated visible 45 MiB results and derive only requested targets', () => {
+  const events = Array.from({ length: 1000 }, () => event('assistant', 'old'));
+  events[0].data.message.content = [{ type: 'tool-call', id: 'cold' }];
+  events[1] = event('tool', '');
+  const payload = 'x'.repeat(45 * 1024 * 1024);
+  let accesses = 0;
+  const cold = { type: 'tool-result', callId: 'cold', get result() { accesses++; return payload; } };
+  events[1].data.message.content = [cold];
+  const call = event('assistant', '');
+  call.data.message.content = ['a', 'b'].map(id => ({ type: 'tool-call', id, name: 'build' }));
+  const result = id => {
+    const entry = event('tool', id.repeat(40000));
+    Object.assign(entry.data, { turn: 2, step: 1 });
+    entry.data.message.toolCallId = id;
+    return entry;
+  };
+  events.push({ type: 'turn/start', data: { turn: 2 } }, event('user', 'active'), call, result('a'), result('b'));
+  const nodes = events.map((_, seq) => seq).filter(seq => seq !== 1000);
+  const session = sessionOf(events, nodes);
+  const measurement = { nodes: nodes.map(seq => ({ seq, tokens: 10 })), totalTokens: 10040 };
+  const options = { ...stageOptions, onlySeqs: new Set([1003]) };
+  const derived = [];
+  const derive = session.deriveEventMessage;
+  session.deriveEventMessage = entry => {
+    derived.push(entry.seq);
+    return derive(entry);
+  };
+  const clone = globalThis.structuredClone;
+  let clones = 0;
+  try {
+    globalThis.structuredClone = value => {
+      clones++;
+      assert.notEqual(value, cold, 'cloned the cold payload');
+      return clone(value);
+    };
+    assert.equal(micro.resolveOpenTurnBoundary(session).openTurnIdx, 1000);
+    assert.equal(micro.resolveProtectedParallelBoundary(session, measurement, stageSpec).parallelStart, 1001);
+    const read = session.eventAt;
+    const prefixReads = [];
+    session.eventAt = seq => { prefixReads.push(seq); return read(seq); };
+    assert.equal(micro.inspectCheckpointOnlyPrefix(session, nodes), null);
+    assert.deepEqual(prefixReads, [0]);
+    session.eventAt = read;
+    const policy = { ...collapsePolicy, contextCollapseMinTokens: 20000 };
+    for (const prices of [measurement, { nodes, totalTokens: 10040 }, { nodes: measurement.nodes }]) {
+      assert.equal(collapse.inspectContextCollapseSpan(session, prices, policy).reason, 'below-min-tokens');
+    }
+    assert.equal(derived.length, 0);
+    assert.equal(clones, 0);
+    for (const plan of [() => planObservationMask(session, measurement, 0, options),
+      () => micro.planMicrocompact(session, measurement, options)]) {
+      assert.deepEqual(plan().targets.map(target => target.seq), [1003]);
+      assert.deepEqual(derived.splice(0), [1003]);
+    }
+    assert.equal(accesses, 0);
+    assert.equal(clones, 0);
+    // Even a selected provider block must not travel through the clone codec.
+    events[1003].data.message.content.push({ type: 'tool-result', callId: 'a', result: payload });
+    session.surface.contentGeneration++;
+    assert.ok(planObservationMask(session, measurement, 0, options));
+    assert.ok(micro.planMicrocompact(session, measurement, options));
+    assert.ok(spill.planPersistedOutput(session, stageOptions));
+    assert.equal(clones, 0);
+    assert.equal(accesses, 0);
+  } finally {
+    globalThis.structuredClone = clone;
+  }
+});
+
+test('lazy planning rejects revision changes before and during visible reads without archive access', () => {
+  const capabilities = buildDshHostCapabilities({ historicalLog: false });
+  const events = [event('user', 'archived'), event('user', 'visible')];
+  const session = sessionOf(events, [1]);
+  session.eventAt = seq => {
+    assert.equal(seq, 1);
+    return events[seq];
+  };
+  const snapshot = createPlanningSnapshot(session, { capabilities });
+  session.surface.contentGeneration++;
+  assert.throws(() => snapshot.visible, drift);
+  session.deriveEventMessage = entry => {
+    session.surface.contentGeneration++;
+    return entry.data;
+  };
+  assert.throws(() => collapse.inspectContextCollapseSpan(session, [1], collapsePolicy, { capabilities }), drift);
+  assert.throws(() => planObservationMask(session, { nodes: [1] }, 0, {
+    ...stageOptions, capabilities, onlySeqs: new Set([1]),
+  }), drift);
+});
+
+test('standalone runtime duplicate selection respects disabled history even with archived origins', () => {
+  const state = () => event('user', 'state '.repeat(2000), { kind: 'runtime-context', version: 1 });
+  const events = [event('tool', 'hidden'), event('tool', 'visible'), state(), state()];
+  events[1].sourceEventSeqs = [0];
+  const nodes = [1, 2, 3];
+  const session = sessionOf(events, nodes);
+  session.eventAt = seq => {
+    assert.ok(nodes.includes(seq), `archived read at ${seq}`);
+    return events[seq];
+  };
+  const capabilities = buildDshHostCapabilities({ historicalLog: false });
+  const plan = { compactionId: 'runtime', targets: [{ seq: 1 }], candidateSavedBySeq: new Map(),
+    totalTokensSaved: 0, totalCandidateTokensSaved: 0 };
+  addRuntimeDuplicates(session, { nodes }, plan, { capabilities }, 2);
+  assert.deepEqual(plan.targets.map(item => [item.seq, item.supersededBySeq]), [[1, undefined], [2, 3]]);
+});
+
 test('source distribution includes the type check while runtime packaging remains unchanged', () => {
   const read = path => JSON.parse(readFileSync(new URL('../' + path, import.meta.url), 'utf8'));
   const pkg = read('package.json');
   const { modules } = read('scripts/core-candidates.json');
-  for (const name of ['types', 'plan', 'selection', 'idle', 'meter', 'provenance', 'continuation-wave', 'memory-policy', 'reference-input', 'history-source']) {
+  assert.equal(modules.length, 62);
+  for (const name of ['disk-liveness', 'context-collapse', 'microcompact', 'persisted-output',
+    'types', 'plan', 'selection', 'idle', 'meter', 'provenance', 'continuation-wave', 'memory-policy', 'reference-input', 'history-source']) {
     assert.ok(modules.includes('lib/core/' + name + '.js'));
   }
-  for (const name of ['hooks', 'state', 'session-memory-store']) assert.ok(modules.includes('lib/' + name + '.js'));
-  for (const name of ['dsh-snapshot', 'version', 'summary-config', 'file-reinject']) {
+  for (const name of ['hooks', 'state', 'session-memory-store', 'file-reinject']) assert.ok(modules.includes('lib/' + name + '.js'));
+  for (const name of ['dsh-snapshot', 'version', 'summary-config', 'microcompact', 'persisted-output', 'observation-mask']) {
     assert.ok(!modules.includes('lib/' + name + '.js'));
   }
   assert.ok(sourceEntries.includes('tsconfig.core.json'));

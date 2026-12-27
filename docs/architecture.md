@@ -85,14 +85,16 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 | 端口 | Weave 消费点 | 替换实现须保留的行为 |
 | --- | --- | --- |
 | 模型调用 | `summary-budget.js`、`summary.js`、`meter.js` | `ctx.llm.resolveModelInfo` 与 `stream` 遵守单路由、取消与调用预算。保留截断、纯思考和图片卸载错误，区分缓存读是否计入输入。 |
-| 会话表面 | `region.js`、`engine/shared.js`、`persisted-output.js` | 通过 `eventAt` 和 `deriveEventMessage` 读取，按 `surface.nodes` 的位置选区。只追加事件，保护系统头、工具配对和结果来源，检查 `replaceGeneration`。 |
+| 会话表面 | `region.js`、`engine/shared.js`、`lib/dsh-snapshot.js` | 通过 `eventAt` 和 `deriveEventMessage` 读取，按 `surface.nodes` 的位置选区。只追加事件，保护系统头、工具配对和结果来源，检查 `replaceGeneration`。 |
 | 归档 | `history.js`、`history-search.js`、`tools.js` | `CompactionArchive` 写前脱敏并检查 32 MiB 上限。按会话、授权跨度和所有者检索，传递取消，损坏索引必须报告不完整。 |
 | 持久化 | `state.js`、`session-memory-store.js`、`summary-config.js`、`journal.js`、`session-backup.js`、`transaction.js` | 保留原子替换、锁归属、恢复日志和首份备份。SQLite 走原生提交，跳过 JSONL 私有适配器。 |
 | 遥测与诊断 | `stage-trace.js`、`failure-diagnostics.js`、`progress-tracker.js`、`cache-health.js`、`index-status.js` | 诊断只收集脱敏元数据，限制记录和缓存容量。状态读取不改会话，公开响应仅含投影，原始路由锁窗只供内部校验。 |
 
 ## 代码导航
 
-`487` 个发布源文件中，`lib/**/*.js` 共 `128` 个文件，包含 `127` 个 ESM 源模块和生成的 `lib/client.js`。`scripts/check.mjs` 将全部源模块（含 `lib/client/` 的 `10` 个模块）纳入 **0 环 DAG** 校验。三个运行入口为 `bundle-index.mjs`、`bundle-engine.mjs` 和 `client.js`。
+`495` 个发布源文件中，`lib/**/*.js` 共 `136` 个文件，包含 `135` 个 ESM 源模块和生成的 `lib/client.js`。`scripts/check.mjs` 将全部源模块（含 `lib/client/` 的 `10` 个模块）纳入 **0 环 DAG** 校验。三个运行入口为 `bundle-index.mjs`、`bundle-engine.mjs` 和 `client.js`。
+
+`scripts/core-candidates.json` 的 `62` 个模块包含 `lib/core/` 下全部 `14` 个模块及 `lib/file-reinject.js`。核心读取有序可见消息和可选历史接口，`workspaceRoots.initial` 标识初始工作目录。DSH 适配器按需解析仅存在于日志中的 PTC 子调用和中断批次。`historicalLog: false` 时快照不提供历史接口。实时历史读取跨越版本时抛出 `SNAPSHOT_VERSION_MISMATCH`。
 
 | 目录或模块 | 职责 |
 | --- | --- |
@@ -106,7 +108,11 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 | `lib/observation-mask.js`、`tool-preview.js` | 滞回 Stage-1 工具输出归档折叠、Tier-Test/Tier-Build 与 Tier-4 散文/骨架预览 |
 | `lib/core/types.js`、`lib/core/plan.js`、`lib/core/selection.js` | 通用消息与快照、方案能力和版本校验、按工具配对与轮次边界选区。由 `tsconfig.core.json` 检查 JSDoc 类型。 |
 | `lib/core/meter.js`、`lib/core/idle.js`、`lib/core/provenance.js` | 估算投影消息的 token 和可见图片大小，按轮次状态和投递时间判断空闲间隔，依据消息来源区分通道。未知身份不能授权。 |
-| `lib/dsh-snapshot.js` | 将 DSH 事件和表面投影转换为通用快照，解析未结束轮次，按宿主能力开放历史读取。 |
+| `lib/core/history-source.js`、`lib/core/reference-input.js`、`lib/core/memory-policy.js`、`lib/core/continuation-wave.js` | 校验替换来源，准备引用输入，选择记忆并规划有预算上限的续压批次。 |
+| `lib/core/disk-liveness.js`、`lib/file-reinject.js` | 按调用时点解析工作目录，核验真实路径边界，检查磁盘状态并限量读取脱敏片段。`lib/disk-liveness.js` 提供文件系统操作并适配旧会话。 |
+| `lib/core/persisted-output.js`、`lib/core/microcompact.js` | 规划尾部大输出预览、观察结果折叠、重复读取与状态快照去重，保护未消费的并行结果并估算 Stage 1 收益。 |
+| `lib/core/context-collapse.js` | 选择工具配对完整的前缀，保留最近的真实用户轮次，判断是否仍需完整空闲摘要。 |
+| `lib/dsh-snapshot.js` | 将宿主事件转换成 `UniversalMessage` 和 `UniversalSnapshot`，将目录、调用、时间与轮次的按需读取绑定到同一版本。 |
 | `lib/cache-health.js`、`cache-policy.js`、`window.js`、`region.js`、`date-grounding.js` | 缓存健康校准、前缀复用、四级窗口锁定（含 `provider/*` 与 `missing-window`）、工具配对与日期锚定 |
 | `lib/source-provenance.js`、`instruction-source.js`、`reference-input.js` | 宿主通道分类、`<untrusted_reference>` / `<channel-provenance>` XML 隔离 |
 | `lib/memory-policy.js`、`source-refs.js`、`lib/audit.js`、`lib/audit/*.js`（6 层模块） | $O(1)$ 要求生命周期、源坐标映射、A1 确定性机器级红线审计与来源校验 |
@@ -118,7 +124,7 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 | `continuation-wave.js`、`continuation-runner.js` | 选择工具配平的前缀并规划分页预算，按顺序或并行 map/reduce 执行并持久化回执。额度耗尽后等待手动恢复。 |
 | `runtime-context.js` | 严格匹配快照。第一阶段只在已有改写点之后顺带归档重复项，第二阶段只在不保留前缀的请求中投影重复引用。 |
 | `lib/history.js`、`history-search.js`、`attachments.js`、`tools.js` | `zstd` 归档、`writeSpan` 中止透传、BM25F `queries[]` 批查与物理 `[L#]` 切片 `history_*` 工具 |
-| `lib/persisted-output.js`、`microcompact.js`、`snip.js`、`context-collapse.js` | 分级溢出拦截、闲置 0-LLM 轻压缩（含 `cwd` 去重）、Snip 急救与上下文折叠 |
+| `lib/persisted-output.js`、`lib/microcompact.js`、`lib/context-collapse.js`、`lib/snip.js` | 适配规划输入，提供 Snip 紧急裁剪。`commitPersistedOutput` 与 `commitMicrocompact` 仍通过 `lib/observation-mask.js` 的 `commitObservationMask` 写入。 |
 | `lib/transaction*.js`、`journal.js`、`state.js`、`session-backup.js`、`bili-conflict.js` | 事务提交、并发锁、会话完整备份与 `billion-context` 兼容迁移 |
 | `lib/failure-diagnostics.js`、`audit-reject.js`、`audit-fallback.js`、`reconstruct.js` | 脱敏诊断、`missing-window` / `sourceKind` 透出、受控瞬时 Pin 兜底与确定性行重建 |
 | `lib/settings-schema.js`、`summary-config.js`、`locale.js`、`lib/client/*.js`（含 `model-policies-editor.js`）→ `lib/client.js` | 设置元数据、热配置存储、双语文本、模型策略编辑区与对话进度卡 |

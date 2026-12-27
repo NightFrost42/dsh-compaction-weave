@@ -6,7 +6,7 @@
 
 - Node.js 24.9+ 与 npm。
 - 插件兼容声明为 DSH `>=0.2.2-rc.1 <1.0.0-0`（覆盖 `0.2.x–0.x`）；本地宿主集成测试覆盖 7 套 DSH 运行时：`0.2.2-rc.5`、`0.2.3-alpha.4`、`0.3.0-alpha.1`、`0.3.0-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.4` 与 `0.4.0-rc.1`。
-- 源码使用 JavaScript ES modules（`487` 个发布源文件，`lib/**/*.js` 共 `128` 个文件，含 `127` 个 ESM 源模块和生成物 `lib/client.js`，零外部运行依赖），并提供基于 `scripts/build-bundles.mjs` 构建的**单文件自包含运行入口**（`lib/bundle-index.mjs`、`lib/bundle-engine.mjs`、`lib/client.js`）消除 DSH 插件管理器原地 HMR 升级冲突。
+- 源码使用 JavaScript ES modules（`495` 个发布源文件，`lib/**/*.js` 共 `136` 个文件，含 `135` 个 ESM 源模块和生成物 `lib/client.js`，零外部运行依赖），并提供基于 `scripts/build-bundles.mjs` 构建的**单文件自包含运行入口**（`lib/bundle-index.mjs`、`lib/bundle-engine.mjs`、`lib/client.js`）消除 DSH 插件管理器原地 HMR 升级冲突。
 
 ## 常用命令
 
@@ -24,9 +24,15 @@ npm run pack:release
 
 `npm test` 自动发现 `test/` 的测试套件，用独立进程和临时 `DSH_HOME` 执行（旧散文正则测试已统一归档至 `test/archived-regex/` 并退出默认运行）。单个套件有时间上限，失败日志和汇总保存在 `.local/test-results/`。
 
-`npm run check` 使用本地 TypeScript 编译器和 `tsconfig.core.json` 检查 `lib/core/` 的 JSDoc 类型，同时检查 JavaScript 语法、JSON、包入口、文档链接、发布版本、发布文件中的敏感信息模式、`lib/bundle-*.mjs` 与源码的 **SHA-256 一致性**，以及 `lib/` 全量 ESM 模块拓扑的 **`0` 环 DAG 检查**（当前覆盖 `127` 个模块）。
+`npm run check` 使用本地 TypeScript 编译器和 `tsconfig.core.json` 检查 `lib/core/` 的 JSDoc 类型，同时检查 JavaScript 语法、JSON、包入口、文档链接、发布版本、发布文件中的敏感信息模式、`lib/bundle-*.mjs` 与源码的 **SHA-256 一致性**，以及 `lib/` 全量 ESM 模块拓扑的 **`0` 环 DAG 检查**（当前覆盖 `135` 个模块）。
 
-`scripts/core-candidates.json` 的 `53` 个模块包括 `lib/core/meter.js`、`lib/core/idle.js` 和 `lib/core/provenance.js`。判断空闲恢复时，在 `turnState` 中提供 `idleEligible`、`lastActivitySeq`、`lastActivityMs` 和 `compactedAfterLastActivity`。只传入有效投递，使用最早符合条件的 `arrivedAt` 或 `time`（毫秒）作为间隔终点。代理消息唤醒需启用 `idleNonHumanWakeupEnabled`。
+`scripts/core-candidates.json` 中的 `62` 个模块包括 `lib/file-reinject.js` 和 `lib/core/` 下全部 `14` 个类型检查模块。核心包含 `types.js`、`plan.js`、`selection.js`、`meter.js`、`idle.js`、`provenance.js`、`history-source.js`、`reference-input.js`、`memory-policy.js`、`continuation-wave.js`、`disk-liveness.js`、`persisted-output.js`、`microcompact.js` 与 `context-collapse.js`。
+
+规划函数接收 `UniversalSnapshot`。向 `createDiskLiveness` 传入文件系统操作，按规划函数签名提供预览、密度与成本计算函数。外层接口负责绑定这些服务，兼容已有会话调用。`lib/dsh-snapshot.js` 提供 `workspaceRoots` 并解析 PTC 与轮次边界。`lib/file-reinject.js` 通过工作区适配接口接受 `{ snapshot, shadowedSeqs }` 或 `{ session, shadowedSeqs }`。归档和可见消息替换仍由核心之外的 `commitPersistedOutput` 和 `commitMicrocompact` 提交。
+
+运行 `node test/v092-core-fake-host.mjs` 验证 Tier 1 与 Tier 3 契约。`historicalLog: false` 时仅读取可见数据。实时历史接口 `getWorkspaceChanges`、`getToolInvocations`、`getSpanEndTime`、`getToolLocator`、`getTailBoundary`、`getPendingBatch` 须校验版本，发生漂移时抛出 `SNAPSHOT_VERSION_MISMATCH`。查找工具位置和调用时不得复制归档输出正文。
+
+判断空闲恢复时，在 `turnState` 中提供 `idleEligible`、`lastActivitySeq`、`lastActivityMs` 和 `compactedAfterLastActivity`。只传入有效投递，使用最早符合条件的 `arrivedAt` 或 `time`（毫秒）作为间隔终点。代理消息唤醒需启用 `idleNonHumanWakeupEnabled`。
 
 > 若需接入只读历史或计费统计插件，请留意 `surfaceOp: replace` 与原始只追加 JSONL 的差异，详见 [架构说明](architecture.md#插件入口与单文件自包含产物)。
 

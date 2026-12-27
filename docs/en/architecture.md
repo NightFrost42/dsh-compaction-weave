@@ -80,14 +80,16 @@ The [port contract suite](../../test/v090-m5-port-contracts.mjs) uses local doub
 | Port | Weave consumers | Required behavior |
 | --- | --- | --- |
 | Model calling | `summary-budget.js`, `summary.js`, `meter.js` | `ctx.llm.resolveModelInfo` and `stream` honor single-target routing, cancellation and call budgets. Preserve truncation, reasoning-only and image offload errors. Distinguish inclusive and separate cache reads. |
-| Session surface | `region.js`, `engine/shared.js`, `persisted-output.js` | Read through `eventAt` and `deriveEventMessage`. Select by position in `surface.nodes`, append events, preserve the system head, tool pairs and result sources, and check `replaceGeneration`. |
+| Session surface | `region.js`, `engine/shared.js`, `lib/dsh-snapshot.js` | Read through `eventAt` and `deriveEventMessage`. Select by position in `surface.nodes`, append events, preserve the system head, tool pairs and result sources, and check `replaceGeneration`. |
 | Archive | `history.js`, `history-search.js`, `tools.js` | `CompactionArchive` redacts credentials and checks the 32 MiB limit before writing. Scope lookups to the session, authorized spans and verified owner. Propagate cancellation and report incomplete indexes. |
 | Persistence | `state.js`, `session-memory-store.js`, `summary-config.js`, `journal.js`, `session-backup.js`, `transaction.js` | Preserve atomic replacement, lock ownership, recovery journals and the original backup. SQLite uses native commits and skips the private JSONL adapter. |
 | Telemetry and diagnostics | `stage-trace.js`, `failure-diagnostics.js`, `progress-tracker.js`, `cache-health.js`, `index-status.js` | Bound records and caches, emit redacted metadata and leave sessions unchanged on reads. Only the public projection crosses RPC. Internal validation uses the raw route lock. |
 
 ## Code navigation
 
-Of the `487` release source files, the `128` files matching `lib/**/*.js` comprise `127` ESM source modules and the generated `lib/client.js`. `scripts/check.mjs` enforces a **zero-cycle DAG** across all source modules, including the `10` in `lib/client/`. The three runtime bundles are `bundle-index.mjs`, `bundle-engine.mjs` and `client.js`.
+Of the `495` release source files, the `136` files matching `lib/**/*.js` comprise `135` ESM source modules and the generated `lib/client.js`. `scripts/check.mjs` enforces a **zero-cycle DAG** across all source modules, including the `10` in `lib/client/`. The three runtime bundles are `bundle-index.mjs`, `bundle-engine.mjs` and `client.js`.
+
+The `62` modules in `scripts/core-candidates.json` include all `14` modules under `lib/core/` and `lib/file-reinject.js`. The core reads ordered visible rows and optional history ports. `workspaceRoots.initial` identifies the initial directory. The DSH adapter translates log-only PTC dispatches and interrupted batches on demand. With `historicalLog: false`, the snapshot exposes no history. A live history read that crosses a revision fails with `SNAPSHOT_VERSION_MISMATCH`.
 
 | Module | Responsibility |
 | --- | --- |
@@ -101,7 +103,11 @@ Of the `487` release source files, the `128` files matching `lib/**/*.js` compri
 | `observation-mask.js`, `tool-preview.js` | Hysteretic Stage-1 tool-output archive folding, Tier-Test/Tier-Build, and Tier-4 salient prose / skeleton previews |
 | `lib/core/types.js`, `lib/core/plan.js`, `lib/core/selection.js` | Universal messages and snapshots, plan capability and version checks, and range selection across tool and turn boundaries. `tsconfig.core.json` checks the JSDoc types. |
 | `lib/core/meter.js`, `lib/core/idle.js`, `lib/core/provenance.js` | Estimate projected tokens and visible image sizes, evaluate idle intervals from turn facts and delivery times, and classify typed actors. An unknown actor cannot grant permission. |
-| `lib/dsh-snapshot.js` | Translates DSH events and projections into snapshots, resolves open turns, and gates history reads by host capability. |
+| `lib/core/history-source.js`, `lib/core/reference-input.js`, `lib/core/memory-policy.js`, `lib/core/continuation-wave.js` | Validate replacement ancestry, prepare reference input, select memory and plan bounded continuation waves. |
+| `lib/core/disk-liveness.js`, `lib/file-reinject.js` | Resolve roots at invocation time, enforce canonical path containment, probe disk state and read bounded redacted excerpts. `lib/disk-liveness.js` supplies filesystem operations and adapts legacy sessions. |
+| `lib/core/persisted-output.js`, `lib/core/microcompact.js` | Plan oversized tail previews, observation masks, repeated reads and state deduplication. Protect pending parallel results and estimate Stage 1 savings. |
+| `lib/core/context-collapse.js` | Select a balanced prefix, retain recent human turns and decide whether a full idle summary is still needed. |
+| `lib/dsh-snapshot.js` | Translate live events into `UniversalMessage` rows and a `UniversalSnapshot`. Bind lazy directory, invocation, time and turn reads to one revision. |
 | `cache-health.js`, `cache-policy.js`, `window.js`, `region.js`, `date-grounding.js` | Cache calibration, prefix reuse, 4-tier window locking (`provider/*`, `missing-window`), balanced ranges, and date grounding |
 | `source-provenance.js`, `instruction-source.js`, `reference-input.js` | Channel provenance and `<untrusted_reference>` / `<channel-provenance>` XML boundaries |
 | `memory-policy.js`, `source-refs.js`, `audit.js`, `lib/audit/*.js` (6 layered modules) | $O(1)$ requirement lifecycle, source part coordinates, A1 deterministic machine-level auditing, and provenance checks |
@@ -113,7 +119,7 @@ Of the `487` release source files, the `128` files matching `lib/**/*.js` compri
 | `continuation-wave.js`, `continuation-runner.js` | Balanced prefix selection and page budgets, then sequential or parallel map/reduce execution with durable receipts. Budget pauses require manual resume. |
 | `runtime-context.js` | Exact snapshot matching. Stage 1 can archive duplicates after a planned rewrite. Stage 2 can project duplicate references outside cache-preserving requests. |
 | `history.js`, `history-search.js`, `attachments.js`, `tools.js` | Lossless `zstd` archives, `writeSpan` abort propagation, BM25F `queries[]` search, and `[L#]`-sliced `history_*` tools |
-| `persisted-output.js`, `microcompact.js`, `snip.js`, `context-collapse.js` | Tail persistence, 0-LLM microcompact (`cwd` dedup), Snip emergency rescue, and collapse |
+| `lib/persisted-output.js`, `lib/microcompact.js`, `lib/context-collapse.js`, `lib/snip.js` | Adapt planner inputs and provide emergency Snip rescue. `commitPersistedOutput` and `commitMicrocompact` still write through `commitObservationMask` in `lib/observation-mask.js`. |
 | `transaction*.js`, `journal.js`, `state.js`, `session-backup.js`, `bili-conflict.js` | Transactions, worker-safe locks, full backups, and `billion-context` migration |
 | `failure-diagnostics.js`, `audit-reject.js`, `audit-fallback.js`, `reconstruct.js` | Redacted diagnostics, `missing-window` / `sourceKind` surfacing, instant pinned fallback, and deterministic line repair |
 | `settings-schema.js`, `summary-config.js`, `locale.js`, `lib/client/*.js` (incl. `model-policies-editor.js`) → `lib/client.js` | Settings metadata, hot storage, localization, model-policy editor, and composer progress card |
