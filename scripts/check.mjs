@@ -20,6 +20,16 @@ for(const entry of Object.values(pkg.exports)) {
   else assert.ok(fs.statSync(path.join(projectRoot,entry)).isFile(),'Missing export '+entry);
 }
 const files=filesUnder(projectRoot,sourceEntries),errors=[];
+const tscBin = path.join(projectRoot, 'node_modules/typescript/bin/tsc');
+const tsconfigPath = path.join(projectRoot, 'tsconfig.core.json');
+if (!fs.existsSync(tscBin)) {
+  errors.push('Core type check requires local TypeScript. Install devDependencies to provide ' + tscBin);
+} else {
+  const result = spawnSync(process.execPath, [tscBin, '-p', tsconfigPath], { encoding: 'utf8', windowsHide: true });
+  if (result.status !== 0) {
+    errors.push(`Core type check failed (tsconfig.core.json, exit ${result.status})\n${result.stdout ?? ''}${result.stderr ?? ''}${result.error?.message ?? ''}`);
+  }
+}
 assert.equal(files.includes('scripts/acon-prompt-eval.mjs'),false,'Release source payload must exclude scripts/acon-prompt-eval.mjs');
 assert.equal(files.includes('scripts/phase2-v070-experiments.mjs'),false,'Release source payload must exclude scripts/phase2-v070-experiments.mjs');
 for(const forbiddenPrefix of ['.local/','dist/','video/']) {
@@ -352,4 +362,4 @@ try {
 }
 
 if(errors.length)throw new Error(errors.join('\n'));
-console.log(`Checked ${files.length} release source files; package ${pkg.version}, syntax, links, content, ${BUNDLE_TARGETS.length} single-file bundles, 0-cycle ESM DAG (${esmGraph.size} modules), and core-candidates allowlist (${coreAllowlist.modules.length} modules) checks passed.`);
+console.log(`Checked ${files.length} release source files; package ${pkg.version}, syntax, core types, links, content, ${BUNDLE_TARGETS.length} single-file bundles, 0-cycle ESM DAG (${esmGraph.size} modules), and core-candidates allowlist (${coreAllowlist.modules.length} modules) checks passed.`);

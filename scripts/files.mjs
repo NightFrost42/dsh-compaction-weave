@@ -15,6 +15,7 @@ export const sourceEntries=[
   'scripts/test.mjs',
   'docs',
   'package.json',
+  'tsconfig.core.json',
   'cordis.patch.yml',
   'README.md',
   'README.en.md',

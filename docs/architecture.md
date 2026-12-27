@@ -92,7 +92,7 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 
 ## 代码导航
 
-`lib/**/*.js` 共 `121` 个文件，包含 `120` 个 ESM 源模块和生成的 `lib/client.js`。`scripts/check.mjs` 将全部源模块（含 `lib/client/` 的 `10` 个模块）纳入 **0 环 DAG** 校验。三个运行入口为 `bundle-index.mjs`、`bundle-engine.mjs` 和 `client.js`。
+`lib/**/*.js` 共 `125` 个文件，包含 `124` 个 ESM 源模块和生成的 `lib/client.js`。`scripts/check.mjs` 将全部源模块（含 `lib/client/` 的 `10` 个模块）纳入 **0 环 DAG** 校验。三个运行入口为 `bundle-index.mjs`、`bundle-engine.mjs` 和 `client.js`。
 
 | 目录或模块 | 职责 |
 | --- | --- |
@@ -104,6 +104,8 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 | `lib/index-rpc.js` | 分派会话操作，保存设置前校验受影响路由的预算 |
 | `lib/engine.js`、`lib/engine/*.js`（12 模块）、`checkpoint-compile.js`、`idle-compaction.js` | 规划期统一决策、v2/v1 统一检查点编译、Stage-2 边界对齐、断点续传、并发折叠与事务提交 |
 | `lib/observation-mask.js`、`tool-preview.js` | 滞回 Stage-1 工具输出归档折叠、Tier-Test/Tier-Build 与 Tier-4 散文/骨架预览 |
+| `lib/core/types.js`、`lib/core/plan.js`、`lib/core/selection.js` | 通用消息与快照、方案能力和版本校验、按工具配对与轮次边界选区。由 `tsconfig.core.json` 检查 JSDoc 类型。 |
+| `lib/dsh-snapshot.js` | 将 DSH 事件和表面投影转换为通用快照，解析未结束轮次，按宿主能力开放历史读取。 |
 | `lib/cache-health.js`、`cache-policy.js`、`window.js`、`region.js`、`date-grounding.js` | 缓存健康校准、前缀复用、四级窗口锁定（含 `provider/*` 与 `missing-window`）、工具配对与日期锚定 |
 | `lib/source-provenance.js`、`instruction-source.js`、`reference-input.js` | 宿主通道分类、`<untrusted_reference>` / `<channel-provenance>` XML 隔离 |
 | `lib/memory-policy.js`、`source-refs.js`、`lib/audit.js`、`lib/audit/*.js`（6 层模块） | $O(1)$ 要求生命周期、源坐标映射、A1 确定性机器级红线审计与来源校验 |
@@ -119,4 +121,4 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 | `lib/transaction*.js`、`journal.js`、`state.js`、`session-backup.js`、`bili-conflict.js` | 事务提交、并发锁、会话完整备份与 `billion-context` 兼容迁移 |
 | `lib/failure-diagnostics.js`、`audit-reject.js`、`audit-fallback.js`、`reconstruct.js` | 脱敏诊断、`missing-window` / `sourceKind` 透出、受控瞬时 Pin 兜底与确定性行重建 |
 | `lib/settings-schema.js`、`summary-config.js`、`locale.js`、`lib/client/*.js`（含 `model-policies-editor.js`）→ `lib/client.js` | 设置元数据、热配置存储、双语文本、模型策略编辑区与对话进度卡 |
-| `test/` | 离线回归（148 套）与 DSH 宿主集成测试（12 套；旧散文正则测试已归档至 `test/archived-regex/`） |
+| `test/` | 离线回归（149 套）与 DSH 宿主集成测试（12 套；旧散文正则测试已归档至 `test/archived-regex/`） |

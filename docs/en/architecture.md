@@ -87,7 +87,7 @@ The [port contract suite](../../test/v090-m5-port-contracts.mjs) uses local doub
 
 ## Code navigation
 
-The `121` files matching `lib/**/*.js` comprise `120` ESM source modules and the generated `lib/client.js`. `scripts/check.mjs` enforces a **zero-cycle DAG** across all source modules, including the `10` in `lib/client/`. The three runtime bundles are `bundle-index.mjs`, `bundle-engine.mjs` and `client.js`.
+The `125` files matching `lib/**/*.js` comprise `124` ESM source modules and the generated `lib/client.js`. `scripts/check.mjs` enforces a **zero-cycle DAG** across all source modules, including the `10` in `lib/client/`. The three runtime bundles are `bundle-index.mjs`, `bundle-engine.mjs` and `client.js`.
 
 | Module | Responsibility |
 | --- | --- |
@@ -99,6 +99,8 @@ The `121` files matching `lib/**/*.js` comprise `120` ESM source modules and the
 | `lib/index-rpc.js` | Dispatch session controls and validate the affected route before saving settings |
 | `engine.js`, `lib/engine/*.js` (12 modules), `checkpoint-compile.js`, `idle-compaction.js` | Unified planning, v2/v1 checkpoint compilation, Stage-2 cutoffs, resumable recovery, parallel fold, migration, and commit |
 | `observation-mask.js`, `tool-preview.js` | Hysteretic Stage-1 tool-output archive folding, Tier-Test/Tier-Build, and Tier-4 salient prose / skeleton previews |
+| `lib/core/types.js`, `lib/core/plan.js`, `lib/core/selection.js` | Universal messages and snapshots, plan capability and version checks, and range selection across tool and turn boundaries. `tsconfig.core.json` checks the JSDoc types. |
+| `lib/dsh-snapshot.js` | Translates DSH events and projections into snapshots, resolves open turns, and gates history reads by host capability. |
 | `cache-health.js`, `cache-policy.js`, `window.js`, `region.js`, `date-grounding.js` | Cache calibration, prefix reuse, 4-tier window locking (`provider/*`, `missing-window`), balanced ranges, and date grounding |
 | `source-provenance.js`, `instruction-source.js`, `reference-input.js` | Channel provenance and `<untrusted_reference>` / `<channel-provenance>` XML boundaries |
 | `memory-policy.js`, `source-refs.js`, `audit.js`, `lib/audit/*.js` (6 layered modules) | $O(1)$ requirement lifecycle, source part coordinates, A1 deterministic machine-level auditing, and provenance checks |
@@ -114,4 +116,4 @@ The `121` files matching `lib/**/*.js` comprise `120` ESM source modules and the
 | `transaction*.js`, `journal.js`, `state.js`, `session-backup.js`, `bili-conflict.js` | Transactions, worker-safe locks, full backups, and `billion-context` migration |
 | `failure-diagnostics.js`, `audit-reject.js`, `audit-fallback.js`, `reconstruct.js` | Redacted diagnostics, `missing-window` / `sourceKind` surfacing, instant pinned fallback, and deterministic line repair |
 | `settings-schema.js`, `summary-config.js`, `locale.js`, `lib/client/*.js` (incl. `model-policies-editor.js`) → `lib/client.js` | Settings metadata, hot storage, localization, model-policy editor, and composer progress card |
-| `test/` | Offline regression suites (`148`; legacy prose regex specs archived in `test/archived-regex/`) and DSH host integration suites (`12`) |
+| `test/` | Offline regression suites (`149`; legacy prose regex specs archived in `test/archived-regex/`) and DSH host integration suites (`12`) |
