@@ -74,7 +74,7 @@ async function fixture({compression='none',seedDefaultTurn=true,cwd}={}){
 }
 
 await test('host-version-range-admits-rc1-rc2-rc3-and-03x-until-10',()=>{
-  for(const version of ['0.2.2-rc.1','0.2.2-rc.2','0.2.2-rc.3','0.2.2','0.2.3-rc.1','0.2.9','0.3.0-alpha.1','0.3.0-rc.1','0.3.0','0.9.9'])assert.equal(evaluatePluginCompatibility(pkg,{},version),undefined,version);
+  for(const version of ['0.2.2-rc.1','0.2.2-rc.2','0.2.2-rc.3','0.2.2','0.2.3-rc.1','0.2.9','0.3.0-alpha.1','0.3.0-rc.1','0.3.0-rc.5','0.3.0','0.4.0-alpha.1','0.4.0-rc.1','0.4.0-rc.2','0.4.0','0.9.9'])assert.equal(evaluatePluginCompatibility(pkg,{},version),undefined,version);
 });
 await test('host-version-range-refuses-old-and-10-major',()=>{
   for(const version of ['0.2.1-rc.5','0.2.2-alpha.3','0.2.2-rc.0','1.0.0-alpha.1','1.0.0'])assert.ok(evaluatePluginCompatibility(pkg,{},version),version);

@@ -14,7 +14,7 @@
 
 | 提示类型 | 处理方式 |
 | --- | --- |
-| 自动压力压缩失败或长工具链在空摘要后中断 | 自动压力压缩失败会**先拦下本次发送**并给出原因说明；想先继续对话，可运行 `/compact skip-once`，再重新发送消息，这条消息处理完之前不会触发自动压缩；硬预算与待续传仍会拦截。压缩分两轮时，即使第一轮已经腾出空间，第二轮遇到限流或断线也会拦下这条消息；已压好的部分会保留，按上面的方法重发即可。消息仍能放下时，Weave 可推迟可恢复问题并限制后续尝试。若持续失败，请检查摘要模型与额度；有未完成断点时使用 `/compact resume`，查状态用 `/compact status` / `/weave-status`，清窗口锁用 `/compact reset-window`，查帮助用 `/compact help` / `?`。若会话已熔断，排除原因后再执行 `/compact reset`。 |
+| 自动压力压缩失败或长工具链在空摘要后中断 | 自动压力压缩失败会**先拦下本次发送**并给出原因说明；想先继续对话，可运行 `/compact skip-once`，再重新发送消息，这条消息处理完之前不会触发自动压缩；仅事务未提交完需恢复（`RECOVERY_REQUIRED`）或超出硬预算时仍会拦截。压缩分两轮时，如果第一轮已经把上下文压到触发线以下，第二轮失败会自动警告放行并保留断点与已提交分片，且不会立刻自动重压（等再次涨过触发线或手动续传时再继续）。消息仍能放下时，Weave 可推迟可恢复问题并限制后续尝试。若持续失败，请检查摘要模型与额度；有未完成断点时使用 `/compact resume`，查状态用 `/compact status` / `/weave-status`，清窗口锁用 `/compact reset-window`，查帮助用 `/compact help` / `?`。若会话已熔断，排除原因后再执行 `/compact reset`。 |
 | 摘要超时或断流 | 检查模型供应商连接状态，或在设置页适当调高等待上限与重试次数；已提交的分片与断点会自动保留（报错对象暴露结构化字段 `partialCommit: true`、`committedChunks`、`compactionIds`、`remainingSeqsCount`、`retryable` 与 `causeCode`，无需解析报错文本），下一条消息、进度卡片“继续”或 `/compact resume` 会从断点续传 |
 | 压缩中途暂停、崩退或想放弃未完成断点 | 进行中可点进度卡片“暂停”或执行 `/compact cancel`（用户取消保持 `error.code === 'cancelled'`），已提交分片不会回滚（若已有分块提交，同样携带 `partialCommit: true`、`committedChunks`、`compactionIds`、`remainingSeqsCount` 与 `retryable: true`）；进程崩溃重开会话时插件会在加载前自动闭合残留锁并转为可续传断点。普通中断在下一条消息前自动续传，也可点“继续”或执行 `/compact resume`；若中断后摘要或压缩策略发生变化，自动前置续传会主动暂停（`CONTINUATION_PENDING_POLICY_CHANGED`）而不会静默丢弃已付费页面或重置调用预算，等待显式点击“继续”/执行 `/compact` 或 `/compact discard`；若因额度耗尽（`paused_budget`）或连续失败（`paused_failure`）暂停，不会阻塞正常对话，排查后可点“继续”/`/compact` 恢复，或点“放弃进度”/`/compact discard` 清除断点（完整备份不受影响） |
 | 摘要并发触发 429 限流、耗时偏慢或 `UNSUPPORTED_REASONING_EFFORT` | 默认并发 `summaryConcurrency: 2` 且推理力度为 `auto`（非 Anthropic 路由有思考时压到 `low`，Anthropic 同路由跟随主会话以复用缓存，主会话未开思考时不强行开启），遇 HTTP 429 时会自动将并发降至 1 并冷却重试；直接选择 `low` / `minimal` / `medium` / `high` / `xhigh` / `max` 时若模型不支持也会自动沿阶梯向下回退并省略。若仍被拒，请在 **设置 → 上下文压缩（Weave） → 摘要执行与保留保护** 中将 `summaryReasoningEffort` 设为 `none` 或该模型支持的档位 |
@@ -120,7 +120,7 @@
 
 **桌面端**
 
-- **从 npm 更新**：在“插件 → 添加插件”里填 `dsh-compaction-weave@0.9.0`，也可以在 `dsh-market` 里搜索安装。
+- **从 npm 更新**：在“插件 → 添加插件”里填 `dsh-compaction-weave@0.9.1`，也可以在 `dsh-market` 里搜索安装。
 - **用离线安装包**：从 [Releases](https://github.com/NightFrost42/dsh-compaction-weave/releases/latest) 下载 `.tgz`，先在“插件”页卸载旧版，再到“添加插件”里填安装包的完整路径。
 
 完成后重启 DSH，在插件详情页核对版本号。历史归档和设置存放在独立目录，卸载旧版不会删除。
@@ -134,8 +134,8 @@
 命令行 profile 停止后可通过 npm 覆盖升级，或指定本地 `.tgz` 路径卸载/升级：
 
 ```bash
-dsh plugin --profile web add dsh-compaction-weave@0.9.0
-dsh plugin --profile web add /absolute/path/dsh-compaction-weave-0.9.0.tgz
+dsh plugin --profile web add dsh-compaction-weave@0.9.1
+dsh plugin --profile web add /absolute/path/dsh-compaction-weave-0.9.1.tgz
 dsh plugin --profile web remove dsh-compaction-weave
 ```
 

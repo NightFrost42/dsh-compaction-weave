@@ -9,6 +9,7 @@ export const sourceEntries=[
   'test',
   'scripts/build-bundles.mjs',
   'scripts/check.mjs',
+  'scripts/core-candidates.json',
   'scripts/files.mjs',
   'scripts/release.mjs',
   'scripts/test.mjs',

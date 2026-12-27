@@ -4,7 +4,7 @@
 
 ## Environment
 
-Use Node.js 24.9+ and npm. The plugin declares DSH compatibility as `>=0.2.2-rc.1 <1.0.0-0` (`0.2.x–0.x`). Local integration tests run across 6 DSH host runtimes: `0.2.2-rc.5`, `0.2.3-alpha.4`, `0.3.0-alpha.1`, `0.3.0-rc.1`, `0.3.0-rc.2`, and `0.3.0-rc.4`. The plugin uses JavaScript ES modules (`473` release source files, `120` ESM source modules under `lib/` plus generated `lib/client.js`, zero external runtime dependencies), and builds self-contained single-file HMR entry bundles (`lib/bundle-index.mjs`, `lib/bundle-engine.mjs`, `lib/client.js`) via `scripts/build-bundles.mjs` to eliminate in-place Plugin Manager reload races.
+Use Node.js 24.9+ and npm. The plugin declares DSH compatibility as `>=0.2.2-rc.1 <1.0.0-0` (`0.2.x–0.x`). Local integration tests run across 7 DSH host runtimes: `0.2.2-rc.5`, `0.2.3-alpha.4`, `0.3.0-alpha.1`, `0.3.0-rc.1`, `0.3.0-rc.2`, `0.3.0-rc.4`, and `0.4.0-rc.1`. The plugin uses JavaScript ES modules (`477` release source files, `120` ESM source modules under `lib/` plus generated `lib/client.js`, zero external runtime dependencies), and builds self-contained single-file HMR entry bundles (`lib/bundle-index.mjs`, `lib/bundle-engine.mjs`, `lib/client.js`) via `scripts/build-bundles.mjs` to eliminate in-place Plugin Manager reload races.
 
 ```bash
 git clone https://github.com/NightFrost42/dsh-compaction-weave.git
@@ -102,7 +102,7 @@ Final dispositions from the `v0.7.0` observation pool through `v0.8.0` and `v0.8
 5. If publishing to npm manually from a local machine, publish the verified tarball (keep the leading `./` on npm 11+ so relative tarball paths are not parsed as GitHub `owner/repo` shorthand):
 
 ```bash
-npm publish ./dist/dsh-compaction-weave-0.9.0.tgz --tag latest --access public
+npm publish ./dist/dsh-compaction-weave-0.9.1.tgz --tag latest --access public
 ```
 
 Stable releases publish under the `latest` npm tag (prereleases honor `publishConfig.tag` such as `next` or `hotfix`).

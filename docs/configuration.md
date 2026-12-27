@@ -27,7 +27,7 @@
 | `history_search` | 搜索归档的正文和附件信息，可以一次查多个关键词，也可以按时间顺序返回 |
 | `history_read` | 按行号、关键词或分页读取归档原文和附件 |
 
-启用历史工具与主动压缩时，`history_list`、`history_read`、`history_search`、`context_compact` 四个工具定义合计 **2,696 字符 / 674 DSH tokens**（实际计费与硬上限仍以目标模型分词器为准，BPE 计数随分词器而异）。摘要预算采用启发式估算：`summaryCjkTokensPerChar` 默认 `0.75`，ASCII 约 `0.25` token/字符。当 `summarizationProvider`/`summarizationModel` 处于「跟随当前会话模型」状态时，设置页会展示轻量摘要模型推荐提示条：主对话使用高推理或无前缀缓存的中转路由时建议改选独立轻量模型降本提速，官方直连高缓存命中路由可保持跟随。
+启用历史工具与主动压缩时，`history_list`、`history_read`、`history_search`、`context_compact` 四个工具定义合计 **2,696 字符 / 674 DSH tokens**（实际计费与硬上限仍以目标模型分词器为准，BPE 计数随分词器而异）。摘要预算采用启发式估算：`summaryCjkTokensPerChar` 默认 `0.75`，ASCII 约 `0.25` token/字符。当 `summarizationProvider`/`summarizationModel` 处于「跟随当前会话模型」状态时，设置页会展示轻量摘要模型推荐提示条：主对话使用高推理或无前缀缓存的中转路由时可改选独立轻量模型降本提速（代价是摘要质量与细节保留可能略低于主模型，需结合总 token 与返工率权衡），官方直连高缓存命中路由可保持跟随。
 
 | 设置 | 配置字段 | 默认值 | 可设置范围 |
 | --- | --- | --- | --- |
@@ -88,8 +88,8 @@
   - 摘要为空、结构不完整、混入工具调用、没有变小、近期原话没有逐字保留，或归档失败时，仍然不会提交。
   - 旧选项 `auditBlockOnLoss`、`auditProvenanceBlock` 和 `auditExhaustionPolicy` 仍可填写，但不再影响能否提交。
 - **单次聚焦压缩、全量折叠、跳过与状态命令（`/compact <focus>`、`/compact --all`、`/compact -- <focus>`、`/compact skip-once`、`/compact reset-window`、`/compact status`、`/compact help`、`/compact reset`）**：
-  - `/compact <focus>`（如 `/compact 保留 API 鉴权细节和报错行号`）可在手动压缩时传入单次聚焦指令（自动去除控制字符并压缩空白，最长 500 字符），在不漏掉用户约束或虚构事实的前提下优先保留指定上下文；内置保留子命令包括 `migrate`、`backups`、`restore [backupId]`、`resume`、`cancel`、`discard`、`reset`、`skip-once`、`reset-window`、`status`、`help`（及 `?`/`-h`/`--help`），其余任意非空文本解析为聚焦指令。若聚焦内容恰好以保留关键字开头（如 `-- resume notes` 或 `-- status`），可使用 `/compact -- <focus>` 强制按聚焦指令解析。**`/compact --all`**（自 `0.8.1` 起）或 `/compact --all <focus>` 会在该次手动压缩中一次性跳过尾部保留，全量折叠全部可压历史；无参数的 `/compact` 则遵循统一手动留尾规则与断点续传行为。
-  - `/compact skip-once` 让你的下一条消息不触发自动压缩，直到这条消息处理完，中间助手多次调用工具也不会打断。再下一条消息恢复正常。有待续传断点或超出硬预算时仍会拦截；`/compact reset-window` 清除当前会话窗口锁并在下次请求重新探测；`/compact status`（与 `/weave-status` 同效）及 `/compact help` / `?` 均为零模型调用；`/compact resume` 统一接管当前会话未完成的压缩或迁移断点。
+  - `/compact <focus>`（如 `/compact 保留 API 鉴权细节和报错行号`）可在手动压缩时传入单次聚焦指令（自动去除控制字符并压缩空白，最长 500 字符），在不漏掉用户约束或虚构事实的前提下优先保留指定上下文；内置保留子命令包括 `migrate`、`backups`、`restore [backupId]`、`resume`、`cancel`、`discard`、`reset`、`skip-once`、`reset-window`、`status`、`help`（及 `?`/`-h`/`--help`），其余任意非空文本解析为聚焦指令。如果与内置子命令只差 1 个编辑距离（缺/多/替 1 字母或相邻 2 字母写反），或已知子命令后带了多余文字，插件会提示正确用法并给出可复制的 `/compact -- <原文>`，不再静默开始聚焦压缩。若聚焦内容恰好以保留关键字开头（如 `-- resume notes` 或 `-- status`），可使用 `/compact -- <focus>` 强制按聚焦指令解析。**`/compact --all`**（自 `0.8.1` 起）或 `/compact --all <focus>` 会在该次手动压缩中一次性跳过尾部保留，全量折叠全部可压历史；无参数的 `/compact` 则遵循统一手动留尾规则与断点续传行为。
+  - `/compact skip-once` 让你的下一条消息不触发自动压缩，直到这条消息处理完，中间助手多次调用工具也不会打断。再下一条消息恢复正常。普通待续传断点不再拦截，仅事务未提交完需恢复（`RECOVERY_REQUIRED`）或超出硬预算时仍会拦截；`/compact reset-window` 清除当前会话窗口锁并在下次请求重新探测；`/compact status`（与 `/weave-status` 同效）及 `/compact help` / `?` 均为零模型调用；`/compact resume` 统一接管当前会话未完成的压缩或迁移断点。
   - `/compact --all` 可以折叠最后一条已完成的助手回复。待答的用户消息和未完成的工具调用仍保留。若回执说明本次只完成了旧断点，需再次执行命令才能处理新消息。
   - **长任务与自动压缩**　在消息预算内，如果普通自动压缩尚未提交任何分段，且只遇到可延期的摘要问题（如空摘要），Weave 会保留原文并允许下一步继续，包括 `/goal` 生成的回合。相同选区先冷却。选区随对话增长时，同一代历史、摘要路由和预算下的延期重试受 `failureThreshold` 限制。一次压缩仍可能包含多次模型调用。真正超出预算、上游额度不足和已有的熔断状态仍须处理。
   - **续传与备份**　`/compact resume` 如提示剩余消息数，说明只提交了部分历史。再次执行可从断点继续。用 `/compact backups` 核对当前会话的还原能力。宿主将会话导入 SQLite 后，磁盘上保留的旧 JSONL 备份无法原地覆盖该会话，重启也不会使旧备份自动生效。
@@ -233,8 +233,8 @@ Weave 按缓存友好与零额外计费优先的顺序分层缩减上下文：
 
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |
-| `preserveRecentMessages` | `4` | 近期用户原话锚点（v2 第 4 节）保留条数上限；默认配合 `6144 B` 总上限与 `2304 B` 单条上限（显式覆盖或 `archiveEnabled: false` 时放宽） |
-| `preserveRecentUserTokens` | `960` | 近期用户原话锚点（v2 第 4 节）估算 token 预算 |
+| `preserveRecentMessages` | `4` | 近期用户原话锚点（v2 第 4 节）保留条数上限。触发阈值 `<= 96,000` token 时保持 `4` 条 / `6144 B` 总上限 / `2304 B` 单条上限；大于 `96,000` 且未手动覆盖时，平滑放大到最高 `10` 条（配合字节上限 `×6`），并先锁最近 2 条短消息再按“短+含数字 > 短 > 中长+含数字 > 中长”优先选取（显式覆盖或 `archiveEnabled: false` 时按对应规则处理） |
+| `preserveRecentUserTokens` | `960` | 近期用户原话锚点（v2 第 4 节）估算 token 预算；触发阈值 `> 96,000` 且未手动覆盖时按 `min(3200, floor(T * 0.01))` 放大（单条上限同步由 `384` 提至 `768` token，放大部分受压缩区 25% / 检查点 45% 封顶） |
 | `summaryInputRatio` | `0.85` | 摘要输入相对模型可用窗口的 Token 预算比例 |
 | `summaryInputMaxBytes` | `2097152` | 完整摘要请求的独立 UTF-8 字节硬上限（2 MiB） |
 | `summaryCjkTokensPerChar` | `0.75` | 摘要与上下文规划对 CJK/韩文/假名的启发式每字 token 估算权重（`0.5–1.5`，支持在设置页热生效；插件采用轻量化启发式估算，ASCII ≈ `0.25` tok/char、不含外部 BPE 运行表，实际计费仍以模型分词器为准；需兼容较碎分词器时可调至 `1.0`） |

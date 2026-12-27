@@ -5,8 +5,8 @@
 ## 环境
 
 - Node.js 24.9+ 与 npm。
-- 插件兼容声明为 DSH `>=0.2.2-rc.1 <1.0.0-0`（覆盖 `0.2.x–0.x`）；本地宿主集成测试覆盖 6 套 DSH 运行时：`0.2.2-rc.5`、`0.2.3-alpha.4`、`0.3.0-alpha.1`、`0.3.0-rc.1`、`0.3.0-rc.2` 与 `0.3.0-rc.4`。
-- 源码使用 JavaScript ES modules（`473` 个发布源文件，`lib/` 下 `120` 个 ESM 源模块加生成物 `lib/client.js`，零外部运行依赖），并提供基于 `scripts/build-bundles.mjs` 构建的**单文件自包含运行入口**（`lib/bundle-index.mjs`、`lib/bundle-engine.mjs`、`lib/client.js`）消除 DSH 插件管理器原地 HMR 升级冲突。
+- 插件兼容声明为 DSH `>=0.2.2-rc.1 <1.0.0-0`（覆盖 `0.2.x–0.x`）；本地宿主集成测试覆盖 7 套 DSH 运行时：`0.2.2-rc.5`、`0.2.3-alpha.4`、`0.3.0-alpha.1`、`0.3.0-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.4` 与 `0.4.0-rc.1`。
+- 源码使用 JavaScript ES modules（`477` 个发布源文件，`lib/` 下 `120` 个 ESM 源模块加生成物 `lib/client.js`，零外部运行依赖），并提供基于 `scripts/build-bundles.mjs` 构建的**单文件自包含运行入口**（`lib/bundle-index.mjs`、`lib/bundle-engine.mjs`、`lib/client.js`）消除 DSH 插件管理器原地 HMR 升级冲突。
 
 ## 常用命令
 
@@ -103,7 +103,7 @@ GitHub Actions 在 Windows 与 Linux 上使用 Node.js 24 运行离线测试、�
 5. 如需本机手动发布到 npm，发布已验证的 tarball（npm 11+ 对本地相对路径要求保留 `./` 前缀，否则会被误解析为 GitHub `owner/repo` 简写）：
 
 ```bash
-npm publish ./dist/dsh-compaction-weave-0.9.0.tgz --tag latest --access public
+npm publish ./dist/dsh-compaction-weave-0.9.1.tgz --tag latest --access public
 ```
 
 正式版默认发布标签为 `latest`（如需发布预览候选版，则改用预发布版本号并将 `publishConfig.tag` 设为 `next` 或 `hotfix` 等自定义通道）。

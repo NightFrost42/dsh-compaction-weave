@@ -857,11 +857,11 @@ await test('group3-validated-reuse-key-binds-pinnedRules-format-sourceIdentity-a
 // ── Group 4: session-memory 3-version fingerprint & unconditional redline helpers ──
 
 await test('group4-session-memory-three-version-fingerprint-and-hard-conflict-classifier', () => {
-  assert.equal(CHECKPOINT_TEMPLATE_VERSION, 2);
+  assert.equal(CHECKPOINT_TEMPLATE_VERSION, 3);
   assert.equal(AUDIT_KERNEL_VERSION, 2);
   assert.equal(LIFECYCLE_RULES_VERSION, 2);
   assert.deepEqual(getCheckpointVersionIdentity(), {
-    checkpointTemplateVersion: 2,
+    checkpointTemplateVersion: 3,
     auditKernelVersion: 2,
     lifecycleRulesVersion: 2,
   });

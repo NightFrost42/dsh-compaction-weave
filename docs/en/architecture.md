@@ -114,4 +114,4 @@ The `121` files matching `lib/**/*.js` comprise `120` ESM source modules and the
 | `transaction*.js`, `journal.js`, `state.js`, `session-backup.js`, `bili-conflict.js` | Transactions, worker-safe locks, full backups, and `billion-context` migration |
 | `failure-diagnostics.js`, `audit-reject.js`, `audit-fallback.js`, `reconstruct.js` | Redacted diagnostics, `missing-window` / `sourceKind` surfacing, instant pinned fallback, and deterministic line repair |
 | `settings-schema.js`, `summary-config.js`, `locale.js`, `lib/client/*.js` (incl. `model-policies-editor.js`) → `lib/client.js` | Settings metadata, hot storage, localization, model-policy editor, and composer progress card |
-| `test/` | Offline regression suites (`146`; legacy prose regex specs archived in `test/archived-regex/`) and DSH host integration suites (`11`) |
+| `test/` | Offline regression suites (`148`; legacy prose regex specs archived in `test/archived-regex/`) and DSH host integration suites (`12`) |

@@ -656,7 +656,7 @@ await test('C1-parseCompactSubcommand-handles-reset-vs-focus-cleanly', () => {
   assert.deepEqual(parseCompactSubcommand('RESET'), { kind: 'reset' });
   assert.deepEqual(parseCompactSubcommand({ rawInput: '/compact reset' }), { kind: 'reset' });
   assert.deepEqual(parseCompactSubcommand({ rawInput: '  /compact   reset  ' }), { kind: 'reset' });
-  assert.deepEqual(parseCompactSubcommand('reset auth'), { kind: 'focus', focusInstruction: 'reset auth' });
+  assert.deepEqual(parseCompactSubcommand('reset auth'), { kind: 'usage-error', subcommand: 'reset', rawArgs: 'reset auth' });
   assert.deepEqual(parseCompactSubcommand('-- reset'), { kind: 'focus', focusInstruction: 'reset' });
   assert.deepEqual(parseCompactSubcommand({ rawInput: '/compact -- reset notes' }), {
     kind: 'focus',

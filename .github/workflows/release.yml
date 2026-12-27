@@ -49,7 +49,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        dsh: ['0.2.2-rc.1', '0.2.2-rc.3', '0.3.0-rc.4']
+        dsh: ['0.2.2-rc.1', '0.2.2-rc.3', '0.3.0-rc.4', '0.4.0-rc.1']
         include:
           - dsh: '0.3.0-rc.4'
             extra_packages: >-
@@ -61,6 +61,16 @@ jobs:
               @deepseek-ai/dsh-agent-instructions@0.3.0-rc.4
               @deepseek-ai/dsh-tool-registry-native@0.3.0-rc.4
               @deepseek-ai/dsh-attachment@0.3.0-rc.4
+          - dsh: '0.4.0-rc.1'
+            extra_packages: >-
+              @deepseek-ai/dsh-session-store@0.4.0-rc.1
+              @deepseek-ai/dsh-session-data@0.4.0-rc.1
+              @deepseek-ai/dsh-session-data-persisted@0.4.0-rc.1
+              @deepseek-ai/dsh-session-persistence-sqlite@0.4.0-rc.1
+              @deepseek-ai/dsh-session-checkpoint-policy@0.4.0-rc.1
+              @deepseek-ai/dsh-agent-instructions@0.4.0-rc.1
+              @deepseek-ai/dsh-tool-registry-native@0.4.0-rc.1
+              @deepseek-ai/dsh-attachment@0.4.0-rc.1
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -182,6 +192,32 @@ jobs:
           VERSION="${{ steps.meta.outputs.version }}"
           NAME="${{ steps.meta.outputs.name }}"
           IS_PRERELEASE="${{ steps.meta.outputs.is_prerelease }}"
+          NOTES_FILE="$RUNNER_TEMP/release-notes-${VERSION}.md"
+          HAS_NOTES="false"
+          if node --input-type=module - "$VERSION" "$NOTES_FILE" <<'EOF'
+          import fs from 'node:fs';
+
+          const [version, outFile] = process.argv.slice(2);
+          const changelog = fs.readFileSync('CHANGELOG.md', 'utf8');
+          const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const headingRe = new RegExp(`^## \\[${escaped}\\](?:[ \\t]+-[ \\t]+[^\\r\\n]*)?$`, 'm');
+          const match = headingRe.exec(changelog);
+          if (!match) {
+            console.error(`::warning::No CHANGELOG.md section found for version ${version}; falling back to generated release notes.`);
+            process.exit(1);
+          }
+          const rest = changelog.slice(match.index + match[0].length);
+          const nextHeading = /^## \[/m.exec(rest);
+          const body = (nextHeading ? rest.slice(0, nextHeading.index) : rest).trim();
+          if (!body) {
+            console.error(`::warning::Empty CHANGELOG.md section for version ${version}; falling back to generated release notes.`);
+            process.exit(1);
+          }
+          fs.writeFileSync(outFile, `${body}\n`, 'utf8');
+          EOF
+          then
+            HAS_NOTES="true"
+          fi
           ASSETS=(
             "dist/${NAME}.tgz"
             "dist/${NAME}-${VERSION}.tgz"
@@ -191,16 +227,24 @@ jobs:
           )
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            EDIT_ARGS=()
+            if [ "$HAS_NOTES" = "true" ]; then
+              EDIT_ARGS+=(--notes-file "$NOTES_FILE")
+            fi
             if [ "$IS_PRERELEASE" = "true" ]; then
-              gh release edit "$TAG" --prerelease
+              gh release edit "$TAG" --prerelease "${EDIT_ARGS[@]}"
             else
-              gh release edit "$TAG" --prerelease=false --latest
+              gh release edit "$TAG" --prerelease=false --latest "${EDIT_ARGS[@]}"
             fi
           else
+            NOTES_ARGS=(--generate-notes)
+            if [ "$HAS_NOTES" = "true" ]; then
+              NOTES_ARGS=(--notes-file "$NOTES_FILE")
+            fi
             if [ "$IS_PRERELEASE" = "true" ]; then
-              gh release create "$TAG" "${ASSETS[@]}" --verify-tag --title "DSH Compaction Weave $TAG" --generate-notes --prerelease
+              gh release create "$TAG" "${ASSETS[@]}" --verify-tag --title "DSH Compaction Weave $TAG" "${NOTES_ARGS[@]}" --prerelease
             else
-              gh release create "$TAG" "${ASSETS[@]}" --verify-tag --title "DSH Compaction Weave $TAG" --generate-notes --latest
+              gh release create "$TAG" "${ASSETS[@]}" --verify-tag --title "DSH Compaction Weave $TAG" "${NOTES_ARGS[@]}" --latest
             fi
           fi
 

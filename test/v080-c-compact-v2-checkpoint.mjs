@@ -304,9 +304,9 @@ await test('goal-rounds-deferred-pressure-does-not-persist-a-false-breaker-or-re
 // ── Group 1: v2 defaults, EN/ZH strict 4-section writes & Section 4 caps ─────
 
 await test('group1-v2-contracts-and-en-zh-compact-section4-quotas', async () => {
-  assert.equal(CHECKPOINT_TEMPLATE_VERSION, 2);
+  assert.equal(CHECKPOINT_TEMPLATE_VERSION, 3);
   assert.deepEqual(getCheckpointVersionIdentity(), {
-    checkpointTemplateVersion: 2,
+    checkpointTemplateVersion: 3,
     auditKernelVersion: 2,
     lifecycleRulesVersion: 2,
   });
@@ -328,7 +328,9 @@ await test('group1-v2-contracts-and-en-zh-compact-section4-quotas', async () => 
   assert.ok(zhInstr.includes('不要用生成额度抄写原话'));
 
   for (const lang of ['en', 'zh']) {
+    // Baseline window (128K -> threshold 86808 <= 96K) verifies baseline Section 4 quotas
     const h = await createHarness({
+      windowTokens: 128000,
       streamHandler: () =>
         makeV2Summary(
           {
@@ -639,8 +641,13 @@ await test('group5-empty-annex-omission-minimal-locator-and-explicit-overrides',
   const minimalArchive = renderArchivePointer({ compactionId: 'cmp-1', startSeq: 1, endSeq: 8, minimal: true });
   assert.equal(minimalArchive, 'History archive: cmp-1 (seq 1-8).', 'minimal archive locator omits verbose boilerplate');
 
+  const spec80k = { thresholdTokens: 80000 };
+  assert.equal(resolveEffectivePreserveUserTokens({ policy: DEFAULT_CONFIG, spec: spec80k }), 960);
   const spec200k = resolveCompactSpec(DEFAULT_CONFIG, 200000, 8192);
-  assert.equal(resolveEffectivePreserveUserTokens({ policy: DEFAULT_CONFIG, spec: spec200k }), 960);
+  assert.equal(
+    resolveEffectivePreserveUserTokens({ policy: DEFAULT_CONFIG, spec: spec200k }),
+    Math.min(3200, Math.floor(spec200k.thresholdTokens * 0.01)),
+  );
   const explicit = resolveConfig({ preserveRecentMessages: 10, preserveRecentUserTokens: 8192 }).config;
   assert.equal(explicit.preserveRecentMessages, 10);
   assert.equal(resolveEffectivePreserveUserTokens({ policy: explicit, spec: spec200k }), 8192);

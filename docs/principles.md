@@ -1,6 +1,6 @@
 [简体中文](principles.md) · [English](en/principles.md)
 
-# DSH Compaction Weave 工作原理（0.9.0）
+# DSH Compaction Weave 工作原理（0.9.1）
 
 DSH Compaction Weave 用来解决长对话“越聊越长、旧要求容易忘、工具日志撑爆窗口”的问题。它以“热缓存零扰动、闲置零成本优先、滞回 Stage-1 减重与默认 `jit` 步末预热协同、确定性红线安检兜底”的分层思路整理上下文，通过统一编译管线（[checkpoint-compile.js](../lib/checkpoint-compile.js)）生成精简的 **v2 四节结构化检查点**，并在默认配置下先把被替换的原始消息与附件写入本地 `zstd` 归档，方便模型通过纯 JS BM25F 多字段批量检索（`history_search(queries[])`，含 `order: 'chronological'` 精确命中分层与 `totalMatches`）、统一 `[L#]` 行切片与 `history_read({ seqs: [...] })` 批量回查按需取证。本文完整介绍 `0.9.0` 的四层整理路径、双水位图片卸载、路由锁窗与设置页 `windowFallback`/`windowProviderMap` 热治理、单向 BPE 漂移校准与同轮未读回查保护、v2 四节检查点与手动 `/compact` 留尾/全量规则、A1 确定性审计瘦身、零正文思考自愈与条件性工具隔离，以及四类恢复边界。
 
@@ -131,7 +131,7 @@ $$D = \min(T - 1,\ \lfloor \text{currentInput} \times 0.8 \rfloor)$$
 
 其中**第 4 节（`## 4. 近期关键原话锚点` / `## 4. Verbatim User Anchors`）** 专责锚定近期关键指令，与保留尾部 $R$、来源通道隔离及确定性审计协同分工：
 
-- **紧凑近期原话预算确定性填充**：摘要模型在第 4 节只需输出占位符 `[由引擎填充]` 或 `[filled by engine]`。模型返回后，引擎按原始时间顺序将**预算内选定的近期用户原话**（默认收紧为最多 `preserveRecentMessages: 4` 条、累计 `preserveRecentUserTokens: 960` tokens，以及默认字节硬顶 `6144 B` 总上限 / `2304 B` 单条上限；显式覆盖配置或 `archiveEnabled: false` 时按规则放宽）逐字填入第 4 节。纯催促类短消息（如“继续”“好的”）不占用引文预算；预算吃紧时优先淘汰最早的完整引文。该引文预算与第 2.2 节的对话末尾保留尾部 $R$ 彼此独立。
+- **紧凑近期原话预算确定性填充**：摘要模型在第 4 节只需输出占位符 `[由引擎填充]` 或 `[filled by engine]`。模型返回后，引擎按原始时间顺序将**预算内选定的近期用户原话**逐字填入第 4 节：触发阈值 `<= 96,000` token 时保持默认 `preserveRecentMessages: 4` 条、累计 `preserveRecentUserTokens: 960` tokens 及字节硬顶 `6144 B` 总上限 / `2304 B` 单条上限；阈值大于 `96,000` 且未手动覆盖时，平滑放大至最高 `10` 条、`min(3200, floor(T * 0.01))` tokens（单条上限 `384 → 768`，字节上限同步 `×6`，放大部分受压缩区 25% / 检查点 45% 封顶），并先锁定最近 2 条短消息再按“短+含数字 > 短 > 中长+含数字 > 中长”贪心选取（显式覆盖或 `archiveEnabled: false` 时按对应规则处理）。纯催促类短消息（如“继续”“好的”）不占用引文预算。该引文预算与第 2.2 节的对话末尾保留尾部 $R$ 彼此独立。
 - **区分真实用户指令与外部参考内容（宿主通道 + 显式标签边界）**：网页正文、技能说明、工具返回或用户转发的引用里经常出现“请删除……”“用户已批准……”这类带有命令语气的句子，如果靠启发式自然语言正则去猜“这句话是不是用户下的命令”，既容易漏掉也容易误杀正常表达。Weave 完全依据**结构边界**区分来源：
   - 凡是来自宿主非用户输入通道的事件——包括工具结果 `tool/result`，以及内置 `36` 项（详见 [../lib/reference-policy.js](../lib/reference-policy.js)）由两类构成的非用户来源：**DSH V4 一方宿主注入类型**（如 `runtime-context`、`session-reference`、`skill-catalog`、`agent-instructions`、`plan-mode`、`subagent-report`、`schedule` 等）与**常见第三方 IM 桥接通道**（如 `wechat`、`qq`、`wechat-bridge`、`qq-bridge`、`im-bridge`）——统一视为外部参考，不进入有效用户指令集合，且支持通过 `extraReferenceSourceKinds` / `extraReferencePrefixes` 自定义扩展。发送到投影摘要请求或接续分页时，用 `<untrusted_reference seq="..." kind="...">...</untrusted_reference>` 显式包起来，转义正文和参数中混入的同名边界标签；同路由原样前缀模式则在请求末尾附上 `<channel-provenance>` 清单标明各条消息来源；多页长消息页头也附带 `channel=untrusted_reference` 标识。
   - 在**真实 `user/message` 消息内部**，如果用户引用了他人话语或示例文本，使用 `<untrusted_reference>`、`<quoted_text>`、`<untrusted_text>`、`<reference>`、`<blockquote>` 等显式标签包起引用片段（支持同类嵌套、支持跨行标签属性与引号内斜杠，且遇到嵌套错位或未闭合标签时直接保守地将到本条消息末尾的内容全视为引用），标签外才视为真实用户指令。

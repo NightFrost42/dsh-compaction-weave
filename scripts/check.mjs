@@ -299,6 +299,26 @@ for (const cycle of findCircularSccs(esmGraph)) {
   errors.push(`circular ESM dependency: ${cycle.join(' -> ')}`);
 }
 
+const coreAllowlistPath = path.join(projectRoot, 'scripts/core-candidates.json');
+const coreAllowlist = JSON.parse(fs.readFileSync(coreAllowlistPath, 'utf8'));
+assert.equal(coreAllowlist.version, 1, 'scripts/core-candidates.json version must be 1');
+assert.ok(Array.isArray(coreAllowlist.modules) && coreAllowlist.modules.length > 0, 'scripts/core-candidates.json must list modules');
+assert.equal(new Set(coreAllowlist.modules).size, coreAllowlist.modules.length, 'scripts/core-candidates.json must not contain duplicates');
+const CORE_HOST_IMPORT_RE = /from\s+['"]@deepseek-ai\/dsh-|import\s*\(\s*['"]@deepseek-ai\/dsh-|require\s*\(\s*['"]@deepseek-ai\/dsh-/;
+const CORE_PLATFORM_TOKEN_RE = /\b(?:@deepseek-ai\/dsh-|dsh-compaction|dsh|cordis|dsh\.bundle|DSH_HOME|__dsh|preset-chat)\b|['"](?:user\/message|assistant\/message|system\/message|tool\/result|compaction\/summary|compact\/checkpoint|compaction\/start|compaction\/end|agent\/pre-step|agent\/post-step|agent\/request-error|agent\/request-finish|agent\/status|session\/event|turn\/start|image\/offload|command\/execute|session\/flush)['"]|\bctx\??\.(?:sessions|llm)\b/i;
+for (const relative of coreAllowlist.modules) {
+  if (!libJsSet.has(relative)) {
+    errors.push(`core-candidates allowlist: missing module ${relative}`);
+    continue;
+  }
+  const raw = fs.readFileSync(path.join(projectRoot, relative), 'utf8');
+  const code = raw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+  const impHit = CORE_HOST_IMPORT_RE.exec(code);
+  if (impHit) errors.push(`core-candidates allowlist: ${relative} gained host import (${impHit[0]})`);
+  const platHit = CORE_PLATFORM_TOKEN_RE.exec(code);
+  if (platHit) errors.push(`core-candidates allowlist: ${relative} gained platform coupling (${platHit[0]})`);
+}
+
 const liveSourceSha256 = computeBundleSourceSha256(projectRoot);
 for (const { entry, outfile } of BUNDLE_TARGETS) {
   const absOut = path.join(projectRoot, outfile);
@@ -332,4 +352,4 @@ try {
 }
 
 if(errors.length)throw new Error(errors.join('\n'));
-console.log(`Checked ${files.length} release source files; package ${pkg.version}, syntax, links, content, ${BUNDLE_TARGETS.length} single-file bundles, and 0-cycle ESM DAG (${esmGraph.size} modules) checks passed.`);
+console.log(`Checked ${files.length} release source files; package ${pkg.version}, syntax, links, content, ${BUNDLE_TARGETS.length} single-file bundles, 0-cycle ESM DAG (${esmGraph.size} modules), and core-candidates allowlist (${coreAllowlist.modules.length} modules) checks passed.`);

@@ -1462,17 +1462,15 @@ await test('p2-2-skip-once-mid-turn-hard-walls-and-exception-clears-lease', asyn
     engine._recoveryBlocked.delete(session.id);
     engine.sessionState.update(session.id, (cur) => { const next = { ...cur }; delete next.lastFailureCode; return next; });
 
-    // 2. Mid-turn pending continuation clears lease and blocks next()
+    // 2. Mid-turn ordinary continuationPending is allowed by skip-once below hard budget (v0.9.1 Wave 1)
     await engine.armSkipCompactionOnce(session);
     await preStepHandler({ agent, turn: 2, step: 0, signal: sig }, async () => {});
     _v090FreezeCont(engine.sessionState, session, [1, 2]);
-    await assert.rejects(
-      () => preStepHandler({ agent, turn: 2, step: 1, signal: sig }, async () => { nextCalled = true; }),
-      (err) => (err?.code ?? err?.cause?.code) === 'RESUMABLE_COMPACTION_PENDING' || /compaction checkpoint is pending/i.test(err?.message ?? ''),
-    );
-    assert.equal(nextCalled, false);
-    assert.equal(engine._resolveSkipLease(session), null);
+    let contNextCalled = false;
+    await preStepHandler({ agent, turn: 2, step: 1, signal: sig }, async () => { contNextCalled = true; });
+    assert.equal(contNextCalled, true);
     _v090ClearPendingCont(engine.sessionState, session);
+    engine.clearSkipCompactionOnce(session);
 
     // 3. Mid-turn hard overflow with config.auto=false clears lease and blocks next()
     await engine.armSkipCompactionOnce(session);
@@ -1658,7 +1656,7 @@ await test('p2-b-bypass-cache-mid-await-hard-state-and-concurrent-inflight-budge
     const agent = { session, options: { provider: 'p', model: 'm' } };
     const sig = new AbortController().signal;
 
-    // 1. Durable continuationPending written during _measure() await must bypass step read cache and block next()
+    // 1. Durable RECOVERY_REQUIRED written during _measure() await must bypass step read cache and block next()
     await engine.armSkipCompactionOnce(session);
     engine._measure = async () => ({ nodes: [], totalTokens });
     await preStepHandler({ agent, turn: 1, step: 0, signal: sig }, async () => {});
@@ -1676,16 +1674,16 @@ await test('p2-b-bypass-cache-mid-await-hard-state-and-concurrent-inflight-budge
     let nextCalled = false;
     const stepPromise = preStepHandler({ agent, turn: 1, step: 1, signal: sig }, async () => { nextCalled = true; });
     await measureEntered;
-    // Write durable pending continuation OUTSIDE preStepHandler's AsyncLocalStorage step cache
-    _v090FreezeCont(engine.sessionState, session, [1, 2]);
+    // Write durable RECOVERY_REQUIRED OUTSIDE preStepHandler's AsyncLocalStorage step cache
+    engine.sessionState.update(session.id, (cur) => ({ ...cur, lastFailureCode: 'RECOVERY_REQUIRED' }));
     releaseMeasure();
     await assert.rejects(
       () => stepPromise,
-      (err) => (err?.code ?? err?.cause?.code) === 'RESUMABLE_COMPACTION_PENDING' || /compaction checkpoint is pending/i.test(err?.message ?? ''),
+      (err) => (err?.code ?? err?.cause?.code) === 'RECOVERY_REQUIRED' || /recovery/i.test(err?.message ?? ''),
     );
     assert.equal(nextCalled, false);
     assert.equal(engine._resolveSkipLease(session), null);
-    _v090ClearPendingCont(engine.sessionState, session);
+    engine.sessionState.update(session.id, (cur) => { const next = { ...cur }; delete next.lastFailureCode; return next; });
 
     // 2. Concurrent overlapping pre-step with auto=false & active.inFlight=true still enforces hard budget
     const { session: sess2 } = _v090MakeMemorySession([{ role: 'system', text: 'System.' }, { role: 'user', text: 'Task.' }, { role: 'assistant', text: 'Work.' }]);

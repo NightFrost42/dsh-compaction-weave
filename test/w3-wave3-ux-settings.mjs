@@ -174,9 +174,11 @@ await test('W3-2: skip-once consumes once, skips soft pressure, refuses RECOVERY
     await assert.rejects(() => engine.armSkipCompactionOnce(session), { code: 'RECOVERY_REQUIRED' });
     if (engine.journal) engine.journal.pending = prevJournalPending;
 
-    // Pending continuation checkpoint is refused immediately.
+    // Ordinary continuationPending no longer blocks armSkipCompactionOnce below hard budget (v0.9.1 Wave 1).
     freezeContinuation(engine.sessionState, session, [0, 1], 4096);
-    await assert.rejects(() => engine.armSkipCompactionOnce(session), { code: 'RESUMABLE_COMPACTION_PENDING' });
+    await engine.armSkipCompactionOnce(session);
+    assert.equal(engine.isSkipCompactionOnceArmed(session), true);
+    engine.clearSkipCompactionOnce(session);
     engine.sessionState.update(session.id, (s) => { const n = { ...s }; delete n.continuationPending; return n; });
 
     // Concurrent twin pre-step calls cannot share a single skip token.
@@ -430,7 +432,7 @@ await test('W3-5: subcommands, error copy, discard backup check, and persisted a
   assert.deepEqual(parseCompactSubcommand('reset-window'), { kind: 'reset-window' });
   // Preserved focus parses
   assert.deepEqual(parseCompactSubcommand('memory'), { kind: 'focus', focusInstruction: 'memory' });
-  assert.deepEqual(parseCompactSubcommand('resume details'), { kind: 'focus', focusInstruction: 'resume details' });
+  assert.deepEqual(parseCompactSubcommand('resume details'), { kind: 'usage-error', subcommand: 'resume', rawArgs: 'resume details' });
   assert.deepEqual(parseCompactSubcommand('-- help'), { kind: 'focus', focusInstruction: 'help' });
   assert.deepEqual(parseCompactSubcommand('weave-status'), { kind: 'focus', focusInstruction: 'weave-status' });
 

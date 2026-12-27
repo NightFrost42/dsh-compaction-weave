@@ -526,9 +526,10 @@ await test('session-memory-exact-reuse-zero-llm-with-validation-archive-disk-liv
 
         // Inject a structurally valid memory with an ungrounded permission claim -> provenance audit MUST reject & degrade to live LLM!
         const degradeStore = new SessionMemoryStore(join(fDegrade.root, 'session-memory'));
+        const degradeSpec = await fDegrade.engine._resolveSpec(fDegrade.agent);
         degradeStore.saveMemory(fDegrade.session.id, {
           sourceHash: computeSessionMemorySourceHash(fDegrade.session, targetSeqs),
-          policyFingerprint: computeSessionMemoryPolicyFingerprint(fDegrade.engine.config),
+          policyFingerprint: computeSessionMemoryPolicyFingerprint(fDegrade.engine.config, { spec: degradeSpec }),
           coveredSeqs: targetSeqs,
           coveredThroughSeq: targetSeqs.at(-1),
           range: { start: targetSeqs[0], end: targetSeqs.at(-1) },

@@ -249,13 +249,18 @@ await test('r1-adaptive-preserve-recent-user-tokens-and-single-giant-paste-evict
   assert.equal(defaultPolicy[EXPLICIT_CONFIG_KEYS].has('preserveRecentUserTokens'), false);
 
   const spec200k = resolveCompactSpec(defaultPolicy, 200000, 8192);
+  const spec96k = { thresholdTokens: 96000, retainTokens: 15360 };
   const spec28k = { thresholdTokens: 28000, retainTokens: 5600 };
   const spec22k = { thresholdTokens: 22000, retainTokens: 4400 };
   const spec16k = { thresholdTokens: 16000, retainTokens: 3200 };
   const spec12k = { thresholdTokens: 12000, retainTokens: 2400 };
   const spec8k = { thresholdTokens: 8000, retainTokens: 1600 };
 
-  assert.equal(resolveEffectivePreserveUserTokens({ policy: defaultPolicy, spec: spec200k }), 960);
+  assert.equal(
+    resolveEffectivePreserveUserTokens({ policy: defaultPolicy, spec: spec200k }),
+    Math.min(3200, Math.floor(spec200k.thresholdTokens * 0.01)),
+  );
+  assert.equal(resolveEffectivePreserveUserTokens({ policy: defaultPolicy, spec: spec96k }), 960);
   assert.equal(resolveEffectivePreserveUserTokens({ policy: defaultPolicy, spec: spec28k }), 960);
   assert.equal(resolveEffectivePreserveUserTokens({ policy: defaultPolicy, spec: spec22k }), 960);
   assert.equal(resolveEffectivePreserveUserTokens({ policy: defaultPolicy, spec: spec16k }), 800);

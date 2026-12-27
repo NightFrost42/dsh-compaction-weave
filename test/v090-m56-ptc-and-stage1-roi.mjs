@@ -2,6 +2,7 @@
 // The offline harness runs the production planner, archive, and checkpoint commit.
 // DSH_TEST_NODE_MODULES additionally exercises the host registry and native log.
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtempDisposable, readFile, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -104,15 +105,36 @@ const hostPackage = name => join(modules, '@deepseek-ai', name);
 const loadHost = name => import(pathToFileURL(join(hostPackage(name), 'lib/index.js')));
 const hostVersion = host ? JSON.parse(await readFile(join(hostPackage('dsh-tools'), 'package.json'))).version : null;
 
+function isAtLeast030Rc4(version) {
+  if (typeof version !== 'string') return false;
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:-(alpha|beta|rc)\.(\d+))?/.exec(version.trim());
+  if (!m) return false;
+  const [, majS, minS, patS, preTag, preNumS] = m;
+  const maj = Number(majS);
+  const min = Number(minS);
+  const pat = Number(patS);
+  if (maj !== 0) return maj > 0;
+  if (min !== 3) return min > 3;
+  if (pat !== 0) return pat > 0;
+  if (!preTag) return true;
+  if (preTag !== 'rc') return false;
+  return Number(preNumS) >= 4;
+}
+
 if (host) await test('DSH ' + hostVersion + ' ToolsService registration and assertObjectJsonSchema x3', async () => {
   const { Context } = await loadHost('cordis');
   const { SessionProjectionRegistry } = await loadHost('dsh-session-projection');
   const { SystemPrompt } = await loadHost('dsh-system-prompt');
   const { ToolsService, assertObjectJsonSchema } = await loadHost('dsh-tools');
+  const nativeRegistryPath = join(hostPackage('dsh-tool-registry-native'), 'lib/index.js');
   const ctx = new Context();
   try {
     await host.mountSessionServices(ctx);
     for (const plugin of [SessionProjectionRegistry, SystemPrompt, ToolsService]) await ctx.plugin(plugin).await();
+    if (existsSync(nativeRegistryPath)) {
+      const nativeRegistry = await import(pathToFileURL(nativeRegistryPath));
+      await ctx.plugin(nativeRegistry, {}).await();
+    }
     assert.equal(registerHistoryTools(ctx, { archiveEnabled: true }, {}), true);
     for (const spec of HISTORY_TOOLS) {
       const registered = ctx.tools.registered ? ctx.tools.registered(spec.name) : ctx.tools.get(spec.name);
@@ -187,7 +209,7 @@ async function verifyDispatchLog(root, session) {
 
 await test('PTC discovery, write/edit ranking, deduplication and Stage 1 replacement', root =>
   verifyDispatchLog(root, createSession()));
-if (hostVersion === '0.3.0-rc.4') await test('native rc.4 non-surface dispatches survive a Stage 1 commit', root =>
+if (isAtLeast030Rc4(hostVersion)) await test('native >=0.3.0-rc.4 non-surface dispatches survive a Stage 1 commit', root =>
   verifyDispatchLog(root, host.createDetachedSession({ id: 'm56-native' })));
 
 await test('tool_use, first root position, unrelated results, matching result and step boundaries', async root => {

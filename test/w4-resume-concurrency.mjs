@@ -487,7 +487,9 @@ await test('w4-02-interrupted-pressure-resumes-via-ui-rpc-idle-no-disk-mask', as
   let failChunk1 = true;
   const f = await createFixture({
     openTurn: true,
-    windowTokens: 120000,
+    // Keep post-chunk-0 live tokens (~59K) above thresholdTokens (44K) so this test
+    // exercises above-threshold pressure interruption (v0.9.1 defers below-threshold round-2 failures).
+    windowTokens: 88000,
     config: { auto: true, thresholdRatio: 0.5, headroomTokens: 4000, summaryConcurrency: 1, summaryRetryCount: 0 },
     groups: 5,
     groupSize: 55000,

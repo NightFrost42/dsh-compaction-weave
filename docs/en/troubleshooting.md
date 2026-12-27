@@ -14,7 +14,7 @@ If all attempts are exhausted, the conversation displays the failure reason and 
 
 | Failure | Next step |
 | --- | --- |
-| Auto-pressure failure or long tool chains paused after an empty summary | Auto-pressure failures **block the outgoing send** and show the reason; to keep chatting for now, run `/compact skip-once` and resend your message. Automatic compaction will not start until that message is fully handled; hard budgets and pending continuations still block. When compaction runs in two rounds, a rate limit or dropped connection in the second round also blocks the message even if the first round already freed enough space; committed progress is kept, so resend as described above. While messages fit, Weave can defer recoverable issues and limit retries. Check the summary model and quota if it keeps failing. Use `/compact resume` for an unfinished checkpoint, `/compact status` or `/weave-status` to inspect state, `/compact reset-window` to re-probe the window, and `/compact help` / `?` for command help. After resolving a tripped breaker, run `/compact reset`. |
+| Auto-pressure failure or long tool chains paused after an empty summary | Auto-pressure failures **block the outgoing send** and show the reason; to keep chatting for now, run `/compact skip-once` and resend your message. Automatic compaction will not start until that message is fully handled; only unfinished recovery transactions (`RECOVERY_REQUIRED`) and hard budgets still block. When compaction runs in two rounds and the first round has already brought context below the trigger threshold, a second-round failure warns and lets the message through while keeping the checkpoint and committed chunks without immediately re-triggering automatically (it resumes once context grows past the trigger again or on manual resume). While messages fit, Weave can defer recoverable issues and limit retries. Check the summary model and quota if it keeps failing. Use `/compact resume` for an unfinished checkpoint, `/compact status` or `/weave-status` to inspect state, `/compact reset-window` to re-probe the window, and `/compact help` / `?` for command help. After resolving a tripped breaker, run `/compact reset`. |
 | Timeout or interrupted stream | Check the provider connection and adjust timeout or retry settings; already-committed chunks and a resumable checkpoint are preserved (error objects expose structured fields `partialCommit: true`, `committedChunks`, `compactionIds`, `remainingSeqsCount`, `retryable`, and `causeCode` so callers need not parse error strings) so the next message, **Resume**, or `/compact resume` continues from where it stopped |
 | Paused, crashed, or unwanted resumable checkpoint | Click **Pause** in the progress card or run `/compact cancel` (user cancellation preserves `error.code === 'cancelled'`) to stop cleanly without rolling back committed chunks (if any chunk already committed, the error also carries `partialCommit: true`, `committedChunks`, `compactionIds`, `remainingSeqsCount`, and `retryable: true`); after a crash, Weave closes any orphan lock before reopening the session and marks progress resumable. Ordinary interruptions auto-resume before your next message or via **Resume** / `/compact resume`; if compaction settings or policy changed since interruption, automatic pre-step resume intentionally pauses (`CONTINUATION_PENDING_POLICY_CHANGED`) instead of silently discarding paid pages or resetting the call budget, waiting for explicit **Resume**, `/compact`, or `/compact discard`; `paused_budget` and `paused_failure` checkpoints wait for explicit **Resume** / `/compact` or **Discard** / `/compact discard` without blocking normal chat (full-session backups remain untouched) |
 | Rate limits (HTTP 429), slow summaries, or `UNSUPPORTED_REASONING_EFFORT` | Defaults use `summaryConcurrency: 2` and `summaryReasoningEffort: 'auto'` (caps active thinking to `low` on non-Anthropic routes, inherits on same-route Anthropic to preserve caches, and stays off when session thinking is disabled), automatically dropping concurrency to 1 with cooldown on HTTP 429; explicit thinking levels (`low` / `minimal` / `medium` / `high` / `xhigh` / `max`) also step down the ladder and omit the parameter automatically when unsupported. If a model still rejects it, set `none` or a supported level in **Settings → Context Compaction (Weave) → Summary execution & retention** |
@@ -120,7 +120,7 @@ Diagnostic files and logs are optional. For errors, you can attach a reviewed co
 
 **Desktop**
 
-- **From npm**: enter `dsh-compaction-weave@0.9.0` under **Plugins → Add plugin**, or search for it in `dsh-market`.
+- **From npm**: enter `dsh-compaction-weave@0.9.1` under **Plugins → Add plugin**, or search for it in `dsh-market`.
 - **Offline package**: download the `.tgz` from [Releases](https://github.com/NightFrost42/dsh-compaction-weave/releases/latest), uninstall the old version on the **Plugins** page, then enter the full path of the package under **Add plugin**.
 
 Restart DSH afterwards and check the version on the plugin details page. Archives and settings live in a separate directory and are kept when you uninstall the old version.
@@ -134,8 +134,8 @@ Restart DSH afterwards and check the version on the plugin details page. Archive
 Stop the profile before upgrading from npm or a local `.tgz` package, or removing it:
 
 ```bash
-dsh plugin --profile web add dsh-compaction-weave@0.9.0
-dsh plugin --profile web add /absolute/path/dsh-compaction-weave-0.9.0.tgz
+dsh plugin --profile web add dsh-compaction-weave@0.9.1
+dsh plugin --profile web add /absolute/path/dsh-compaction-weave-0.9.1.tgz
 dsh plugin --profile web remove dsh-compaction-weave
 ```
 

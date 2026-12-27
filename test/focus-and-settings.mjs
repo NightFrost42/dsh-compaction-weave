@@ -247,8 +247,9 @@ await test('command-compact-parses-strict-6-subcommands-and-focus-including-memo
   assert.deepEqual(parseCompactSubcommand('discard'), { kind: 'discard' });
   assert.deepEqual(parseCompactSubcommand('reset'), { kind: 'reset' });
   assert.deepEqual(parseCompactSubcommand('reset details'), {
-    kind: 'focus',
-    focusInstruction: 'reset details',
+    kind: 'usage-error',
+    subcommand: 'reset',
+    rawArgs: 'reset details',
   });
   assert.deepEqual(parseCompactSubcommand('-- reset'), {
     kind: 'focus',
@@ -283,8 +284,9 @@ await test('command-compact-parses-strict-6-subcommands-and-focus-including-memo
     focusInstruction: 'focus on tests',
   });
   assert.deepEqual(parseCompactSubcommand({ rawInput: '/compact resume details' }), {
-    kind: 'focus',
-    focusInstruction: 'resume details',
+    kind: 'usage-error',
+    subcommand: 'resume',
+    rawArgs: 'resume details',
   });
   assert.deepEqual(parseCompactSubcommand('-- resume notes'), {
     kind: 'focus',
