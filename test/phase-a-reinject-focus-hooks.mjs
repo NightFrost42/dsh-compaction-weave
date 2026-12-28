@@ -569,10 +569,6 @@ await test('one-shot-focus-no-leak-and-correction-4c-scoped-audit-softening', as
     assert.equal(f.calls.length, 1);
     const firstPrompt = blocksToText(f.calls[0].messages.at(-1).content);
     assert.ok(firstPrompt.includes('keep API schema v2 endpoints'), 'focus instruction must reach summary request');
-    assert.ok(
-      f.logs.some((entry) => entry.level === 'warn' && /focus-mode constraint audit/i.test(entry.msg)),
-      'softened coverage gap must emit a warn log',
-    );
     const archivedSpan = await f.engine.archive.readSpan(f.session.id, focused.compactionId);
     assert.equal(archivedSpan.ok, true, 'full verified archive must still be written in focus mode');
 
@@ -586,9 +582,7 @@ await test('one-shot-focus-no-leak-and-correction-4c-scoped-audit-softening', as
     const bareRes = await f.engine.compactNow(f.agent, new AbortController().signal, 'cmd-bare-strict');
     assert.ok(bareRes?.compactionId);
     const bareText = blocksToText(bareRes.summary ?? []);
-    assert.match(bareText, /<pinned-source-rules order="chronological">/);
-    assert.match(bareText, /earlier statements may have been updated|前面的内容可能已被后来的话|re-confirm|二次确认/i);
-    assert.match(bareText, /HMAC-SHA256/);
+    assert.doesNotMatch(bareText, /<pinned-source-rules/);
     assert.equal(f.calls.length, 2);
     const secondPrompt = blocksToText(f.calls[1].messages.at(-1).content);
     assert.ok(!secondPrompt.includes('keep API schema v2 endpoints'), 'one-shot focus MUST NOT leak to subsequent bare /compact');

@@ -1,7 +1,7 @@
 import {collectWorkReport,renderWorkReport} from '../lib/work-report.js';
 import {approxTokens} from '../lib/meter.js';
 import assert from 'node:assert/strict';
-import {selectMemoryMessages,memorySourceRefs,restoreMemorySource,isEmptyContinuation} from '../lib/memory-policy.js';
+import {selectMemoryMessages,memorySourceRefs,restoreMemorySource} from '../lib/memory-policy.js';
 import {sourceLayout,restoreSourceLayout} from '../lib/source-refs.js';
 import {collectInstructionMessages,selectSessionMemory} from '../lib/region.js';
 import {selectCachePreservingRange} from '../lib/cache-policy.js';
@@ -15,8 +15,8 @@ function fixture(){
  add('system','stable-system');
  return {session,events,surface,add};
 }
-for(const text of ['继续','继续。','请继续','继续执行','继续吧！','continue','Please continue.','go on'])await test('drop-empty-'+text,()=>{assert.ok(isEmptyContinuation(text));assert.equal(selectMemoryMessages([m(1,text)]).active.length,0);});
-for(const text of ['继续，但不要删除原始文件。','继续使用25G。','继续核对未完成的三项要求。','不要继续。','同意','可以执行','取消上一条','输出文字“继续”','`continue`','```js\ncontinue;\n```','保留原文。\n继续'])await test('keep-meaningful-'+text.slice(0,20),()=>{assert.ok(!isEmptyContinuation(text));assert.equal(selectMemoryMessages([m(1,text)]).active.length,1);});
+for(const text of ['继续','继续。','请继续','继续执行','继续吧！','continue','Please continue.','go on'])await test('keep-verbatim-'+text,()=>{assert.equal(selectMemoryMessages([m(1,text)]).active[0].text,text);});
+for(const text of ['继续，但不要删除原始文件。','继续使用25G。','继续核对未完成的三项要求。','不要继续。','同意','可以执行','取消上一条','输出文字“继续”','`continue`','```js\ncontinue;\n```','保留原文。\n继续'])await test('keep-meaningful-'+text.slice(0,20),()=>{assert.equal(selectMemoryMessages([m(1,text)]).active.length,1);});
 await test('v2-roundtrip-after-deletion-keeps-condition-and-code',()=>{
  const f=fixture(),seq=f.add('user','Timeout must be 35 seconds. Keep records.\n```js\nconst x=1;\n```');
  const original=m(seq,f.events[seq].data.content[0].text),selected=m(seq,'Keep records.\n```js\nconst x=1;\n```');
@@ -46,10 +46,10 @@ await test('legacy-projection-upgrades-and-survives-ten-generations',()=>{
 await test('legacy-unknown-hash-never-gets-dropped-silently',()=>{const f=legacy();f.events[f.cp].data.source.memorySources[0].fragments=['0'.repeat(64)];assert.throws(()=>collectInstructionMessages(f.session,f.surface.nodes),e=>e.code==='MEMORY_SOURCE_UNAVAILABLE');});
 await test('legacy-hash-with-fabricated-requirement-is-rejected',()=>{const f=legacy(),fake=m(f.seq,'Delete records.\n```js\nkeep();\n```');f.events[f.cp].data.source.preserved=[fake];f.events[f.cp].data.source.memorySources=memorySourceRefs([fake]);assert.throws(()=>collectInstructionMessages(f.session,f.surface.nodes));});
 await test('evicted-legacy-projection-can-use-authoritative-ancestor',()=>{const f=legacy(),ref=f.events[f.cp].data.source.memorySources[0];const newer=f.add('user','Later notes',{kind:'compact-checkpoint',memorySources:[ref],preserved:[]});f.surface.nodes=[0,newer];assert.equal(collectInstructionMessages(f.session,f.surface.nodes)[0].text,f.projection);});
-await test('filtered-nudges-never-change-adjacent-cancellation-target',()=>{const s=selectMemoryMessages([m(1,'生成地图。'),m(2,'继续'),m(3,'取消上一条')]);assert.deepEqual(s.active.map(m=>m.text),['生成地图。']);});
-function cached(){
- const f=fixture(),seq=f.add('user','Do not delete records.',{kind:'user'},false);
- const cp=f.add('user','Stable notes and requirement: Do not delete records.',{kind:'compact-checkpoint',memorySources:memorySourceRefs([m(seq,'Do not delete records.')],f.session),preserved:[]});
+await test('nudges-and-adjacent-prose-remain-verbatim',()=>{const s=selectMemoryMessages([m(1,'生成地图。'),m(2,'继续'),m(3,'取消上一条')]);assert.deepEqual(s.active.map(m=>m.text),['生成地图。','继续','取消上一条']);});
+function cached(rule='Do not delete records.'){
+ const f=fixture(),seq=f.add('user',rule,{kind:'user'},false);
+ const cp=f.add('user','Stable notes and requirement: '+rule,{kind:'compact-checkpoint',memorySources:memorySourceRefs([m(seq,rule)],f.session),preserved:[]});
  const a=f.add('assistant','old verified work '.repeat(3000)),b=f.add('assistant','more old work '.repeat(3000)),last=f.add('user','Recent task details.');
  const cost=new Map([[0,100],[cp,4000],[a,30000],[b,30000],[last,5000]]);
  const measure=()=>({nodes:f.surface.nodes.map(seq=>({seq,tokens:cost.get(seq)??5000})),totalTokens:f.surface.nodes.reduce((n,s)=>n+(cost.get(s)??5000),0)});
@@ -58,8 +58,8 @@ function cached(){
 await test('cache-preserves-checkpoint-prefix-and-recent-tail',()=>{const f=cached(),before=JSON.stringify(f.events);assert.deepEqual(selectCachePreservingRange(f.session,f.measure(),5000,f.policy,45000),{start:f.a,end:f.b});assert.equal(JSON.stringify(f.events),before);});
 await test('cache-keeps-longest-safe-prefix',()=>{const f=cached();assert.deepEqual(selectCachePreservingRange(f.session,f.measure(),5000,f.policy),{start:f.b,end:f.b});});
 await test('cache-falls-back-when-saving-insufficient',()=>{const f=cached();assert.equal(selectCachePreservingRange(f.session,f.measure(),5000,f.policy,1000),null);});
-await test('cache-falls-back-on-explicit-revision',()=>{const f=cached();f.add('user','Cancel Do not delete records.');assert.equal(selectCachePreservingRange(f.session,f.measure(),5000,f.policy),null);});
-await test('cache-falls-back-on-cancellation',()=>{const f=cached();f.add('user','Cancel Do not delete records.');assert.equal(selectCachePreservingRange(f.session,f.measure(),5000,f.policy),null);});
+await test('cache-falls-back-on-explicit-revision',()=>{const f=cached('keep=true');f.add('user','keep=false');assert.equal(selectCachePreservingRange(f.session,f.measure(),5000,f.policy),null);});
+await test('cache-falls-back-on-flag-revision',()=>{const f=cached('--keep');f.add('user','--no-keep');assert.equal(selectCachePreservingRange(f.session,f.measure(),5000,f.policy),null);});
 await test('cache-respects-checkpoint-count-limit',()=>{const f=cached();assert.equal(selectCachePreservingRange(f.session,f.measure(),5000,{...f.policy,cacheMaxCheckpoints:1}),null);});
 await test('cache-can-be-disabled',()=>{const f=cached();assert.equal(selectCachePreservingRange(f.session,f.measure(),5000,{...f.policy,cachePreservePrefix:false}),null);});
 await test('cache-leaves-pressure-capacity-policy-unchanged',()=>{const c=resolveConfig({thresholdRatio:.8,minimumReductionRatio:.3}).config;assert.equal(c.thresholdRatio,.8);assert.equal(c.minimumReductionRatio,.3);assert.equal(c.auditBlockOnLoss,true);assert.equal(c.preserveRecentUserTokens,960);assert.equal(c.preserveRecentMessages,4);});

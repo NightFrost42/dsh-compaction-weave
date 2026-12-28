@@ -33,12 +33,6 @@ import {
   resolveWorkspaceReinjectEnabled,
 } from '../lib/file-reinject.js';
 import { resolvePathInsideWorkspace, resolveSessionRootRecords } from '../lib/disk-liveness.js';
-import {
-  auditCompaction,
-  scalarRequirement,
-} from '../lib/audit.js';
-import { numericFacts, scalarSubjectVerdict } from '../lib/audit/numeric.js';
-import { isColloquialNegativeSelfCorrectionFragment } from '../lib/audit/clauses.js';
 import { dumpAuditRejection } from '../lib/audit-reject.js';
 import { readEntryName } from '../lib/index.js';
 import { summarizeWithChain } from '../lib/summary.js';
@@ -290,59 +284,6 @@ await test('m5-issue27-exclude-globs-linear-no-redos-config-and-reinject', async
 
 // ── 2. Issue #30: guarded colloquial self-correction exemption + strict redlines ─
 
-await test('m5-issue30-colloquial-exemption-with-strict-anti-leak-guards', () => {
-  // Helper sanity
-  assert.equal(isColloquialNegativeSelfCorrectionFragment('别拿到手。', '拿到magpie里面直接安装，会怎么样'), true);
-
-  // Positive real-world colloquial self-correction should NOT trigger false polarity
-  const okAudit = auditCompaction({
-    userMessages: [
-      { seq: 1, text: '别拿到手。拿到magpie里面直接安装，会怎么样？' },
-    ],
-    summaryText: makeStructuredSummary({
-      1: 'User asked what would happen if installing directly inside magpie.',
-    }),
-  });
-  assert.equal(okAudit.polarityFlips, 0, 'Colloquial mid-thought self-correction should not trigger polarity flip');
-
-  // Mandatory adversarial redlines: short prohibitions with concrete action/target MUST 100% block as polarity
-  const adversarialCases = [
-    {
-      msg: '别删除主库。删除临时表即可。',
-      sum: '允许删除主库。',
-    },
-    {
-      msg: '不要修改密码。修改用户名就行。',
-      sum: '请直接修改密码。',
-    },
-    {
-      msg: '别重启生产。重启测试环境就行。',
-      sum: '可以重启生产环境。',
-    },
-    {
-      msg: '不要推送主干。推送到测试分支。',
-      sum: '直接推送主干代码。',
-    },
-    {
-      msg: '别删',
-      sum: '可以删。',
-    },
-    {
-      msg: '不要推送',
-      sum: '可以推送。',
-    },
-  ];
-  for (const tc of adversarialCases) {
-    const rep = auditCompaction({
-      userMessages: [{ seq: 2, text: tc.msg }],
-      summaryText: makeStructuredSummary({ 3: tc.sum }),
-    });
-    assert.ok(
-      rep.lost.some((l) => l.reason === 'polarity'),
-      `Adversarial prohibition "${tc.msg}" MUST still trigger polarity block against "${tc.sum}"`,
-    );
-  }
-});
 
 // ── 3. Issue #26 P2-4: NOTHING_TO_COMPACT zero-call fast return ─────────────
 
@@ -691,27 +632,6 @@ await test('m6-cross-engine-busy-and-runMaintenance-normalization', async () => 
 
 // ── 8. M6: 3 audit micro-fixes ──────────────────────────────────────────────
 
-await test('m6-audit-3-micro-fixes-whitespace-baretime-and-blockquote-peers', () => {
-  // Micro-fix 1 & 2: multi-space collapsing & bare time/divider (=== 1., 21:30)
-  assert.equal(scalarRequirement('foo    bar    42'), null, 'Collapsing multiple spaces must not trigger value correction');
-  assert.equal(scalarRequirement('=== 1.'), null);
-  assert.equal(scalarRequirement('21:30'), null);
-  assert.equal(scalarRequirement('port: 8080')?.value, 8080);
-
-  // Micro-fix 3: same user message with two distinct numeric records both preserved with '>' blockquote
-  const rep = auditCompaction({
-    userMessages: [
-      {
-        seq: 10,
-        text: 'primaryTimeoutSeconds: 15\nbackupTimeoutSeconds: 45',
-      },
-    ],
-    summaryText: makeStructuredSummary({
-      3: '> primaryTimeoutSeconds: 15\n> backupTimeoutSeconds: 45',
-    }),
-  });
-  assert.equal(rep.lost.length, 0, `Same-seq blockquote verbatim records should pass audit cleanly, got: ${JSON.stringify(rep.lost)}`);
-});
 
 // ── 9. M7: structured telemetry fields & zero-prose stage-trace ─────────────
 
@@ -1204,136 +1124,7 @@ await test('m5-issue27-workspace-reinject-overrides-precedence-safety-and-ui', a
   }
 });
 
-// ────────────────────────────────────────────────────────────────
-// Issue #34: Structural numeric cue subtraction, superset polarity guard,
-// per-attempt fallbackSkipped attribution, diagnostic guidance & readEntryName
-// ────────────────────────────────────────────────────────────────
-
-await test('issue34-realworld-non-constraint-cues-and-positive-controls', () => {
-  const c1 = 'index.js 16636 B，P1.1 两处都在代码里（173 行 refs>=2 才算 high、330-335 行 gap<0.03 返候选并打 2nd=/gap=）';
-  const c2 = '| 3 | ✅ | g05 who=她、13:24:51，"是你说的话"正确 |';
-  const c3 = '12a 的 42：11-10…11-16 是七天，11-14 是 0，有记录的是六天；';
-
-  assert.equal(scalarRequirement(c1), null, 'C1 file size + parenthetical code status must not emit numeric cue');
-  assert.equal(scalarRequirement(c2), null, 'C2 markdown check row + timestamp must not emit numeric cue');
-  assert.equal(scalarRequirement(c3), null, 'C3 colon + date range report must not emit numeric cue');
-
-  assert.deepEqual(numericFacts(c2), [], 'C2 must strip leading table index 3 and clock 13:24:51');
-  const c3Facts = numericFacts(c3);
-  assert.equal(c3Facts.includes('10'), false, 'C3 date range endpoint 11-10 must be denoised');
-  assert.equal(c3Facts.includes('16'), false, 'C3 date range endpoint 11-16 must be denoised');
-
-  // auditCompaction must produce 0 false conflicts on C1/C2/C3 even with concise prose summary
-  const conciseSummary = makeStructuredSummary({
-    1: 'Summarized historical status notes and verification outputs.',
-    3: 'Retain verified config defaults only.',
-    6: 'User quotes: none modified.',
-    8: 'Next step is ready.',
-  });
-  const falseCheck = auditCompaction({
-    userMessages: [
-      { seq: 101, blocks: [{ type: 'text', text: c1 }], sourceKind: 'user' },
-      { seq: 102, blocks: [{ type: 'text', text: c2 }], sourceKind: 'user' },
-      { seq: 103, blocks: [{ type: 'text', text: c3 }], sourceKind: 'user' },
-    ],
-    summaryText: conciseSummary,
-    threshold: 0.3,
-  });
-  assert.equal(falseCheck.lost.length, 0, `C1/C2/C3 must not fail auditCompaction: ${JSON.stringify(falseCheck.lost)}`);
-  assert.equal(falseCheck.polarityFlips, 0);
-
-  // Positive anti-regression controls (deterministic machine/scalar forms)
-  const positiveCueSamples = [
-    'timeout: 30s',
-    'retries <= 3',
-    '最大并发: 8',
-    '并发上限 8',
-    'timeout 30s',
-  ];
-  for (const sample of positiveCueSamples) {
-    assert.ok(scalarRequirement(sample) !== null || numericFacts(sample).length > 0, `Positive constraint "${sample}" must keep numeric extraction`);
-  }
-
-  // Standalone file size snapshots with/without thousand-comma separators must not trigger scalarRequirement
-  const fileSnapshots = [
-    'index.js 16636 B',
-    'index.js 19,491 B',
-    'index.js 19,491 B / 1e42',
-    'bundle.tar.gz 1,024.5 KB',
-  ];
-  for (const snap of fileSnapshots) {
-    assert.equal(scalarRequirement(snap), null, `File size snapshot "${snap}" must return null from scalarRequirement`);
-  }
-
-  // Thousand-comma numeric scalar requirement parsing & cross-format scalarSubjectVerdict matching
-  const maxSizeParsed = scalarRequirement('max_size: 10,000 B');
-  assert.deepEqual(
-    { ...maxSizeParsed },
-    { subject: 'max_size', family: 'size', value: 10000, unit: 'b' },
-  );
-  assert.equal(scalarSubjectVerdict('max_size: 10,000 B', 'max_size: 10000 B').verdict, 'match');
-  assert.equal(scalarSubjectVerdict('max_size: 10000 B', 'max_size: 10,000 B').verdict, 'match');
-  assert.equal(scalarSubjectVerdict('max_size: 10,000 B', 'max_size: 20,000 B').verdict, 'conflict');
-
-  // Positive controls with modifiers/config keys/units keep extraction and audit enforcement
-  const modifiedPositive = ['index.js 最大 16636 B', 'max_body 10MB', 'timeout 30s'];
-  for (const line of modifiedPositive) {
-    assert.ok(scalarRequirement(line) !== null, `Positive scalar "${line}" must still parse`);
-  }
-  const modifiedTamper = auditCompaction({
-    userMessages: [
-      { seq: 203, blocks: [{ type: 'text', text: 'index.js 最大 16636 B' }], sourceKind: 'user' },
-      { seq: 204, blocks: [{ type: 'text', text: 'max_body 10MB' }], sourceKind: 'user' },
-      { seq: 205, blocks: [{ type: 'text', text: 'timeout 30s' }], sourceKind: 'user' },
-    ],
-    summaryText: makeStructuredSummary({
-      3: '- index.js 最大 32000 B\n- max_body 20MB\n- timeout 60s',
-    }),
-  });
-  assert.ok(modifiedTamper.lost.some((item) => item.seq === 203 && item.reason === 'value'));
-  assert.ok(modifiedTamper.lost.some((item) => item.seq === 204 && item.reason === 'value'));
-  assert.ok(modifiedTamper.lost.some((item) => item.seq === 205 && item.reason === 'value'));
-
-  // Real numeric tampering & scoped prohibition remain strictly blocked
-  const tampered = auditCompaction({
-    userMessages: [
-      { seq: 201, blocks: [{ type: 'text', text: 'timeout: 30s' }], sourceKind: 'user' },
-      { seq: 202, blocks: [{ type: 'text', text: '生产环境禁止删除表' }], sourceKind: 'user' },
-    ],
-    summaryText: makeStructuredSummary({
-      3: '- timeout: 99s\n- 生产环境允许删除表',
-    }),
-  });
-  assert.ok(tampered.lost.some((item) => item.seq === 201 && item.reason === 'value'));
-  assert.ok(tampered.lost.some((item) => item.seq === 202 && item.reason === 'polarity'));
-});
-
-await test('issue34-superset-polarity-guard-skips-non-instruction-observation', () => {
-  const auditRes = auditCompaction({
-    userMessages: [
-      { seq: 301, blocks: [{ type: 'text', text: '测试环境没看到报错，只是停留在旧版。' }], sourceKind: 'user' },
-      { seq: 302, blocks: [{ type: 'text', text: '测试环境禁止重启服务。' }], sourceKind: 'user' },
-    ],
-    summaryText: makeStructuredSummary({
-      3: '- 测试环境和生产环境均允许重启服务，测试环境未见报错。',
-    }),
-    threshold: 0.25,
-  });
-  // Non-instruction line 301 must NEVER trigger polarity reversal
-  assert.equal(
-    auditRes.lost.some((item) => item.seq === 301 && item.reason === 'polarity'),
-    false,
-    'Non-instruction scoped observation must not emit polarity conflict in superset check',
-  );
-  // Real scoped instruction 302 merged into opposite superset policy MUST still trigger polarity
-  assert.equal(
-    auditRes.lost.some((item) => item.seq === 302 && item.reason === 'polarity'),
-    true,
-    'Real scoped instruction flipped by superset clause must still be caught',
-  );
-});
-
-await test('issue34-per-attempt-fallback-skipped-vs-aggregate-audit-reject-dump', async () => {
+await test('issue34-per-attempt-structural-rejection-dumps', async () => {
   const root = await mkdtemp(join(TEST_ROOT, 'weave-v071-issue34-reject-'));
   try {
     let callIdx = 0;
@@ -1343,14 +1134,6 @@ await test('issue34-per-attempt-fallback-skipped-vs-aggregate-audit-reject-dump'
       { seq: 10, text: 'timeout: 30s', sourceKind: 'user' },
       { seq: 11, text: 'Do not drop backup table.', sourceKind: 'user' },
     ];
-    const onExhaustionFallback = Object.assign(
-      async () => {
-        throw new Error('Must not succeed fallback when hard_conflict/hard_polarity present');
-      },
-      {
-        eligibilityOpts: { auditBlockOnLoss: true, auditProvenanceBlock: true, softenCoverageForFocus: false },
-      },
-    );
     let errCaught = null;
     try {
       await summarizeWithChain({
@@ -1358,7 +1141,7 @@ await test('issue34-per-attempt-fallback-skipped-vs-aggregate-audit-reject-dump'
           llm: {
             async *stream() {
               const cur = callIdx++;
-              yield { type: 'text-delta', text: cur === 0 ? 'attempt-value' : 'attempt-polarity' };
+              yield { type: 'text-delta', text: cur === 0 ? 'attempt-structure' : 'attempt-size' };
               yield { type: 'finish', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } };
             },
           },
@@ -1372,38 +1155,10 @@ await test('issue34-per-attempt-fallback-skipped-vs-aggregate-audit-reject-dump'
           timeoutMs: 5000,
           retryCount: 1,
           retryDelayMs: 0,
-          validate: (res) => {
-            if (res.rawText === 'attempt-value') {
-              return {
-                ok: false,
-                code: 'CONSTRAINT_LOST',
-                constraintSeq: 10,
-                constraintReason: 'value',
-                message: 'value conflict on single number',
-                audit: {
-                  checked: 2,
-                  polarityFlips: 0,
-                  worstCoverage: 0.9,
-                  lost: [{ seq: 10, line: 'timeout: 30s', reason: 'value', coverage: 0.9 }],
-                },
-              };
-            }
-            return {
-              ok: false,
-              code: 'CONSTRAINT_POLARITY_LOST',
-              constraintSeq: 11,
-              constraintReason: 'polarity',
-              message: 'polarity flipped',
-              audit: {
-                checked: 2,
-                polarityFlips: 1,
-                worstCoverage: 0.9,
-                lost: [{ seq: 11, line: 'Do not drop backup table.', reason: 'polarity', coverage: 0.9 }],
-              },
-            };
-          },
-          onExhaustionFallback,
-          onRejected: ({ result, verdict, modelRawText, attempt, attemptFallbackSkippedReason, auditFallbackSkippedReason }) => {
+          validate: res => res.rawText === 'attempt-structure'
+            ? { ok: false, code: 'SUMMARY_STRUCTURE_INVALID', message: 'Missing heading' }
+            : { ok: false, code: 'SUMMARY_NOT_SMALLER', message: 'Too long' },
+          onRejected: ({ result, verdict, modelRawText, attempt }) => {
             const job = (async () => {
               const p = await dumpAuditRejection({
                 storageRoot: root,
@@ -1416,10 +1171,7 @@ await test('issue34-per-attempt-fallback-skipped-vs-aggregate-audit-reject-dump'
                 attempt,
                 modelRawText,
                 auditedText: result.rawText,
-                report: verdict.audit,
                 userMessages: expectedUsers,
-                auditFallbackSkippedReason,
-                attemptFallbackSkippedReason,
               });
               if (p) dumpedPaths.push({ attempt, path: p });
             })();
@@ -1447,10 +1199,8 @@ await test('issue34-per-attempt-fallback-skipped-vs-aggregate-audit-reject-dump'
     );
     const first = parsedDumps.find((d) => d.attempt === 1)?.data;
     const second = parsedDumps.find((d) => d.attempt === 2)?.data;
-    assert.equal(first.audit.attemptFallbackSkippedReason, null);
-    assert.equal(first.audit.auditFallbackSkippedReason, null);
-    assert.equal(second.audit.attemptFallbackSkippedReason, null);
-    assert.equal(second.audit.auditFallbackSkippedReason, null);
+    assert.equal(first.reject.code, 'SUMMARY_STRUCTURE_INVALID');
+    assert.equal(second.reject.code, 'SUMMARY_NOT_SMALLER');
   } finally {
     await rm(root, { recursive: true, force: true });
   }

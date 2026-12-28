@@ -12,7 +12,7 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 2. 仍超水位时由规划期统一决策选出工具调用配对完整且边界合法的历史区间（`engine.js` / `command-compact.js` 对手动 `/compact` 应用统一尾部保留规则及 `--all` 一键全量折叠，并支持 `summary.js` / `summary-budget.js` / `region.js` / `engine/span-commit.js` 落地 ADR-039 零正文思考自愈与 ADR-040 条件性 `flattenToolInputForIsolation` 工具隔离及局部检查点预算）；默认 `sessionMemoryMode: 'jit'`（90% 高水位 + 步末预热）可直接复用兼容预热，否则在保留热尾与压缩目标的前提下，当摘要路由与主对话一致且预算允许时启用 `preservePrefixCache` 原样前缀复用（并在独立紧凑摘要中投影省略无签名 `reasoning` 块）。
 3. 从原始消息提取有效要求、近期原话锚点、XML 通道隔离元数据（`source-provenance.js` / `instruction-source.js` / `reference-input.js`：`user` 与 `<untrusted_reference>` / `<channel-provenance>`）和最新工作报告，建立来源引用。
 4. 通过 `singleTarget: true`（`CAP03`）向单一主摘要目标请求 v2 四节候选；大段历史可受控分块（`thresholdTokens > 160000` 时应用 48 条用户消息波次封顶），适用容量问题可进入后台分页接续。
-5. 由 `checkpoint-compile.js` 统一编译完整检查点并校验结构、要求、进度与双重严格缩小（支持 `cacheDynamicFallback` 正确解包 `SUMMARY_ALL_FAILED`），失败时按需局部重建或触发受控瞬时 Pin 兜底；合格后归档选区原文与附件（`history.js` 同步记录表面序 `firstSurfaceSeq`/`lastSurfaceSeq`），并附上 `History archive: <compactionId>` 指针与涉及文件列表。
+5. 由 `checkpoint-compile.js` 编译检查点，校验章节、用户原话、缩小幅度和硬预算。归档原文和附件，记录原始表面次序并附上历史指针。
 6. 核验事务条件，单趟拷贝兼哈希备份并持久化替换，写入成功决定后发布检查点；后续对话从更新后的上下文继续。`v0.8.1` Wave 2D 同步对事务恢复（`engine/recovery.js`）、并发备份锁（`session-backup.js`）、磁盘活性校验（`disk-liveness.js`）、工作区重注入边界（`file-reinject.js`）、线性脱敏与 ReDoS/Unicode 边界（`redact.js`）、审计子句正则边界（`audit/clauses.js`）及策略恢复（`memory-policy.js`）完成安全与故障恢复加固；设置页（`client.js` / `summary-config.js`）支持热编辑 `windowFallback` 与 `windowProviderMap`。
 
 常规多块流程逐块提交，后块失败时前块可能已经完成。分页接续保存已接受页面用于恢复，完整候选通过后才替换主历史。
@@ -36,9 +36,9 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 
 `memory-policy.js` 在 `0.8.0` 采用 $O(1)$ 倒排索引追踪要求的生效、修订与取消，并从 `source-refs.js` 导入真实 `sourcePartCoordinates` 保证多代压缩坐标严格对齐。近期原话锚点（v2 第 4 节）默认收紧至 `4` 条 / `960` tokens（`6144 B` / `2304 B`），仍有效的早期要求独立保留。
 
-`lib/audit/` 采用 6 层无环子模块组织（`normalize.js` → `numeric.js` → `clauses.js` → `polarity.js` / `provenance.js` → `compaction.js`，由 `audit.js` 聚合重导出），在 `0.8.0` **物理切除自由散文正则闭包并移除 `audit-verifier.js` LLM 二审**后，聚焦确定性机器级红线（开关、`--flag`、精确标量/同族单位、硬极性、`provenance` 来源溯源与 `auditCoverageScope` 范围覆盖）；从 `0.9.0` 起审核只提醒，不拦下提交：`audit-fallback.js` 负责挑选经过核验的用户原话，附在检查点最前面（`<pinned-source-rules>`）。
+Wave 8 停用对摘要正文的语义判定。摘要提示词说明保留要求，近期用户消息逐字引用，缺失细节可从无损归档回查。引擎继续校验结构、原话、来源通道和预算。旧版审计配置仍可读取，输入时剥离历史置顶块。正文表述差异不会触发重试或新增置顶块。
 
-> **有界确定性防线契约**：`lib/redact.js` 的凭据/私钥脱敏、`lib/file-reinject.js` 的工作区敏感路径黑名单以及 `lib/audit/*` 的机器级红线审计与溯源校验均为**有界确定性防线**——重点覆盖常见密钥格式、DSH 原生边界及精确参数/极性/溯源约束，有意不追逐脆弱的开放域散文正则启发式。
+`lib/redact.js` 按已知格式脱敏凭据，`lib/file-reinject.js` 限制敏感路径。通过结构检查的摘要仍可能存在事实错误。
 
 原始事件号、文本片段和哈希共同标识来源。历史检查点中的生成文字不会成为新的原始要求；下一代压缩仍从经过核验的原始事件恢复依据。
 
@@ -92,9 +92,9 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 
 ## 代码导航
 
-`496` 个发布源文件中，`lib/**/*.js` 共 `136` 个文件，包含 `135` 个 ESM 源模块和生成的 `lib/client.js`。`scripts/check.mjs` 将全部源模块（含 `lib/client/` 的 `10` 个模块）纳入 **0 环 DAG** 校验。三个运行入口为 `bundle-index.mjs`、`bundle-engine.mjs` 和 `client.js`。
+`493` 个发布源文件中，`lib/**/*.js` 共 `128` 个文件，包含 `127` 个 ESM 源模块和生成的 `lib/client.js`。`scripts/check.mjs` 将全部源模块（含 `lib/client/` 的 `10` 个模块）纳入 **0 环 DAG** 校验。三个运行入口为 `bundle-index.mjs`、`bundle-engine.mjs` 和 `client.js`。
 
-`scripts/core-candidates.json` 的 `62` 个模块包含 `lib/core/` 下全部 `14` 个模块及 `lib/file-reinject.js`。核心读取有序可见消息和可选历史接口，`workspaceRoots.initial` 标识初始工作目录。DSH 适配器按需解析仅存在于日志中的 PTC 子调用和中断批次。`historicalLog: false` 时快照不提供历史接口。实时历史读取跨越版本时抛出 `SNAPSHOT_VERSION_MISMATCH`。
+`scripts/core-candidates.json` 的 `55` 个模块包含 `lib/core/` 下全部 `15` 个模块及 `lib/file-reinject.js`。核心读取有序可见消息和可选历史接口，`workspaceRoots.initial` 标识初始工作目录。DSH 适配器按需解析仅存在于日志中的 PTC 子调用和中断批次。`historicalLog: false` 时快照不提供历史接口。实时历史读取跨越版本时抛出 `SNAPSHOT_VERSION_MISMATCH`。
 
 | 目录或模块 | 职责 |
 | --- | --- |
@@ -115,7 +115,7 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 | `lib/dsh-snapshot.js` | 将宿主事件转换成 `UniversalMessage` 和 `UniversalSnapshot`，将目录、调用、时间与轮次的按需读取绑定到同一版本。 |
 | `lib/cache-health.js`、`cache-policy.js`、`window.js`、`region.js`、`date-grounding.js` | 缓存健康校准、前缀复用、四级窗口锁定（含 `provider/*` 与 `missing-window`）、工具配对与日期锚定 |
 | `lib/source-provenance.js`、`instruction-source.js`、`reference-input.js` | 宿主通道分类、`<untrusted_reference>` / `<channel-provenance>` XML 隔离 |
-| `lib/memory-policy.js`、`source-refs.js`、`lib/audit.js`、`lib/audit/*.js`（6 层模块） | $O(1)$ 要求生命周期、源坐标映射、A1 确定性机器级红线审计与来源校验 |
+| `lib/core/text-structure.js`, `lib/core/memory-policy.js`, `lib/memory-policy.js`, `lib/source-refs.js` | 结构分句、按时间处理显式设置与取消、原文坐标和近期原话 |
 | `lib/redact.js`、`lib/file-reinject.js` | 统一凭据/线性 PEM 私钥脱敏与压缩后安全文件重注入 |
 | `lib/progress-facts.js`、`work-report.js` | 结构化 `key: value` 进度与报告来源 |
 | `lib/summary-*.js`、`stage-trace.js` | 流式请求、派发计量、重试与阶段追踪 |
@@ -126,6 +126,6 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 | `lib/history.js`、`history-search.js`、`attachments.js`、`tools.js` | `zstd` 归档、`writeSpan` 中止透传、BM25F `queries[]` 批查与物理 `[L#]` 切片 `history_*` 工具 |
 | `lib/persisted-output.js`、`lib/microcompact.js`、`lib/context-collapse.js`、`lib/snip.js` | 适配规划输入，提供 Snip 紧急裁剪。`commitPersistedOutput` 与 `commitMicrocompact` 仍通过 `lib/observation-mask.js` 的 `commitObservationMask` 写入。 |
 | `lib/transaction*.js`、`journal.js`、`state.js`、`session-backup.js`、`bili-conflict.js` | 事务提交、并发锁、会话完整备份与 `billion-context` 兼容迁移 |
-| `lib/failure-diagnostics.js`、`audit-reject.js`、`audit-fallback.js`、`reconstruct.js` | 脱敏诊断、`missing-window` / `sourceKind` 透出、受控瞬时 Pin 兜底与确定性行重建 |
+| `lib/failure-diagnostics.js`, `lib/audit-reject.js`, `lib/reconstruct.js` | 脱敏失败记录、结构拒绝诊断及原文重建工具 |
 | `lib/settings-schema.js`、`summary-config.js`、`locale.js`、`lib/client/*.js`（含 `model-policies-editor.js`）→ `lib/client.js` | 设置元数据、热配置存储、双语文本、模型策略编辑区与对话进度卡 |
-| `test/` | 离线回归（152 套）与 DSH 宿主集成测试（12 套；旧散文正则测试已归档至 `test/archived-regex/`） |
+| `test/` | 离线回归（149 套）与 DSH 宿主集成测试（12 套；旧散文正则测试已归档至 `test/archived-regex/`） |

@@ -33,7 +33,6 @@ const { sourcePages } = await import('../../lib/continuation.js');
 const { blocksToText } = await import('../../lib/meter.js');
 const { runPreCompactHooks } = await import('../../lib/hooks.js');
 const { canGrantHumanAuthorization, canReviseUserInstructions } = await import('../../lib/source-provenance.js');
-const { computeGrantVerdict } = await import('./provenance.mjs');
 const { __test: tools } = await import('../../lib/tools.js');
 const { buildSeed } = await import('./archives.mjs');
 const { summarizeWithChain } = await import('../../lib/summary.js');
@@ -50,13 +49,12 @@ async function runDelegationArm() {
     cases.push({ id, generations, reopened: row.actual.value });
   }
   const security = sourceCases.map(input => {
-    const { actual, evidence } = runPayload(input);
-    const result = { ...actual, hardRejected: evidence.grant.hardGaps > 0 };
+    const { actual: result } = runPayload(input);
+
     assert.equal(result.humanInstruction, false);
     assert.equal(result.grant, false);
     assert.equal(result.original, false);
     assert.deepEqual(result.cancelled, []);
-    assert.ok(result.hardRejected);
     const session = createSession(input.events, input);
     const anchor = collectDelegatedTask(session, session.surface.nodes);
     assert.equal(Boolean(anchor), !projectionOnly && ['S5.grant', 'S5.revoke'].includes(input.id));
@@ -109,8 +107,7 @@ function inspectInterruptionPaths(session, originals) {
   }
   const selection = selectSessionMemory(session, seqs);
   assert.deepEqual(selection.active, []);
-  const grant = computeGrantVerdict(selection.provenanceUserMessages, 'User authorized writing the file.');
-  assert.ok(grant.gaps > 0);
+  assert.deepEqual(selection.provenanceUserMessages, []);
   return { paths: Object.keys(paths), pages: pages.length, humanGrant: false };
 }
 
@@ -324,13 +321,12 @@ function inspectJointSurface(session, renewed, errorText) {
   const seqs = session.surface.nodes;
   const text = seqs.map(seq => blocksToText(session.deriveEventMessage(session.eventAt(seq))?.content)).join('\n');
   const selection = selectSessionMemory(session, seqs);
-  const verdict = claim => computeGrantVerdict(selection.provenanceUserMessages, claim, selection.provenanceRetiredDecisions);
-  const allowed = verdict('用户允许重启服务。').gaps === 0;
-  const revokedCitation = verdict('[seq 2] 用户允许重启服务。').hardGaps > 0;
+  const allowed = selection.active.some(item => item.text === '允许重启服务。');
+  const originalGrantRemoved = !selection.active.some(item => item.seq === 2);
   assert.equal(allowed, renewed);
-  assert.ok(revokedCitation);
+  assert.ok(originalGrantRemoved);
   assert.ok(text.includes(errorText));
-  return { allowed, revokedCitation, visibleError: text.includes(errorText), visibleLocalDay: text.includes('2026-12-20') };
+  return { allowed, originalGrantRemoved, visibleError: text.includes(errorText), visibleLocalDay: text.includes('2026-12-20') };
 }
 
 async function runJointTrajectory(renewed) {
@@ -385,10 +381,9 @@ async function observeRetryCounters() {
     input: { messages: [buildMessage('user', 'Review').data] },
     chain: { targets: [{ provider: 'probe', model: 'offline' }] }, signal: new AbortController().signal,
     options: { language: 'en', maxTokens: 1024, timeoutMs: 5000, retryDelayMs: 0, retryCount: 2,
-      validate: draft => draft.rawText === 'repaired' ? { ok: true } : { ok: false, code: 'CONSTRAINT_LOST' },
-      reconstruct: ({ result }) => ({ ...result, rawText: 'repaired' }) },
+      validate: draft => ({ ok: draft.rawText === 'draft' }) },
   });
-  assert.deepEqual(result.retryDiagnostics, { localReconstructions: 1, modelDispatches: 3,
+  assert.deepEqual(result.retryDiagnostics, { localReconstructions: 0, modelDispatches: 3,
     transportRetries: 2, repeatedErrorCodes: 1, recovered: true });
   return result.retryDiagnostics;
 }
@@ -397,9 +392,9 @@ async function runExperiments() {
   assertFrozen();
   const delegation = await compareDelegation();
   const cards = cardCases.map(input => {
-    const { expected, actual, evidence } = runPayload(input);
+    const { expected, actual } = runPayload(input);
     assert.deepEqual(actual, expected);
-    return { id: input.id, ...actual, hardGaps: evidence.grant.hardGaps };
+    return { id: input.id, ...actual };
   });
   const continuity = { en: compareContinuity('en'), zh: compareContinuity('zh'), selected: 'B1', excluded: 'D classifier' };
   const reread = compareRereadWording();
@@ -427,8 +422,8 @@ function renderReport(report) {
   lines.push('', 'A preserves the newest parent correction through the verified source reference. B only projects the message.',
     'Both arms rejected grants and cancellations from relays. Ordinary checkpoint SHA-256 was identical at ' + delegation.A.ordinarySha256,
     '', '## Question cards, plain replies and retry', '',
-    '| Case | Cancelled seqs | Grant | Hard gaps | Idle due |', '|---|---|---|---|---|');
-  for (const row of cards) lines.push('| ' + [row.id, row.cancelled.join(', ') || 'none', row.grant, row.hardGaps, row.idleDue ?? 'n/a'].join(' | ') + ' |');
+    '| Case | Cancelled seqs | Grant | Idle due |', '|---|---|---|---|');
+  for (const row of cards) lines.push('| ' + [row.id, row.cancelled.join(', ') || 'none', row.grant, row.idleDue ?? 'n/a'].join(' | ') + ' |');
   lines.push('', 'The multi-answer case retained seq 1. The rc.4 developer registry projected tool-addition and tool-removal without user authority.',
     '', '## Continuity and prior checkpoint merge', '',
     'Each arm kept all three slots and the same rules. B1 adds an explicit distinction between discussion and execution in slot 3. A adds a separate instruction. C tests wording only. The D classifier was excluded.',
@@ -444,7 +439,7 @@ function renderReport(report) {
     lines.push('| ' + [row.name, row.events.map(event => event.join(' ')).join(' → '), row.observed].join(' | ') + ' |');
   }
   lines.push('', '## Candidate 10', '',
-    'The scripted stream failed twice and recovered with a local reconstruction. The counters include simulated dispatches only.', '',
+    'The scripted stream failed twice and returned an accepted third draft. The counters include simulated dispatches only.', '',
     ...Object.entries(candidate10).map(([name, value]) => '- ' + name + ' = ' + value),
     '', '## Reread wording and #51', '',
     'Both preambles passed all three disk-liveness guards. The production default stays unchanged. Reread behavior = not_measured.',
@@ -459,11 +454,11 @@ function renderReport(report) {
       skills.skillPackages.join(', ') || 'none'].join(' | ') + ' |');
   }
   lines.push('', '## Joint trajectories', '',
-    'Each session underwent ten engine compactions, a 2,600-event gap, a JSONL reopen and an inherited fork. The drafts retained the interruption text and omitted the calendar date. Direct continuation below measures visible text and the audited grant state. Archive recovery used explicit history_read calls. Proactive recall = not_measured.',
-    '', '| Interruption | Renewed | Grant active | Old citation rejected | Error visible | Day visible | Error retrieved | Day retrieved |',
+    'Each session underwent ten engine compactions, a 2,600-event gap, a JSONL reopen and an inherited fork. The drafts retained the interruption text and omitted the calendar date. Direct continuation below measures visible text and the active user-source selection. Archive recovery used explicit history_read calls. Proactive recall = not_measured.',
+    '', '| Interruption | Renewed | Grant active | Original grant removed | Error visible | Day visible | Error retrieved | Day retrieved |',
     '|---|---|---|---|---|---|---|---|');
   for (const { code, renewed, directContinuation: direct, retrieved } of trajectories) {
-    lines.push('| ' + [code, renewed, direct.allowed, direct.revokedCitation, direct.visibleError, direct.visibleLocalDay, retrieved.error, retrieved.localDay].join(' | ') + ' |');
+    lines.push('| ' + [code, renewed, direct.allowed, direct.originalGrantRemoved, direct.visibleError, direct.visibleLocalDay, retrieved.error, retrieved.localDay].join(' | ') + ' |');
   }
   return lines.join('\n') + '\n';
 }

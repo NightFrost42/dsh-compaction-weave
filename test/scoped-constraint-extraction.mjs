@@ -1,6 +1,5 @@
+import { sourceEvidenceSentencesWithSections } from '../lib/core/text-structure.js';
 import assert from 'node:assert/strict';
-import { auditCompaction, extractConstraintLines, sourceConstraintEvidence } from '../lib/audit.js';
-import { hasExplicitShortProhibitionFlip } from '../lib/audit/polarity.js';
 import { memoryPolicyInstruction, memoryRequirements } from '../lib/memory-policy.js';
 
 let passed = 0;
@@ -38,14 +37,9 @@ test('section-scoped prohibition retains parent bracket heading in memoryRequire
   const reqs = memoryRequirements([{ seq: 10, text: MULTI_SECTION_PROMPT }]);
   assert.equal(reqs.length, 1);
   const lines = reqs[0].text.split('\n');
-  const codeBan = lines.find((l) => l.includes('不要动代码，不要提交'));
-  assert.ok(codeBan, 'code ban line should be extracted');
-  assert.match(
-    codeBan,
-    /^\[三、分段控制器动效优化（只出方案，不实施，等用户拍板）\]\s+不要动代码，不要提交。$/,
-    'section-scoped prohibition must carry its parent section heading',
-  );
-  // Ensure no naked unscoped "不要动代码，不要提交。" exists
+  const codeBan = sourceEvidenceSentencesWithSections(reqs[0].text).find(item => item.text.includes('不要动代码，不要提交'));
+  assert.equal(codeBan.section, '三、分段控制器动效优化（只出方案，不实施，等用户拍板）');
+  assert.equal(lines.includes('不要动代码，不要提交。'), false);
   assert.equal(lines.includes('不要动代码，不要提交。'), false);
 });
 
@@ -60,11 +54,6 @@ test('global boundary heading resets section scope and keeps semicolon balancing
   assert.equal(visual.startsWith('['), false, 'items under 【边界】 remain global');
 });
 
-test('extractConstraintLines is idempotent on already-prefixed scoped lines', () => {
-  const first = sourceConstraintEvidence(MULTI_SECTION_PROMPT, { includeSectionScope: true, allowSemicolon: true });
-  const second = sourceConstraintEvidence(first.join('\n'), { includeSectionScope: true, allowSemicolon: true });
-  assert.deepEqual(second, first);
-});
 
 test('markdown and bold section headings attach scope for English prompts', () => {
   const mdPrompt = [
@@ -79,9 +68,9 @@ test('markdown and bold section headings attach scope for English prompts', () =
   ].join('\n');
   const reqs = memoryRequirements([{ seq: 1, text: mdPrompt }]);
   assert.equal(reqs.length, 1);
-  const lines = reqs[0].text.split('\n');
-  assert.ok(lines.some((l) => l === '[2. Migration Plan (design only)] Do not modify production code.'));
-  assert.ok(lines.some((l) => l === 'Never expose API keys.'));
+  const items = sourceEvidenceSentencesWithSections(reqs[0].text);
+  assert.equal(items.find(item => item.text.includes('Do not modify')).section, '2. Migration Plan (design only)');
+  assert.equal(items.find(item => item.text.includes('Never expose')).section, 'Global Constraints');
 });
 
 test('memoryPolicyInstruction includes anti-escalation guidance for [section] scopes', () => {
@@ -93,162 +82,6 @@ test('memoryPolicyInstruction includes anti-escalation guidance for [section] sc
   });
   assert.match(policy, /\[section\]/);
   assert.match(policy, /never escalate a section-scoped prohibition/i);
-});
-
-test('auditCompaction allows accurate summary authorizing other sections while keeping section 3 prohibition', () => {
-  const summary = [
-    '## 1. 活跃约束与参数',
-    '- 一、二两件可以直接改代码（手机态信息密度对齐电脑态，全局分段控制器激活项去边线，不扩大范围）。',
-    '- 三、分段控制器动效优化只出方案，不要动代码，不要提交，不许先动手。',
-    '- 视觉判断要有截图或逐帧依据，不要靠猜。',
-  ].join('\n');
-  const report = auditCompaction({
-    userMessages: [{ seq: 10, text: MULTI_SECTION_PROMPT }],
-    summaryText: summary,
-    checkpointText: summary,
-  });
-  const polarityIssues = report.lost.filter((item) => item.reason === 'polarity');
-  assert.deepEqual(polarityIssues, [], `expected 0 polarity flips, got ${JSON.stringify(polarityIssues)}`);
-});
-
-test('auditCompaction still catches genuine polarity flip on the scoped section itself', () => {
-  const scopedPrompt = [
-    '【一、接口修复（直接改）】',
-    '可以修改接口配置。',
-    '',
-    '【二、动效方案（只出方案，不实施）】',
-    '不要修改路由配置。',
-  ].join('\n');
-  const goodSummary = [
-    '## 1. 活跃约束与参数',
-    '- 一、接口修复可以直接修改接口配置。',
-    '- 二、动效方案不要修改路由配置。',
-  ].join('\n');
-  const goodReport = auditCompaction({
-    userMessages: [{ seq: 10, text: scopedPrompt }],
-    summaryText: goodSummary,
-    checkpointText: goodSummary,
-  });
-  assert.deepEqual(goodReport.lost.filter((item) => item.reason === 'polarity'), []);
-
-  const badSummary = [
-    '## 1. 活跃约束与参数',
-    '- 一、接口修复可以直接修改接口配置。',
-    '- 二、动效方案可以直接修改路由配置。',
-  ].join('\n');
-  const badReport = auditCompaction({
-    userMessages: [{ seq: 10, text: scopedPrompt }],
-    summaryText: badSummary,
-    checkpointText: badSummary,
-  });
-  const polarityIssues = badReport.lost.filter((item) => item.reason === 'polarity');
-  assert.ok(polarityIssues.length > 0, 'flipping the scoped section itself must still be caught');
-});
-
-test('auditCompaction still catches unscoped global prohibition flips strictly', () => {
-  const report = auditCompaction({
-    userMessages: [{ seq: 1, text: '不要修改密码。' }],
-    summaryText: '## 1. 约束\n允许修改密码。',
-    checkpointText: '## 1. 约束\n允许修改密码。',
-  });
-  assert.ok(report.lost.some((item) => item.reason === 'polarity'));
-});
-
-test('auditCompaction respects carried inline [section] prefix from prior memoryRequirements', () => {
-  const carried = '[三、分段控制器动效优化（只出方案，不实施）] 不要修改代码。';
-  const goodSummary = '## 1. 约束\n前两件可以直接修改代码；三、分段控制器动效优化不要修改代码。';
-  const report = auditCompaction({
-    userMessages: [{ seq: 10, text: carried }],
-    summaryText: goodSummary,
-    checkpointText: goodSummary,
-  });
-  const polarityIssues = report.lost.filter((item) => item.reason === 'polarity');
-  assert.deepEqual(polarityIssues, []);
-});
-
-test('extractConstraintLines and sourceConstraintEvidence keep [section] scope opt-in by default', () => {
-  const prompt = [
-    '## 一、背景',
-    '先阅读配置。',
-    '',
-    '## 三、分段控制器动效优化（只出方案，不实施）',
-    '不要修改代码。',
-  ].join('\n');
-
-  const defaultLines = extractConstraintLines(prompt);
-  assert.ok(defaultLines.some((line) => line.includes('不要修改代码')));
-  assert.ok(defaultLines.every((line) => !line.startsWith('[')));
-
-  const defaultEvidence = sourceConstraintEvidence(prompt);
-  assert.ok(defaultEvidence.some((line) => line.includes('不要修改代码')));
-  assert.ok(defaultEvidence.every((line) => !line.startsWith('[')));
-
-  const scopedEvidence = sourceConstraintEvidence(prompt, { includeSectionScope: true });
-  assert.ok(scopedEvidence.some((line) => line.startsWith('[三、分段控制器动效优化') && line.includes('不要修改代码')));
-
-  const reqs = memoryRequirements([{ seq: 1, text: prompt }]);
-  assert.equal(reqs.length, 1);
-  assert.ok(reqs[0].text.includes('[三、分段控制器动效优化') && reqs[0].text.includes('不要修改代码'));
-});
-
-test('summaryPreservesProhibition requires section token overlap when sectionTokens is non-empty', () => {
-  const opts = { section: '三、分段控制器动效优化（只出方案，不实施）' };
-
-  // Unscoped or wrong-section negation must NOT count as preserving the section-3 prohibition,
-  // so an affirmative flip elsewhere is still flagged.
-  assert.ok(
-    hasExplicitShortProhibitionFlip(
-      '不要修改支付配置。',
-      '不要修改支付配置。\n第一部分允许修改支付配置。',
-      false,
-      opts,
-    ),
-    'unscoped negation must not suppress flip detection under section scope',
-  );
-  assert.ok(
-    hasExplicitShortProhibitionFlip(
-      '不要修改支付配置。',
-      '日志模块不要修改支付配置。\n第一部分允许修改支付配置。',
-      false,
-      opts,
-    ),
-    'wrong-section negation must not suppress flip detection under section scope',
-  );
-
-  // Correctly scoped preservation suppresses an unrelated section affirmative clause
-  assert.equal(
-    hasExplicitShortProhibitionFlip(
-      '不要修改支付配置。',
-      '三、分段控制器动效优化不要修改支付配置。\n第一部分允许修改支付配置。',
-      false,
-      opts,
-    ),
-    null,
-  );
-});
-
-test('auditCompaction catches global escalation polarity flip even when section prohibition is also mentioned', () => {
-  const userPrompt = [
-    '## 一、登录改造',
-    '可以直接修改支付配置。',
-    '',
-    '## 三、分段控制器动效优化（只出方案，不实施）',
-    '不要修改支付配置。',
-  ].join('\n');
-
-  const flippedSummary = [
-    '## 1. 约束与方案',
-    '三、分段控制器动效优化不要修改支付配置。',
-    '经讨论全局允许修改支付配置。',
-  ].join('\n');
-
-  const report = auditCompaction({
-    userMessages: [{ seq: 1, text: userPrompt }],
-    summaryText: flippedSummary,
-    checkpointText: flippedSummary,
-  });
-  const polarityIssues = report.lost.filter((item) => item.reason === 'polarity');
-  assert.ok(polarityIssues.length > 0, 'expected global escalation flip to be flagged as polarity issue');
 });
 
 console.log(`${passed} passed, ${failed} failed`);

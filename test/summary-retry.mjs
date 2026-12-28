@@ -47,11 +47,11 @@ for(const retryCount of [0,1,2,4])await test('configured-retry-count-'+retryCoun
 await test('default-is-three-total-attempts',async()=>{const f=fixture(()=>err('ECONNRESET'));await assert.rejects(summarizeWithChain(f.args),e=>e.summaryAttempts===3);assert.equal(f.calls.length,3);});
 await test('partial-response-not-merged-into-next-attempt',async()=>{const f=fixture(n=>n===1?'partial-reset':'accepted');const r=await summarizeWithChain(f.args);assert.equal(r.rawText,'accepted');assert.equal(f.calls.length,2);assert.deepEqual(f.calls[0].messages,f.calls[1].messages);});
 await test('content-retry-keeps-source-prefix-and-supplies-repair-feedback',async()=>{
- const f=fixture(n=>n<3?'invalid':'accepted',{validate:r=>({ok:r.rawText==='accepted',code:'CONSTRAINT_LOST',message:'Retain production constraint',audit:{lost:[{seq:1,line:'Never change production data.',reason:'coverage'}]}})});
- const r=await summarizeWithChain(f.args);assert.equal(r.rawText,'accepted');assert.equal(f.calls.length,3);assert.deepEqual(f.calls[0].messages[0],f.calls[2].messages[0]);assert.match(JSON.stringify(f.calls[1].messages.at(-1)),/CONSTRAINT_LOST|Retain production constraint/);
+ const f=fixture(n=>n<3?'invalid':'accepted',{validate:r=>({ok:r.rawText==='accepted',code:'SUMMARY_STRUCTURE_INVALID',message:'Missing heading'})});
+ const r=await summarizeWithChain(f.args);assert.equal(r.rawText,'accepted');assert.equal(f.calls.length,3);assert.deepEqual(f.calls[0].messages[0],f.calls[2].messages[0]);assert.match(JSON.stringify(f.calls[1].messages.at(-1)),/SUMMARY_STRUCTURE_INVALID|Retain production constraint/);
 });
-await test('fallback-and-repair-share-one-attempt-limit',async()=>{const f=fixture(()=> 'invalid',{validate:()=>({ok:false,code:'CONSTRAINT_POLARITY_LOST',message:'opposite meaning'})});f.args.chain.targets.push({provider:'fallback',model:'test'});await assert.rejects(summarizeWithChain(f.args),e=>e.summaryAttempts===3);assert.deepEqual(f.calls.map(x=>x.provider),['fixture','fallback','fixture']);});
-await test('zero-retries-disables-correction-too',async()=>{const f=fixture(()=> 'invalid',{retryCount:0,validate:()=>({ok:false,code:'CONSTRAINT_LOST'})});await assert.rejects(summarizeWithChain(f.args));assert.equal(f.calls.length,1);});
+await test('fallback-and-repair-share-one-attempt-limit',async()=>{const f=fixture(()=> 'invalid',{validate:()=>({ok:false,code:'SUMMARY_STRUCTURE_INVALID',message:'opposite meaning'})});f.args.chain.targets.push({provider:'fallback',model:'test'});await assert.rejects(summarizeWithChain(f.args),e=>e.summaryAttempts===3);assert.deepEqual(f.calls.map(x=>x.provider),['fixture','fallback','fixture']);});
+await test('zero-retries-disables-correction-too',async()=>{const f=fixture(()=> 'invalid',{retryCount:0,validate:()=>({ok:false,code:'SUMMARY_STRUCTURE_INVALID'})});await assert.rejects(summarizeWithChain(f.args));assert.equal(f.calls.length,1);});
 for(const status of [401,403,400,404,422])await test('http-'+status+'-does-not-retry',async()=>{const f=fixture(()=>err('HTTP_ERROR',{status}));await assert.rejects(summarizeWithChain(f.args));assert.equal(f.calls.length,1);});
 for(const status of [408,429,502,503])await test('http-'+status+'-retries',async()=>{const f=fixture(n=>n===1?err('HTTP_ERROR',{status}):'accepted');assert.equal((await summarizeWithChain(f.args)).rawText,'accepted');assert.equal(f.calls.length,2);});
 for(const callback of ['beforeRequest','afterRequest'])await test(callback+'-storage-error-never-retried',async()=>{const disk=err('ENOSPC');const f=fixture(()=> 'accepted',{[callback]:()=>{throw disk;}});await assert.rejects(summarizeWithChain(f.args),e=>e===disk);assert.equal(f.calls.length,callback==='beforeRequest'?0:1);});
@@ -437,7 +437,7 @@ await test('p2-non-thinking-model-clamps-truncation-escalation-to-declared-maxOu
   assert.equal(noCapCalls[1].maxTokens, 8192, 'retry without capacity must still clamp to resolveModelInfo.maxOutputTokens=8192');
 });
 
-await test('reconstruct-queued-abort-preserves-baseline-microtask-timing', async () => {
+await test('validation-queued-abort-preserves-baseline-microtask-timing', async () => {
   const controller = new AbortController();
   const abortReason = Object.assign(new Error('cancelled-during-reconstruct'), { code: 'ABORTED' });
   const extraGenerationBudget = { used: 0, max: 2 };
@@ -463,12 +463,11 @@ await test('reconstruct-queued-abort-preserves-baseline-microtask-timing', async
       retryDelayMs: 0,
       language: 'en',
       extraGenerationBudget,
-      validate: () => ({ ok: false, code: 'CONSTRAINT_LOST', message: 'missing rule' }),
-      reconstruct: () => {
-        queueMicrotask(() => controller.abort(abortReason));
-        return null;
+      validate: () => ({ ok: false, code: 'SUMMARY_STRUCTURE_INVALID' }),
+      onAttemptError: (error) => {
+        attemptErrors.push(error.code);
+        if (!controller.signal.aborted) queueMicrotask(() => controller.abort(abortReason));
       },
-      onAttemptError: (error) => attemptErrors.push(error?.code),
     },
     signal: controller.signal,
   }).then(
@@ -480,7 +479,7 @@ await test('reconstruct-queued-abort-preserves-baseline-microtask-timing', async
   assert.equal(res.error?.code, 'ABORTED');
   assert.equal(calls, 1, 'must not dispatch a second LLM attempt after queued abort');
   assert.equal(extraGenerationBudget.used, 1, 'matches a9c1bee microtask order where catch runs before queued abort');
-  assert.deepEqual(attemptErrors, ['CONSTRAINT_LOST', 'ABORTED']);
+  assert.deepEqual(attemptErrors, ['SUMMARY_STRUCTURE_INVALID', 'ABORTED']);
 });
 
 await test('async-validate-rejection-abort-preserves-signal-reason-and-budget', async () => {

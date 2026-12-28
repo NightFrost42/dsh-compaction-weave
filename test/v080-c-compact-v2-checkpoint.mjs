@@ -4,7 +4,6 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { auditCompaction } from '../lib/audit.js';
 import {
   CHECKPOINT_TEMPLATE_VERSION,
   compileAndValidateCheckpoint,
@@ -879,22 +878,6 @@ await test('c-fix-8k-continuation-workreport-strip-and-deferral-vs-hardwall', as
 
 // ── Test 9: C-fix regression — polarity ACTION_VERB_FAMILIES word boundary & semicolon split ──
 
-await test('c-fix-polarity-word-boundary-and-semicolon-split-b10-airline7', () => {
-  // B10/airline:7: must not false-trigger polarity flip across semicolon-split independent clause or substring 'rm' in 'confirm'
-  const b10Pass = auditCompaction({
-    userMessages: [{ seq: 1, text: 'Always confirms the facts before offering compensation.' }],
-    summaryText: 'Do not offer compensation unless the customer explicitly asks; if they do, confirm facts first.',
-  });
-  assert.equal(b10Pass.polarityFlips, 0);
-  assert.deepEqual(b10Pass.lost.filter((i) => i.reason !== 'coverage'), []);
-
-  // True direct positive-imperative flip must still remain strictly blocked
-  const realFlip = auditCompaction({
-    userMessages: [{ seq: 2, text: 'Always delete temporary build cache.' }],
-    summaryText: 'Never delete temporary build cache.',
-  });
-  assert.ok(realFlip.polarityFlips > 0, 'true imperative flip must still block');
-});
 
 const passed = results.filter((r) => r.pass).length;
 const failed = results.filter((r) => !r.pass).length;

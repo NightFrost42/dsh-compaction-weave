@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { sourceEvidenceSentences } from '../lib/audit/clauses.js';
+import { sourceEvidenceSentences } from '../lib/core/text-structure.js';
 import { checkCheckpointSizeReduction } from '../lib/checkpoint-compile.js';
 import { resolveConfig } from '../lib/config.js';
 import { resolvePathInsideWorkspace, resolveSessionRootRecords } from '../lib/disk-liveness.js';
@@ -334,6 +334,8 @@ await test('P0-2-multimodal-image-only-replay-and-cancellation-guard', () => {
       fragmentHash: createHash('sha256').update('Never skip SHA-256.').digest('hex'),
       sourceSha256: srcHash,
       bySha256: byHash,
+      sourcePart: { block: 0, start: 0, end: m4.text.length },
+      byFragmentHash: createHash('sha256').update(m5.text).digest('hex'),
     },
   ];
   const restored = restoreRetiredDecisionsBatch([{ checkpointSeq: 6, decisions }], sessionA);

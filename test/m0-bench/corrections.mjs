@@ -1,12 +1,11 @@
 // R103 单条边界与长消息配对。只编译固定草稿，不生成模型答案。
-// 先验证原文的两种计量，再分开测第 4 节、近期窗口和前台审计。
+// 先验证原文的两种计量，再分开测第 4 节、近期窗口和扩展窗口。
 // 组合边界保留默认结果，隔离实验只移除伴随的字节限制。
 import assert from 'node:assert/strict';
 import { DEFAULT_CONFIG as policy, resolveEffectivePreserveUserTokens, resolveMaxSingleQuoteTokens,
   resolvePreserveQuoteByteLimits } from '../../lib/config.js';
 import { selectSessionMemory } from '../../lib/region.js';
 import { approxTokens, blocksToText } from '../../lib/meter.js';
-import { audit } from '../../lib/engine/audit-runner.js';
 import { buildSpanCheckpointWithMetadata } from '../../lib/engine/checkpoint-build.js';
 import { estimateCheckpointTokens } from '../../lib/engine/routing-budget.js';
 import { compileAndValidateCheckpoint } from '../../lib/checkpoint-compile.js';
@@ -56,12 +55,11 @@ export function runBoundary(input) {
   const isolated = selectSessionMemory(session, seqs, {
     ...limits, maxBytes: Infinity, maxSingleQuoteBytes: Infinity, includeRecentDirectSpan: true,
   });
-  const report = audit(engine, session, seqs, '已阅读。', 'boundary', [], policy);
   const actual = { section4: base.preserved.length > 0, recent: base.recentWindowSeqs.has(0),
-    extended: extended.recentWindowSeqs.has(0), hard: report.lost.length, soft: report.softCoverageCount };
+    extended: extended.recentWindowSeqs.has(0) };
   const enforced = measured.tokens <= 1024;
   return { expected: { section4: measured.tokens <= 384 && measured.bytes <= 2304,
-    recent: measured.tokens <= 384, extended: enforced, hard: enforced ? 2 : 0, soft: enforced ? 0 : 2 },
+    recent: measured.tokens <= 384, extended: enforced },
     actual, evidence: { ...measured, thresholdTokens: spec.thresholdTokens,
       boundary: combined ? 'combined_boundary' : 'isolated', isolatedTokenSelection: isolated.preserved.length > 0,
       isolatedExtended: isolated.recentWindowSeqs.has(0),
@@ -93,18 +91,15 @@ function computeDraftEvidence(common, selection, sentence, input, compile) {
     '<weave_s2>已阅读。</weave_s2>\n<weave_s3>待确认。</weave_s3>', { language: 'zh' });
   const result = compile({
     ...common, rawText, language: 'zh', format: 'v2', memorySelection: selection, progressSelection: progress,
-    expectedUserMessages: [...selection.active, ...selection.retained],
-    buildBlocks: (summaryBlocks, summaryText, pinnedRules, options) =>
-      buildSpanCheckpointWithMetadata(engine, { ...common, summaryBlocks, summaryText, pinnedRules, ...options,
+    buildBlocks: (summaryBlocks, summaryText, options) =>
+      buildSpanCheckpointWithMetadata(engine, { ...common, summaryBlocks, summaryText, ...options,
         progress, workReport: scopeWorkReport(collectWorkReport(session, seqs), progress) }),
     estimateTokens: engine._estimateCheckpointTokens,
-    runAudit: ({ rawText, blocks }) => audit(engine, session, seqs, rawText, 'probe', blocks, policy),
   });
   const section = validateSummaryStructure(result.rawText ?? '', { language: 'zh', format: 'v2' });
   const text = blocksToText(result.blocks);
   return { code: result.code ?? null, section4: section.userSectionBody?.includes(input.latest) ?? false,
-    oldOnly: text.includes(input.previous) && !text.includes(input.value),
-    hard: result.audit?.lost?.length, soft: result.audit?.softCoverageCount };
+    oldOnly: text.includes(input.previous) && !text.includes(input.value) };
 }
 
 // 编译三个冻结草稿，返回接受情况与生产错误码，不写会话或归档。

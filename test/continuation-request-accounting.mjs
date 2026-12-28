@@ -67,13 +67,13 @@ await test('completed-but-rejected-summary-counts-with-usage-and-without-an-adop
   summaryActivity, agent:{session:{}}, chain:{targets:[{provider:'p',model:'m'}]},
   input:{messages:[{role:'user',content:[{type:'text',text:'synthetic history'}]}]},
   signal:new AbortController().signal,
-  options:{retryCount:0,retryDelayMs:0,maxTokens:512,timeoutMs:5000,validate:()=>({ok:false,code:'CONSTRAINT_LOST'})},
+  options:{retryCount:0,retryDelayMs:0,maxTokens:512,timeoutMs:5000,validate:()=>({ok:false,code:'SUMMARY_STRUCTURE_INVALID'})},
   ctx:{llm:{async *stream() {
    calls++;
    yield {type:'text-delta',text:NOTES};
    yield {type:'finish',kind:'stop',usage:{inputTokens:42,outputTokens:20,cacheReadTokens:18}};
   }}},
- }), error => error.code === 'CONSTRAINT_LOST');
+ }), error => error.code === 'SUMMARY_STRUCTURE_INVALID');
  assert.equal(calls, 1);
  expectActivity(summaryActivity, {requests:1,readReports:1,readTokens:18});
 });

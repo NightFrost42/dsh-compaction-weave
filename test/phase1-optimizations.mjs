@@ -265,25 +265,25 @@ await test('standard-checkpoint-exposes-archive-pointer-only-when-history-tools-
   }
 });
 
-await test('single-pass-commit-validation-runs-audit-once-per-accepted-summary', async () => {
+await test('single-pass-commit-validation-builds-checkpoint-once-per-accepted-summary', async () => {
   const f = createFixture();
   try {
     f.addSystem('Stable system.');
     f.addUser('Keep integer cents.');
     f.addAssistant('Diagnostic work. '.repeat(350));
 
-    let auditCount = 0;
-    const origAudit = f.engine._audit.bind(f.engine);
-    f.engine._audit = (...args) => {
-      auditCount += 1;
-      return origAudit(...args);
+    let buildCount = 0;
+    const origBuild = f.engine._buildSpanCheckpointWithMetadata.bind(f.engine);
+    f.engine._buildSpanCheckpointWithMetadata = (...args) => {
+      buildCount += 1;
+      return origBuild(...args);
     };
 
     await f.engine._compactRegionCore(f.surface.nodes[1], f.surface.nodes.at(-1), f.agent, new AbortController().signal, {
       manual: true,
       policy: f.engine.config,
     });
-    assert.equal(auditCount, 1);
+    assert.equal(buildCount, 1);
   } finally {
     await rm(f.root, { recursive: true, force: true });
   }

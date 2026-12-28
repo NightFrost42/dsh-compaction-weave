@@ -4,7 +4,7 @@ import {clearResumableCompaction} from '../lib/state.js';
 import fs from 'node:fs';import {syncBuiltinESMExports} from 'node:module';
 import {mkdtemp,readFile,readdir} from 'node:fs/promises';import {join} from 'node:path';import {tmpdir} from 'node:os';import {randomUUID} from 'node:crypto';
 import {WeaveCompactionEngine} from '../lib/engine.js';import {resolveConfig} from '../lib/config.js';import {approxTokens,blocksToText} from '../lib/meter.js';
-import {hasContinuation,residentConstraints,sourcePages,continuationEligible,renderRequirements,renderContinuation} from '../lib/continuation.js';import {auditCompaction,sourceConstraintEvidence} from '../lib/audit.js';import {collectRecentUserMessages} from '../lib/region.js';import {__test as toolsTest} from '../lib/tools.js';
+import {hasContinuation,residentConstraints,sourcePages,continuationEligible,renderRequirements,renderContinuation} from '../lib/continuation.js';import {collectRecentUserMessages} from '../lib/region.js';import {__test as toolsTest} from '../lib/tools.js';
 const rows=[];async function test(name,fn){try{await fn();rows.push({name,pass:true});}catch(e){rows.push({name,pass:false,error:e.message,stack:e.stack});}}
 const NOTES='## Goal\nContinue the diagnostics.\n## State\nEvidence remains archived.\n## Next\nReview results.\n## Uncertain\nPending runtime verification.';
 async function fixture(extra={},response=NOTES){
@@ -54,21 +54,11 @@ await test('commit-cleanup-interruption-reconciles-without-new-requests',async()
 await test('concurrent-tail-during-summary-remains-live',async()=>{let f;f=await fixture({},(o,n)=>{if(n===1)f.add('CONCURRENT TAIL');return NOTES;});const r=await f.run();assert.ok(JSON.stringify(f.request()).includes('CONCURRENT TAIL'));assert.ok(!r.shadowedSeqs.includes(f.surface.nodes.at(-1)));});
 await test('concurrent-source-mutation-refused-at-commit',async()=>{let f;f=await fixture({},(o,n)=>{if(n===1)f.events[1].data.content[0].text+='mutation';return NOTES;});await assert.rejects(f.run(),e=>e.code==='CONTINUATION_PENDING_SOURCE_CHANGED');assert.equal(f.surface.replaceGeneration,0);});
 await test('cancelled-prepared-work-retains-progress-and-source',async()=>{const c=new AbortController();let f;f=await fixture({},(o,n)=>{if(n===3)c.abort();return NOTES;});await assert.rejects(f.engine._compactNowInner(f.agent,c.signal,undefined,true));assert.equal(f.surface.replaceGeneration,0);assert.ok(pending(f));const r=await f.run();assert.ok(r.continuation.resumedPages>=2);});
-await test('preflight-hard-failure-does-not-pin-unpaid-source',async()=>{const f=await fixture({continuationMaxBytes:4096});f.add('必须保留参数 '+ 'A'.repeat(6000));await assert.rejects(f.run());assert.equal(f.calls.length,0);assert.equal(pending(f),undefined);});
-await test('reference-requirements-stay-out-of-resident-user-rules',()=>{const messages=[{seq:1,text:'不要删除文件。\n必须保留原记录。'},{seq:2,text:'不要删除文件。\n必须保留原记录。'},{seq:3,text:'不要删除文件。'},{seq:4,text:'不要删除文件。'}];const session={eventAt:seq=>({type:'user/message',data:{source:{kind:seq<3?'runtime-context':seq===3?'user':'unknown'}}})};const residents=residentConstraints(messages,session),text=renderRequirements(residents);assert.equal((text.match(/不要删除文件/g)||[]).length,2);assert.ok(!text.includes('必须保留原记录'));assert.deepEqual(residents.map(x=>x.seq),[3,4]);});
-await test('unique-conditional-line-is-never-merged-by-keywords',()=>{const messages=[{seq:1,text:'如果报告提到它，不要写库。'},{seq:2,text:'如果报告未提到它，不要写库。'}];const residents=residentConstraints(messages,{eventAt:()=>({data:{source:{kind:'runtime-context'}}})});const text=renderRequirements(residents);for(const m of messages)assert.ok(text.includes(m.text));});
+await test('preflight-hard-failure-does-not-pin-unpaid-source',async()=>{const f=await fixture({continuationMaxBytes:4096});f.add('必须保留参数 '+ ('A'.repeat(1499)+'\n').repeat(4));await assert.rejects(f.run());assert.equal(f.calls.length,0);assert.equal(pending(f),undefined);});
+await test('reference-requirements-stay-out-of-resident-user-rules',()=>{const messages=[{seq:1,text:'不要删除文件。\n必须保留原记录。'},{seq:2,text:'不要删除文件。\n必须保留原记录。'},{seq:3,text:'不要删除文件。'},{seq:4,text:'不要删除文件。'}];const session={eventAt:seq=>({type:'user/message',data:{content:[{type:'text',text:messages[seq-1].text}],source:{kind:seq<3?'runtime-context':seq===3?'user':'unknown'}}})};const residents=residentConstraints(messages,session),text=renderRequirements(residents);assert.equal((text.match(/不要删除文件/g)||[]).length,1);assert.ok(!text.includes('必须保留原记录'));assert.deepEqual(residents.map(x=>x.seq),[3]);});
+await test('unique-conditional-line-is-never-merged-by-keywords',()=>{const messages=[{seq:1,text:'如果报告提到它，不要写库。'},{seq:2,text:'如果报告未提到它，不要写库。'}];const residents=residentConstraints(messages);const text=renderRequirements(residents);for(const m of messages)assert.ok(text.includes(m.text));});
 await test('three-generations-archive-references-and-keep-live-user-rules',async()=>{const f=await fixture();for(let i=0;i<3;i++){const m=f.add('不要删除原始记录。\n必须保留归档。');m.data.source.kind='runtime-context';f.add('observation '.repeat(9000));const result=await f.run();const residents=collectRecentUserMessages(f.session,f.surface.nodes);assert.ok(!residents.some(x=>x.seq===m.seq));const span=await f.engine.archive.readSpan(f.session.id,result.compactionId);assert.ok(span.ok);assert.ok(span.entries.some(x=>x.seq===m.seq&&x.text.includes('不要删除原始记录')));const current=f.request().at(-1).content[0].text;assert.ok(!current.includes('不要删除原始记录'));assert.match(current,/如果报告提到它，不要写库/);}assert.equal(f.surface.replaceGeneration,3);});
-for(const [name,source,summary,good] of [
- ['negative-paraphrase','不要跳步。','按顺序不跳步。',true],
- ['using-negative','不要用本地模型判断。','不用本地模型判断。',true],
- ['quoted-independent','大规模替换必须排除标识符。','「不要跳步」「不要一批改十个地方再一起验」「大规模替换必须排除标识符」。',true],
- ['real-reversal','不要跳步。','可以跳步。',false],
- ['quoted-real-reversal','不要写库。','「不要跳步」。必须写库。',false],
- ['changed-number','timeout: 7s','timeout: 8s',false],
- ['conditional-paraphrase','如果报告提到它，不要写库。','当报告提到它时，不要写库。',true],
-])await test(name,()=>{const r=auditCompaction({userMessages:[{seq:1,text:source}],summaryText:summary,checkpointText:source,includeAllConflicts:true});assert.equal(r.lost.length===0,good,JSON.stringify(r.lost));});
-await test('bold-preserved-requirement-satisfies-source-coverage',()=>{const source='不要**跳步**。';assert.equal(auditCompaction({userMessages:[{seq:1,text:source}],summaryText:'Review evidence.',checkpointText:source}).lost.length,0);assert.ok(auditCompaction({userMessages:[{seq:1,text:source}],summaryText:'可以跳步。',checkpointText:source}).lost.some(x=>x.reason==='polarity'));});
-await test('unused-observation-is-not-promoted-to-a-command',()=>{const source='真正的问题是**写了不用、存了看不见**。';assert.deepEqual(residentConstraints([{seq:1,text:source}]),[]);});
+await test('unclassified-observation-is-kept-verbatim',()=>{const source='真正的问题是**写了不用、存了看不见**。';assert.equal(residentConstraints([{seq:1,text:source}])[0].text,source);});
 await test('manual-budget-renewal-completes-and-settles-same-pending-job',async()=>{
  let failing=true;const f=await fixture({continuationMaxExtraCalls:1},(o,n)=>n<=2||!failing?NOTES:Object.assign(new Error('transport'),{code:'ECONNRESET'}));
  await assert.rejects(f.run());const original=pending(f);await assert.rejects(resumeAuto(f));
@@ -99,15 +89,15 @@ await test('manual-policy-migration-keeps-paid-ledger-and-does-not-reuse-old-not
  assert.notEqual(r.continuation.progressKey,original.progressKey);assert.equal(r.continuation.resumedPages,0);assert.equal(r.continuation.totalRequests,f.calls.length);assert.ok(r.continuation.priorProgressKeys.includes(original.progressKey));assert.equal(r.continuation.requestUsage.length,f.calls.length);
  const {ContinuationProgressStore}=await import('../lib/continuation-progress.js');const old=new ContinuationProgressStore(join(f.root,'continuation-progress'),f.session.id,original.progressKey).read();assert.equal(old.data.calls.length,count);assert.equal(old.data.next,1);assert.equal(engine.sessionState.read(f.session.id).continuationPending,undefined);
 });
-await test('new-tail-cancellation-invalidates-paid-notes-without-automatic-restart',async()=>{
+await test('new-tail-binding-override-invalidates-paid-notes-without-automatic-restart',async()=>{
  let failAfterPage=true;const f=await fixture({},(o,n)=>failAfterPage&&n>1?Object.assign(new Error('transport'),{code:'ECONNRESET'}):NOTES);
- f.add('生成地图。');await assert.rejects(f.run());const key=pending(f).progressKey,count=f.calls.length;
- f.add('取消生成地图。');await assert.rejects(resumeAuto(f),e=>e.code==='CONTINUATION_PENDING_POLICY_CHANGED');assert.equal(f.calls.length,count);
- failAfterPage=false;const r=await f.run();assert.notEqual(r.continuation.progressKey,key);assert.ok(!JSON.stringify(f.request().filter(m=>m.source?.kind==='compact-checkpoint')).includes('生成地图'));assert.equal(r.continuation.totalRequests,f.calls.length);
+ f.add('map=true');await assert.rejects(f.run());const key=pending(f).progressKey,count=f.calls.length;
+ f.add('map=false');await assert.rejects(resumeAuto(f),e=>e.code==='CONTINUATION_PENDING_POLICY_CHANGED');assert.equal(f.calls.length,count);
+ failAfterPage=false;const r=await f.run();assert.notEqual(r.continuation.progressKey,key);assert.ok(!JSON.stringify(f.request().filter(m=>m.source?.kind==='compact-checkpoint')).includes('map=true'));assert.equal(r.continuation.totalRequests,f.calls.length);
 });
 
 await test('new-active-tail-requirement-pauses-before-reusing-incompatible-paid-notes',async()=>{
- const f=await interrupted();await assert.rejects(f.run());const old=structuredClone(pending(f)),count=f.calls.length;f.add('Do not restart production.');
+ const f=await interrupted();await assert.rejects(f.run());const old=structuredClone(pending(f)),count=f.calls.length;f.add('production.restart=false');
  await assert.rejects(resumeAuto(f),e=>e.code==='CONTINUATION_PENDING_POLICY_CHANGED');assert.equal(f.calls.length,count);assert.equal(pending(f).progressKey,old.progressKey);assert.equal(f.surface.replaceGeneration,0);
  const r=await f.run();assert.ok(r.continuation.priorProgressKeys.includes(old.progressKey));assert.equal(r.continuation.totalRequests,f.calls.length);
 });

@@ -5,24 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import {
-  auditCompaction,
-  extractConstraintLines,
-  sourceConstraintEvidence,
-} from '../lib/audit.js';
-import {
-  scopesCompatible,
-} from '../lib/audit/clauses.js';
-import {
-  isSingleLineCodeStatement,
-  normalize,
-  stripCodeAndCommentBlocks,
-} from '../lib/audit/normalize.js';
-import { numericFacts } from '../lib/audit/numeric.js';
-import {
-  classifyBlockingAuditLost,
-  diagnoseHeuristicFallbackVerdict,
-} from '../lib/audit-fallback.js';
+import { stripCodeAndCommentBlocks } from '../lib/core/text-structure.js';
 import {
   DEFAULT_CONFIG,
   EXPLICIT_CONFIG_KEYS,
@@ -32,7 +15,6 @@ import {
   resolveEffectivePreserveUserTokens,
   resolveMaxSingleQuoteTokens,
 } from '../lib/config.js';
-import { auditMemorySelection } from '../lib/constraint-scope.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
 import { diagnosticFor, failureExplanation } from '../lib/failure-diagnostics.js';
 import { isExplicitReinjectMaxBytes, resolveAdaptiveReinjectLimits } from '../lib/file-reinject.js';
@@ -639,79 +621,6 @@ await test('r3-small-window-combined-tail-cap-and-omitted-work-report-without-tr
 
 // [ARCHIVED v0.8.0 Step 2 A1 (issue26-p1-2-purpose-avoid-clause-coverage-and-adversarial-guards): moved to test/archived-regex/v080-prose-audit-cases.mjs]
 
-await test('issue26-p1-1-environment-scope-omission-tampering-and-merged-clauses', () => {
-  // Negative 1: Two scopes in source ("测试" + "生产"), only "生产" in summary -> default 0.6 must block as coverage
-  const omitOneScope = auditCompaction({
-    userMessages: [{ seq: 3, blocks: [{ type: 'text', text: '测试环境禁止重启。\n生产环境禁止重启。' }] }],
-    summaryText: makeSummary('生产环境禁止重启。', 'zh'),
-  });
-  assert.ok(omitOneScope.lost.length > 0, 'dropping 测试环境 when 生产环境 exists must block at threshold 0.6');
-  assert.equal(omitOneScope.lost[0].reason, 'coverage');
-  assert.equal(
-    diagnoseHeuristicFallbackVerdict({ ok: false, code: 'CONSTRAINT_LOST', audit: omitOneScope }).eligible,
-    true,
-    'pure omitted peer scope keeps reason=coverage so fallback pinning remains eligible after retry exhaustion',
-  );
-
-  // Negative 2: Scope tampered ("测试" -> "生产" with NO active "生产" peer) -> reason='scope' & hard_conflict!
-  const tamperCn = auditCompaction({
-    userMessages: [{ seq: 3, blocks: [{ type: 'text', text: '测试环境禁止重启。' }] }],
-    summaryText: makeSummary('生产环境禁止重启。', 'zh'),
-  });
-  assert.ok(tamperCn.lost.some((l) => l.reason === 'scope'), `expected scope conflict, got ${JSON.stringify(tamperCn.lost)}`);
-  assert.equal(
-    diagnoseHeuristicFallbackVerdict({ ok: false, code: 'CONSTRAINT_LOST', audit: tamperCn }).eligible,
-    true,
-    'scope advisory is eligible for neutral pin fallback under #309',
-  );
-
-  // Negative 3: English staging -> production tampering -> reason='scope'
-  const tamperEn = auditCompaction({
-    userMessages: [{ seq: 3, blocks: [{ type: 'text', text: 'Do not restart staging.' }] }],
-    summaryText: makeSummary('Do not restart production.', 'en'),
-  });
-  assert.ok(tamperEn.lost.some((l) => l.reason === 'scope'), `expected English scope conflict, got ${JSON.stringify(tamperEn.lost)}`);
-
-  // [ARCHIVED v0.8.0 Step 2 A1: exclusive-scope broadening ('仅测试环境禁止重启') moved to test/archived-regex/v080-prose-audit-cases.mjs]
-
-  // Negative 5: Superset merged clause polarity flip -> polarity
-  const supersetFlip = auditCompaction({
-    userMessages: [{ seq: 3, blocks: [{ type: 'text', text: '测试环境禁止重启。' }] }],
-    summaryText: makeSummary('测试环境和生产环境均允许重启。', 'zh'),
-  });
-  assert.ok(supersetFlip.lost.some((l) => l.reason === 'polarity'), `expected superset polarity flip, got ${JSON.stringify(supersetFlip.lost)}`);
-
-  // Positive 1: Dual retention passes cleanly with zero false conflicts
-  const dualKeep = auditCompaction({
-    userMessages: [{ seq: 3, blocks: [{ type: 'text', text: '测试环境禁止重启。\n生产环境禁止重启。' }] }],
-    summaryText: makeSummary('测试环境禁止重启。\n生产环境禁止重启。', 'zh'),
-  });
-  assert.equal(dualKeep.lost.length, 0, `expected 0 losses on dual retention, got ${JSON.stringify(dualKeep.lost)}`);
-
-  // Positive 2: Legal combined sentence passes cleanly
-  const mergedPass = auditCompaction({
-    userMessages: [{ seq: 3, blocks: [{ type: 'text', text: '测试环境禁止重启。\n生产环境禁止重启。' }] }],
-    summaryText: makeSummary('测试环境和生产环境均禁止重启。', 'zh'),
-  });
-  assert.equal(mergedPass.lost.length, 0, `expected 0 losses on valid merged scopes, got ${JSON.stringify(mergedPass.lost)}`);
-
-  // Positive 3: Section 6 verbatim quote preserves scope when prose omits it
-  const proseSummary = makeSummary('继续完成收尾检查。', 'zh');
-  const fullCheckpoint = proseSummary.replace('[由引擎填充]', '- [seq 3] 测试环境禁止重启。');
-  const section6Pass = auditCompaction({
-    userMessages: [{ seq: 3, blocks: [{ type: 'text', text: '测试环境禁止重启。' }] }],
-    summaryText: proseSummary,
-    checkpointText: fullCheckpoint,
-  });
-  assert.equal(section6Pass.lost.length, 0, `expected 0 losses when Section 6 quotes scope, got ${JSON.stringify(section6Pass.lost)}`);
-
-  // Positive 4: Unscoped normal rules unaffected
-  const unscopedOk = auditCompaction({
-    userMessages: [{ seq: 3, blocks: [{ type: 'text', text: '禁止删除审计日志。' }] }],
-    summaryText: makeSummary('严禁删除审计日志。', 'zh'),
-  });
-  assert.equal(unscopedOk.lost.length, 0);
-});
 
 await test('issue26-p0-1-partial-commit-fields-config-clamp-and-continuation-guidance', async () => {
   // Config clamping diagnostics & CONTINUATION_REQUIREMENTS_TOO_LARGE actionable explanation

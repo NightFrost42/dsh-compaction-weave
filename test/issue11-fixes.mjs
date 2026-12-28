@@ -4,12 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
-  auditCompaction,
-  extractConstraintLines,
-  negationsOf,
-  stripExplicitValueCorrection,
-} from '../lib/audit.js';
-import {
   MAX_FILES,
   MAX_FILE_BYTES,
   MAX_TOTAL_BYTES,
@@ -256,9 +250,7 @@ await test('C-audit-reject-per-file-truncation-and-total-bytes-rolling-eviction'
     assert.equal(parsed1.target, 'p/m');
     assert.equal(parsed1.attempt, 2);
     assert.deepEqual(parsed1.reject, { code: 'CONSTRAINT_POLARITY_LOST', message: 'polarity flip at seq 9' });
-    assert.equal(parsed1.audit.lost.length, 1);
-    assert.equal(parsed1.audit.lost[0].reason, 'polarity');
-    assert.equal(parsed1.audit.lost[0].line, '不可修改主表');
+    assert.ok(!('audit' in parsed1));
     assert.match(parsed1.modelRawText, /\.\.\.\[truncated \d+ chars\]$/);
     assert.match(parsed1.auditedText, /\.\.\.\[truncated \d+ chars\]$/);
     assert.match(parsed1.userMessages[0].text, /\.\.\.\[truncated \d+ chars\]$/);

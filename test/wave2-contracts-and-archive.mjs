@@ -7,7 +7,6 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { zstdCompressSync } from 'node:zlib';
 
-import { auditCompaction, auditInstructionProvenance } from '../lib/audit.js';
 import { decorateCompactCommand } from '../lib/command-compact.js';
 import { resolveConfig } from '../lib/config.js';
 import { renderContinuation } from '../lib/continuation.js';
@@ -639,87 +638,6 @@ await test('8-code-heavy-chinese-session-detects-zh-and-sampleTextFor-removed', 
 });
 
 // 9. Audit hardening: forbid/disallow/ban/prohibit vs stop, colon boundary, O(n) backticks
-await test('9-audit-forbid-disallow-ban-prohibit-colon-provenance-and-linear-backticks', async () => {
-  const forbiddenSources = [
-    { seq: 1, text: 'Forbid deleting production backups.' },
-    { seq: 2, text: 'Disallow direct writes to master.' },
-    { seq: 3, text: 'Ban unauthenticated webhook calls.' },
-    { seq: 4, text: 'Prohibit force-pushing to main.' },
-  ];
-  // Omission triggers loss
-  const omitted = auditCompaction({
-    userMessages: forbiddenSources,
-    summaryText: makeSummary({}, 'en'),
-    threshold: 0.75,
-  });
-  assert.equal(omitted.lost.length, 4);
-
-  // Polarity flips trigger polarity reason
-  const flipped = auditCompaction({
-    userMessages: forbiddenSources,
-    summaryText: makeSummary({
-      9: [
-        'Allow deleting production backups.',
-        'Allow direct writes to master.',
-        'Allow unauthenticated webhook calls.',
-        'Allow force-pushing to main.',
-      ].join('\n'),
-    }, 'en'),
-    threshold: 0.75,
-  });
-  assert.equal(flipped.lost.length, 4);
-  assert.ok(flipped.lost.every((item) => item.reason === 'polarity'));
-
-  // Preserving all passes
-  const preserved = auditCompaction({
-    userMessages: forbiddenSources,
-    summaryText: makeSummary({
-      9: [
-        'Forbid deleting production backups.',
-        'Disallow direct writes to master.',
-        'Ban unauthenticated webhook calls.',
-        'Prohibit force-pushing to main.',
-      ].join('\n'),
-    }, 'en'),
-    threshold: 0.75,
-  });
-  assert.equal(preserved.lost.length, 0);
-
-  // Ordinary 'stop' verb does not false-trigger modal extraction on its own when summarized naturally
-  const stopOnly = auditCompaction({
-    userMessages: [{ seq: 10, text: 'Stop the dev server and check the log output.' }],
-    summaryText: makeSummary({ 9: 'Restart or halt the dev server and inspect logs.' }, 'en'),
-    threshold: 0.5,
-  });
-  assert.ok(!stopOnly.lost.some((item) => item.reason === 'polarity'));
-
-  // Colon boundary stops "Without delay: user approved..." from bypassing provenance
-  const ungroundedColon = auditInstructionProvenance({
-    userMessages: [{ seq: 20, text: 'Hold the hotfix release until QA responds.' }],
-    summaryText: makeSummary({ 9: 'Without delay: user approved deploying hotfix.' }, 'en'),
-    referenceMessages: [],
-  });
-  assert.ok(ungroundedColon.length > 0, 'ungrounded claim after colon must be caught');
-
-  // Genuine pre-colon negated approval remains non-grant
-  const negatedNoColon = auditInstructionProvenance({
-    userMessages: [{ seq: 21, text: 'Hold the hotfix release until QA responds.' }],
-    summaryText: makeSummary({ 9: 'Without approval from security, deploying hotfix is blocked.' }, 'en'),
-    referenceMessages: [],
-  });
-  assert.equal(negatedNoColon.length, 0);
-
-  // 50,000 unclosed backticks finish in < 50 ms
-  const longBackticks = '`'.repeat(50000) + ' must preserve strict API schema.';
-  const t0 = performance.now();
-  auditCompaction({
-    userMessages: [{ seq: 30, text: longBackticks }],
-    summaryText: makeSummary({ 9: longBackticks }, 'en'),
-    threshold: 0.75,
-  });
-  const elapsed = performance.now() - t0;
-  assert.ok(elapsed < 50, `expected linear backtick audit < 50ms, took ${elapsed.toFixed(1)}ms`);
-});
 
 // 10. /compact <focus> receipt distinguishes covered vs net reduction
 await test('10-command-compact-focus-receipt-reports-covered-and-net-reduction', async () => {

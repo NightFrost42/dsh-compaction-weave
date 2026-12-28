@@ -1,3 +1,4 @@
+import { historicalCancellation } from './helpers/historical-decision.mjs';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,7 +10,6 @@ import { buildCompactionInstruction } from '../lib/prompt.js';
 import { EN_V2_SECTION_TITLES } from '../lib/validate.js';
 import { selectCachePreservingRange } from '../lib/cache-policy.js';
 import {
-  memoryDecisionsForSource,
   memorySourceRefs,
   restoreRetiredDecisions,
   restoreRetiredDecisionsBatch,
@@ -219,15 +219,7 @@ await test('large-63k-log-with-4-weave-checkpoints-non-monotonic-surface-and-ext
     }
 
     // Build authentic Weave checkpoint referencing this era's decisions and progress facts
-    const selection = selectMemoryMessages(
-      [
-        { seq: ruleMsg.seq, sourceKind: 'user', text: ruleMsg.data.content[0].text, blocks: ruleMsg.data.content },
-        { seq: cancelMsg.seq, sourceKind: 'user', text: cancelMsg.data.content[0].text, blocks: cancelMsg.data.content },
-        { seq: surviveMsg.seq, sourceKind: 'user', text: surviveMsg.data.content[0].text, blocks: surviveMsg.data.content },
-      ],
-      { maxMessages: Infinity, maxTokens: Infinity },
-    );
-    const decisions = memoryDecisionsForSource(selection.decisions, f.session);
+    const decisions = historicalCancellation(f.session, ruleMsg.seq, cancelMsg.seq);
     const memRefs = memorySourceRefs(
       [{ seq: surviveMsg.seq, text: surviveMsg.data.content[0].text, blocks: surviveMsg.data.content }],
       f.session,
@@ -384,13 +376,13 @@ await test('large-63k-log-with-4-weave-checkpoints-non-monotonic-surface-and-ext
   assert.ok(plan.end !== undefined);
 });
 
-await test('selectMemoryMessages-4-index-cancellation-speed-and-exact-semantics', () => {
+await test('selectMemoryMessages-binding-revision-speed-and-exact-semantics', () => {
   const messages = [];
   for (let i = 0; i < 650; i += 1) {
-    messages.push({ seq: messages.length, sourceKind: 'user', text: `Generate report_item_${i}.`, blocks: [{ type: 'text', text: `Generate report_item_${i}.` }] });
+    messages.push({ seq: messages.length, sourceKind: 'user', text: `report_item_${i}=true`, blocks: [{ type: 'text', text: `report_item_${i}=true` }] });
   }
   for (let i = 0; i < 60; i += 1) {
-    messages.push({ seq: messages.length, sourceKind: 'user', text: `Cancel generate report_item_${i}.`, blocks: [{ type: 'text', text: `Cancel generate report_item_${i}.` }] });
+    messages.push({ seq: messages.length, sourceKind: 'user', text: `report_item_${i}=false`, blocks: [{ type: 'text', text: `report_item_${i}=false` }] });
   }
   // actionState canonical equivalence + prohibition protection (!orig.negative)
   const seqAlpha = messages.length;
@@ -423,13 +415,13 @@ await test('selectMemoryMessages-4-index-cancellation-speed-and-exact-semantics'
   const activeSeqs = new Set(result.active.map((m) => m.seq));
   for (let i = 0; i < 60; i += 1) assert.equal(activeSeqs.has(i), false);
   for (let i = 60; i < 650; i += 1) assert.equal(activeSeqs.has(i), true);
-  assert.equal(activeSeqs.has(seqAlpha), false, 'canonical actionState cancellation');
+  assert.equal(activeSeqs.has(seqAlpha), true, 'prose stays verbatim');
   assert.equal(activeSeqs.has(seqNeg), true, 'negative prohibition must not be cancelled by cancel');
-  assert.equal(activeSeqs.has(seqPrefixUnique), false, 'unique 2-char prefix must cancel');
+  assert.equal(activeSeqs.has(seqPrefixUnique), true, 'no inferred prefix retirement');
   assert.equal(activeSeqs.has(seqAmb1), true, 'ambiguous prefix target 1 must survive');
   assert.equal(activeSeqs.has(seqAmb2), true, 'ambiguous prefix target 2 must survive');
   assert.equal(activeSeqs.has(seqAmbCancel), true, 'unapplied ambiguous cancel remains active');
-  assert.equal(activeSeqs.has(seqPrev), false, 'previous cancellation must cancel immediate prior task');
+  assert.equal(activeSeqs.has(seqPrev), true, 'relative prose does not retire another message');
 });
 
 await test('tampered-sha256-and-in-place-mutations-fail-closed-even-with-cache', () => {
@@ -448,14 +440,7 @@ await test('tampered-sha256-and-in-place-mutations-fail-closed-even-with-cache',
     eventAt: (seq) => events[seq],
     deriveEventMessage: (e) => e?.data,
   };
-  const selected = selectMemoryMessages(
-    [
-      { seq: 10, sourceKind: 'user', text: '生成地图。', blocks: [{ type: 'text', text: '生成地图。' }] },
-      { seq: 350, sourceKind: 'user', text: '取消生成地图。', blocks: [{ type: 'text', text: '取消生成地图。' }] },
-    ],
-    { maxMessages: Infinity, maxTokens: Infinity },
-  );
-  const decisions = memoryDecisionsForSource(selected.decisions, session);
+  const decisions = historicalCancellation(session, 10, 350);
   const cancelled = decisions.find((d) => d.reason === 'cancelled');
   assert.ok(cancelled);
 
@@ -512,13 +497,7 @@ await test('tampered-sha256-and-in-place-mutations-fail-closed-even-with-cache',
     { seq: 1, type: 'user/message', data: { content: [{ type: 'text', text: '取消生成地图。' }], source: { kind: 'user' } } },
   ];
   const smallSession = { eventAt: (seq) => smallEvents[seq], deriveEventMessage: (e) => e?.data };
-  const smallDecisions = memoryDecisionsForSource(
-    selectMemoryMessages(
-      smallEvents.map((e) => ({ seq: e.seq, sourceKind: 'user', text: e.data.content[0].text, blocks: e.data.content })),
-      { maxMessages: Infinity, maxTokens: Infinity },
-    ).decisions,
-    smallSession,
-  );
+  const smallDecisions = historicalCancellation(smallSession, 0, 1);
   assert.equal(restoreRetiredDecisions(smallDecisions, smallSession, 2)[0].text, '生成地图。');
   smallEvents[0].data.content = [{ type: 'text', text: '生成表格。' }];
   assert.throws(
@@ -779,15 +758,7 @@ await test('engine-secondary-compaction-63k-with-stage-trace-and-precheck', asyn
       while (f.events.length - eraStart < 15950) {
         f.addAssistant(`Historical filler ${f.events.length}`, false);
       }
-      const sel = selectMemoryMessages(
-        [
-          { seq: ruleMsg.seq, sourceKind: 'user', text: ruleMsg.data.content[0].text, blocks: ruleMsg.data.content },
-          { seq: cancelMsg.seq, sourceKind: 'user', text: cancelMsg.data.content[0].text, blocks: cancelMsg.data.content },
-          { seq: keepMsg.seq, sourceKind: 'user', text: keepMsg.data.content[0].text, blocks: keepMsg.data.content },
-        ],
-        { maxMessages: Infinity, maxTokens: Infinity },
-      );
-      const decisions = memoryDecisionsForSource(sel.decisions, f.session);
+      const decisions = historicalCancellation(f.session, ruleMsg.seq, cancelMsg.seq);
       const memRefs = memorySourceRefs(
         [{ seq: keepMsg.seq, text: keepMsg.data.content[0].text, blocks: keepMsg.data.content }],
         f.session,

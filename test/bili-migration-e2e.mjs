@@ -1132,11 +1132,8 @@ await test('e2e-issue2-300-rule-agents-md-repeated-9x-passes-audit-and-enforces-
     const omittedCpEvent = s.surface.nodes.map((seq) => s.session.eventAt(seq)).find((e) => e?.data?.source?.kind === 'compact-checkpoint');
     assert.ok(omittedCpEvent);
     const omittedCpText = blocksToText(omittedCpEvent.data.content);
-    assert.match(omittedCpText, /<pinned-source-rules order="chronological">/);
+    assert.doesNotMatch(omittedCpText, /<pinned-source-rules/);
     assert.doesNotMatch(omittedCpText, /priority="verbatim-user-override"/);
-    assert.match(omittedCpText, /earlier statements may have been updated|前面的内容可能已被后来的话|re-confirm|二次确认/i);
-    assert.ok(omittedCpText.includes('必须保留审计日志'));
-    assert.ok(omittedCpText.includes('listenPort: 9443'));
     assert.doesNotMatch(omittedCpText, /Must never skip check #|必须遵守仓库规范第/, '300-rule AGENTS.md reminder must not leak into checkpoint');
 
     // 7b. Summary preserving ONLY the real user constraints (and ignoring all 300 AGENTS.md rules x9) succeeds cleanly

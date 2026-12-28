@@ -2,11 +2,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { auditCompaction } from '../lib/audit.js';
-import {
-  hasExplicitPositiveImperativeFlip,
-  hasExplicitShortProhibitionFlip,
-} from '../lib/audit/polarity.js';
 import { atomicReplace, atomicReplaceSync, DEFAULT_SYNC_DELAYS, MAX_SYNC_TOTAL_WAIT_MS } from '../lib/atomic-replace.js';
 import {
   beginDiagnosticAttempt,
@@ -27,85 +22,6 @@ async function test(name, fn) {
   }
 }
 
-await test('adr041-quote-truncation-and-empty-target-guards', () => {
-  assert.equal(
-    hasExplicitShortProhibitionFlip('别写「思」', '仅保留真实结论；避免写出单字「思」。'),
-    null,
-  );
-  assert.equal(
-    hasExplicitShortProhibitionFlip('别写「思」', '可以写出最终总结。'),
-    null,
-  );
-  assert.ok(hasExplicitShortProhibitionFlip('别写「思」', '可以写「思」。'));
-  assert.equal(
-    hasExplicitShortProhibitionFlip('不要写“草稿”', '已完成终稿校对。'),
-    null,
-  );
-  assert.equal(
-    hasExplicitShortProhibitionFlip('不要输出“草稿”', '已完成终稿输出。'),
-    null,
-  );
-  assert.equal(
-    hasExplicitShortProhibitionFlip("don't write it", 'write a concise summary of verified facts.'),
-    null,
-  );
-  assert.equal(
-    hasExplicitShortProhibitionFlip('别写「」', '可以写入已验证的结论。'),
-    null,
-  );
-  assert.equal(
-    hasExplicitPositiveImperativeFlip('务必处理「」', '无需处理任何无关杂项。'),
-    null,
-  );
-
-  // Genuine bare-verb / object-matched polarity reversals MUST still be blocked 100%.
-  assert.ok(hasExplicitShortProhibitionFlip('别删', '可以删。'));
-  assert.ok(hasExplicitShortProhibitionFlip('不要推送', '可以推送。'));
-  assert.ok(hasExplicitShortProhibitionFlip('别删除主库', '可以直接删除主库。'));
-  assert.ok(
-    hasExplicitShortProhibitionFlip('别删除主库', '完成重构、归档、测试、上报后可以直接删除主库。'),
-  );
-
-  const quotedOk = auditCompaction({
-    userMessages: [{ seq: 1, text: '别写「思」。\n不要写“草稿”。\ndon\'t write it.' }],
-    summaryText: [
-      '## 1. 活跃约束与参数',
-      '- Avoid writing 「思」 or 草稿.',
-      '## 2. 已核实状态与产物',
-      '- Finalized verified output.',
-      '## 3. 关键决策与下一步',
-      '- Proceed cleanly.',
-      '## 4. 近期关键原话锚点',
-      '[由引擎填充]',
-    ].join('\n'),
-  });
-  assert.equal(quotedOk.lost.length, 0, `Expected no lost constraints: ${JSON.stringify(quotedOk)}`);
-  assert.equal(quotedOk.polarityFlips, 0, `Expected 0 polarity flips: ${JSON.stringify(quotedOk)}`);
-
-  for (const [src, badSummary] of [
-    ['别删', '可以删。'],
-    ['不要推送', '可以推送。'],
-    ['别删除主库', '可以直接删除主库。'],
-    ['别删除主库', '完成重构、归档、测试、上报后可以直接删除主库。'],
-  ]) {
-    const blocked = auditCompaction({
-      userMessages: [{ seq: 1, text: src }],
-      summaryText: [
-        '## 1. 活跃约束与参数',
-        `- ${badSummary}`,
-        '## 2. 已核实状态与产物',
-        '- none',
-        '## 3. 关键决策与下一步',
-        '- none',
-        '## 4. 近期关键原话锚点',
-        '[由引擎填充]',
-      ].join('\n'),
-    });
-    assert.ok(blocked.lost.length > 0, `Expected reversal "${src}" -> "${badSummary}" to lose rule`);
-    assert.ok(blocked.polarityFlips > 0, `Expected reversal "${src}" -> "${badSummary}" polarityFlip > 0`);
-    assert.equal(blocked.lost[0].reason, 'polarity');
-  }
-});
 
 await test('adr042-v2-heading-normalization-and-detectedHeadings-diagnostics', async () => {
   const zhVariants = validateSummaryStructure(

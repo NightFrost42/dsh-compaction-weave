@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { auditCompaction } from '../lib/audit.js';
 import {
   instructionText,
   isSystemReminderOnly,
@@ -56,58 +55,6 @@ async function test(name, fn) {
 const root = mkdtempSync(join(tmpdir(), 'weave-w3-audit-storage-'));
 const hex64 = (ch) => ch.repeat(64);
 
-// ──────────────────────────────────────────────────────────── 1. lib/audit.js
-
-await test('audit-live-multiclause-chinese-summary-no-polarity-false-positives', () => {
-  const fullSummary =
-    '先出报告等确认、不许直接装 → 做「外部可提前验证」的打包方案（seq 3652：「我需要有一个能够外部提前验证插件的方案，而不是改之后直接生效」）→ 盲审包必须含全部插件文件（seq 3750「作为验证的文件部分应有全部的插件文件」、seq 4072「原插件也需要包含」）且不附已有测试报告（seq 4006「给外部检查的包不要给已有测试报告」）';
-
-  const rAll = auditCompaction({
-    userMessages: [
-      { seq: 3652, text: '我需要有一个能够外部提前验证插件的方案，而不是改之后直接生效' },
-      { seq: 3750, text: '作为验证的文件部分应有全部的插件文件' },
-      { seq: 4006, text: '给外部检查的包不要给已有测试报告' },
-      { seq: 4072, text: '原插件也需要包含' },
-    ],
-    summaryText: fullSummary,
-  });
-  assert.deepEqual(rAll.lost, []);
-  assert.equal(rAll.polarityFlips, 0);
-
-  // Exact truncated live candidate lines from the 1.18M-token session.
-  const liveLine1 =
-    '而不是改之后直接生效」）→ 盲审包必须含全部插件文件（seq 3750「作为验证的文件部分应有全部的插件文件」、seq 4072「原插件也需要包含」）且不附已有测试报告（seq 4006「给外部检查的包不要给已有测试报告';
-  const rLine1 = auditCompaction({
-    userMessages: [{ seq: 4072, text: '原插件也需要包含' }],
-    summaryText: liveLine1,
-  });
-  assert.deepEqual(rLine1.lost, []);
-  assert.equal(rLine1.polarityFlips, 0);
-
-  const liveLine2 =
-    '先出报告等确认、不许直接装 → 做「外部可提前验证」的打包方案（seq 3652：「我需要有一个能够外部提前验证插件的方案';
-  const rLine2 = auditCompaction({
-    userMessages: [{ seq: 3652, text: '我需要有一个能够外部提前验证插件的方案，而不是改之后直接生效' }],
-    summaryText: `${liveLine2}，而不是改之后直接生效」）`,
-  });
-  assert.deepEqual(rLine2.lost, []);
-  assert.equal(rLine2.polarityFlips, 0);
-
-  // Contrastive source without comma in summary still passes when polarity matches.
-  const rNoComma = auditCompaction({
-    userMessages: [{ seq: 3652, text: '我需要有一个能够外部提前验证插件的方案，而不是改之后直接生效' }],
-    summaryText:
-      '先出报告等确认、不许直接装 → 做「外部可提前验证」的打包方案（seq 3652：「我需要有一个能够外部提前验证插件的方案而不是改之后直接生效」）',
-  });
-  assert.deepEqual(rNoComma.lost, []);
-
-  // Shared negation over a noun enumeration must not false-positive.
-  const rSharedNeg = auditCompaction({
-    userMessages: [{ seq: 1, text: '不要删除生产数据' }],
-    summaryText: '不要删除日志、生产数据',
-  });
-  assert.deepEqual(rSharedNeg.lost, []);
-});
 
 // [ARCHIVED v0.8.0 Step 2 A1: multiclause arrow/comma prose reversals moved to test/archived-regex/v080-prose-audit-cases.mjs]
 
@@ -137,28 +84,11 @@ await test('system-reminder-ignores-inline-backticks-fences-and-stray-inline-men
   ].join('\n');
   assert.deepEqual(systemReminderSpans(fenced), []);
   assert.equal(isSystemReminderOnly(fenced), false);
-  const fencedAudit = auditCompaction({
-    userMessages: [{ seq: 1, text: fenced }],
-    summaryText: '必须保留生产备份。允许删除历史记录。',
-  });
-  assert.ok(fencedAudit.lost.some((item) => item.reason === 'polarity'));
 
   // Stray inline unclosed mention outside code spans must NOT swallow user constraint!
   const strayInline = '帮我看下 <system-reminder> 标签，注意别改 A 文件';
   assert.deepEqual(systemReminderSpans(strayInline), []);
   assert.equal(instructionText({ blocks: [{ type: 'text', text: strayInline }] }), strayInline);
-  const strayAudit = auditCompaction({
-    userMessages: [{ seq: 1, text: strayInline }],
-    summaryText: '注意允许改 A 文件。',
-  });
-  assert.equal(strayAudit.checked, 1);
-  assert.ok(strayAudit.lost.some((item) => item.reason === 'polarity'));
-  const strayCoverage = auditCompaction({
-    userMessages: [{ seq: 1, text: strayInline }],
-    summaryText: '无相关内容。',
-  });
-  assert.equal(strayCoverage.checked, 1);
-  assert.ok(strayCoverage.lost.some((item) => item.reason === 'coverage'));
 
   // Stray inline mention on line 1 followed by real user rule on line 2 stays intact.
   const strayMultiLine = '帮我看下 <system-reminder> 标签\n注意别改 A 文件';

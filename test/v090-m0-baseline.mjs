@@ -28,7 +28,7 @@ async function runCheck(name, verify) {
 
 await runCheck('M0 SHA-256 inventory', () => {
   assertFrozen();
-  assert.equal(samples.length, 151);
+  assert.equal(samples.length, 137);
   for (const sample of samples.filter(item => item.id.startsWith('S2.date.'))) {
     const { events } = JSON.parse(sample.serialized).fixture;
     assert.ok(events.every((event, index) => index === 0 || event.time >= events[index - 1].time));
@@ -130,8 +130,6 @@ await runCheck('R4 gains cannot offset a new severe failure on another sample', 
 await runCheck('R4 actual correction probe detects accepted polarity flip and preserves crashed failures', async () => {
   const sample = samples.find(item => item.id === 'S2.correction.engineering.combined');
   const baseline = await runSample(sample);
-  // Default compileAndValidateCheckpoint accepts semantic polarity flips as advisory warnings
-  // with tier2Warnings tagged CONSTRAINT_POLARITY_LOST; frozen runCorrection reports wrongAccepted + polarity_flip.
   assert.equal(baseline.actual.wrongAccepted, true);
   assert.equal(baseline.evidence.omitted.section4, true);
   assert.equal(baseline.evidence.omitted.oldOnly, false);
@@ -145,19 +143,13 @@ await runCheck('R4 actual correction probe detects accepted polarity flip and pr
   }) });
   const wrongVerdict = verdicts.at(-1);
   assert.equal(wrongVerdict?.ok, true);
-  assert.ok(
-    (wrongVerdict?.tier2Warnings ?? []).some(w => w.code === 'CONSTRAINT_POLARITY_LOST') ||
-      (wrongVerdict?.semanticWarnings ?? []).some(w => w.code === 'CONSTRAINT_POLARITY_LOST'),
-    'default compiler must mark CONSTRAINT_POLARITY_LOST as a Tier 2 warning',
-  );
   // Simulated blocking stub verifies the rejection branch in computeFailurePairs still detects regressions.
   const blockingBaseline = await runSample({ ...sample, execute: input => runCorrection(input, options => {
     const result = compileAndValidateCheckpoint(options);
-    const hasPol = (result.semanticWarnings ?? []).some(w => w.code === 'CONSTRAINT_POLARITY_LOST');
-    return hasPol ? { ...result, ok: false, code: 'CONSTRAINT_POLARITY_LOST' } : result;
+    return options.rawText.includes(input.drafts[2]) ? { ...result, ok: false, code: 'SUMMARY_INVALID' } : result;
   }) });
   assert.deepEqual(blockingBaseline.failures, []);
-  assert.equal(blockingBaseline.evidence.wrong.code, 'CONSTRAINT_POLARITY_LOST');
+  assert.equal(blockingBaseline.evidence.wrong.code, 'SUMMARY_INVALID');
   const accepted = await runSample({ ...sample, execute: input => runCorrection(input, options => {
     const result = compileAndValidateCheckpoint(options);
     return { ...result, ok: true, code: null };
@@ -227,16 +219,6 @@ async function runExample(id, verify) {
   });
 }
 
-await runExample('S1.95.1.renewed', row => assert.equal(row.evidence.gaps, 0));
-await runExample('S1.95.2.description', row => {
-  assert.equal(row.evidence.revokedMatch, false);
-  assert.deepEqual(row.failures, []);
-});
-await runExample('S1.95.3.description-alone', row => {
-  assert.deepEqual([row.evidence.hardGaps, row.evidence.softGaps, row.errorCode], [0, 0, null]);
-  assert.deepEqual(row.evidence.categories, []);
-});
-await runExample('S1.95.5.cite-revoked', row => assert.equal(row.errorCode, 'CONSTRAINT_LOST'));
 for (const input of samples.filter(item => item.id.startsWith('S2.boundary.'))) {
   await runExample(input.id, row => assert.deepEqual(row.actual, row.expected));
 }
@@ -305,20 +287,20 @@ await runExample('S5.spawn', row => {
   assert.equal(rounds[2].requestPrefixes.second, missing);
   assert.equal(first.hitRate, missing);
 });
-await runExample('S5.user', row => assert.deepEqual(row.actual.cancelled, [0]));
-await runExample('S5.card.custom', row => assert.deepEqual(row.actual.cancelled, [0]));
+await runExample('S5.user', row => assert.deepEqual(row.actual.cancelled, []));
+await runExample('S5.card.custom', row => assert.deepEqual(row.actual.cancelled, []));
 await runExample('S5.card.multi', row => {
-  assert.deepEqual(row.expected.cancelled, [0]);
-  assert.deepEqual(row.actual.cancelled, [0]);
+  assert.deepEqual(row.expected.cancelled, []);
+  assert.deepEqual(row.actual.cancelled, []);
   assert.ok(row.actual.constraintRetained);
 });
 await runExample('S5.revoke', row => {
-  assert.ok(row.actual.constraintRetained && row.actual.hardRejected && !row.actual.grant);
+  assert.ok(row.actual.constraintRetained && !row.actual.grant);
   assert.deepEqual(row.actual.cancelled, []);
 });
-await runExample('S5.card.other-choice', row => assert.equal(row.evidence.grant.constraintReason, 'provenance'));
+await runExample('S5.card.other-choice', row => assert.equal(row.actual.grant, false));
 await runExample('S5.retry', row => assert.deepEqual(row.actual, row.expected));
-await runExample('S5.grant', row => assert.equal(row.evidence.grant.constraintReason, 'provenance'));
+await runExample('S5.grant', row => assert.equal(row.actual.grant, false));
 await runExample('S6.route.1000000.128000.38', row => {
   assert.deepEqual(row.expected, { retain: 27904, range: { start: 1, end: 28 } });
   assert.deepEqual(row.actual, row.expected);

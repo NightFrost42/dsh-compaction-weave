@@ -4,7 +4,6 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { auditCompaction } from '../lib/audit.js';
 import {
   extractCandidatePaths,
   probeDiskLiveness,
@@ -609,8 +608,7 @@ await test('build-checkpoint-blocks-active-files-placement', () => {
   assert.ok(!blocksToText(blankActive).includes('<active-workspace-files'));
 });
 
-// ── 10. auditCompaction strips <active-workspace-files> before backup coverage check ──
-await test('audit-strips-active-workspace-files-and-prevents-tag-breakout', () => {
+await test('active-workspace-files-prevents-tag-breakout', () => {
   const droppedRule = 'Do not delete production backups';
   const renderedActive = renderActiveWorkspaceFiles({
     files: [
@@ -626,35 +624,6 @@ await test('audit-strips-active-workspace-files-and-prevents-tag-breakout', () =
 
   // Escaped closing tag inside rendered wrapper prevents premature breakout
   assert.ok(renderedActive.includes('&lt;/active-workspace-files>'));
-
-  const summaryWithoutConstraint = 'Refactored storage cleanup module.';
-  const checkpointWithReinject = `${summaryWithoutConstraint}\n\n${renderedActive}`;
-
-  const report = auditCompaction({
-    userMessages: [{ seq: 1, text: droppedRule }],
-    summaryText: summaryWithoutConstraint,
-    checkpointText: checkpointWithReinject,
-    threshold: 0.6,
-  });
-
-  assert.equal(report.checked, 1);
-  assert.equal(report.lost.length, 1);
-  assert.equal(report.lost[0].reason, 'coverage');
-
-  // Same check for CJK constraint inside <active-workspace-files>
-  const zhRule = '必须保留整数分计价';
-  const zhActive = renderActiveWorkspaceFiles({
-    files: [{ path: 'src/price.js', bytes: 32, truncated: false, content: `// ${zhRule}\n` }],
-    totalBytes: 32,
-  });
-  const zhReport = auditCompaction({
-    userMessages: [{ seq: 2, text: zhRule }],
-    summaryText: '已完成价格模块重构。',
-    checkpointText: `已完成价格模块重构。\n\n${zhActive}`,
-    threshold: 0.6,
-  });
-  assert.equal(zhReport.lost.length, 1);
-  assert.equal(zhReport.lost[0].reason, 'coverage');
 });
 
 console.log(

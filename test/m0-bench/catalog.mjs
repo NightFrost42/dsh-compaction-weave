@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { approxTokens } from '../../lib/meter.js';
 import { continuityCases, runContinuity } from './continuity.mjs';
-import { grantCases, runGrantAudit } from './provenance.mjs';
+import { grantCases } from './grant-fixtures.mjs';
 import { boundaryCases, correctionCases, runBoundary, runCorrection } from './corrections.mjs';
 import { dateCases, runDate } from './dates.mjs';
 import { parallelCases, pressureCases, runParallel, runPressureDistribution } from './tool-pressure.mjs';
@@ -23,7 +23,7 @@ import { routeCases, waveCases, runRoute, runWave } from './budgets.mjs';
 import { buildResult, missing } from './metrics.mjs';
 
 const groups = [
-  [continuityCases, runContinuity], [grantCases, runGrantAudit],
+  [continuityCases, runContinuity],
   [boundaryCases, runBoundary], [correctionCases, input => runCorrection(input)], [dateCases, runDate],
   [pressureCases, runPressureDistribution], [parallelCases, runParallel], [contextCases, runContext], [stubCases, runStub],
   [pendingCases, runPending], [recoveryCases, runRecovery], [validationCases, runValidation], [scanCases, runScan],
@@ -41,12 +41,13 @@ function buildSample(fixture, execute) {
 }
 
 export const samples = groups.flatMap(([cases, execute]) => cases.map(input => buildSample(input, execute)));
-export const hashes = Object.fromEntries(samples.map(item => [item.id, item.sha256]));
+const frozenSamples = [...samples, ...grantCases.map(input => buildSample(input, null))];
+export const hashes = Object.fromEntries(frozenSamples.map(item => [item.id, item.sha256]));
 
 // 核对所有输入和配置的 SHA-256，重复 ID 或指纹漂移直接抛错。
 export function assertFrozen() {
   const frozen = JSON.parse(readFileSync(new URL('./sha256.json', import.meta.url), 'utf8'));
-  assert.equal(samples.length, Object.keys(hashes).length, 'duplicate sample ID');
+  assert.equal(frozenSamples.length, Object.keys(hashes).length, 'duplicate sample ID');
   assert.deepEqual(hashes, frozen, 'frozen M0 inputs changed');
 }
 

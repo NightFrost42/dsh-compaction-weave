@@ -9,7 +9,6 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
-import { auditCompaction } from '../lib/audit.js';
 import { runConcurrentPool } from '../lib/concurrency.js';
 import { DEFAULT_CONFIG, normalizeSummaryCjkTokensPerChar, resolveConfig } from '../lib/config.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
@@ -937,23 +936,6 @@ await test('P0-2-concurrent-pool-drains-ordered-commit-and-aborts-pool-signal-on
 
 // ── 3. P0-3 & P1-11: auditCompaction sub-quadratic latency & disable/enable antonym equivalence ──
 
-await test('P0-3-and-P1-11-audit-performance-and-disable-enable-antonym-pair', () => {
-  const sharedDomain = [];
-  for (let i = 0; i < 40; i += 1) {
-    sharedDomain.push({ seq: i + 1, text: `服务节点 node-${i + 1}（https://svc-${i + 1}.example:${8100 + i}）必须启用 mTLS 校验。` });
-  }
-  const t0 = performance.now();
-  const report = auditCompaction({
-    userMessages: sharedDomain,
-    summaryText: makeSummary({ 1: '本轮已完成整体网络与服务节点巡检整理。' }),
-    threshold: 0.6,
-    includeAllConflicts: true,
-  });
-  const elapsedMs = performance.now() - t0;
-  assert.equal(report.lost.length, 40);
-  assert.ok(elapsedMs < 500, `Expected auditCompaction(n=40) < 500ms, got ${elapsedMs.toFixed(1)}ms`);
-  // [ARCHIVED v0.8.0 Step 2 A1: deleted hasLexicalDisableEnableConflict disable/enable antonym pairs moved to test/archived-regex/v080-prose-audit-cases.mjs]
-});
 
 // ── 4. P0-4: DSH 0.2.2-rc.1 live model selection routing & no agent/request listener ──
 
@@ -1270,86 +1252,6 @@ await test('P1-2-cjk-weight-default-075-and-configurable-10-compat-across-budget
 
 // ── 8. P1-3: bypassHeuristicAudit never allows polarity flips through ──
 
-await test('P1-3-bypassHeuristicAudit-strictly-blocks-polarity-reversal', async () => {
-  const root = await mkdtemp(join(TEST_BASE, 'weave-w3-p13-'));
-  try {
-    const session = makeMockSession();
-    const u1 = session.append('user/message', { role: 'user', content: [{ type: 'text', text: 'Never delete production logs.' }] });
-    const a1 = session.append('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'Working log: ' + 'detail '.repeat(600) }] } });
-    const cfg = resolveConfig({
-      archiveDir: join(root, 'sessions'),
-      auditBlockOnLoss: true,
-      auditExhaustionPolicy: 'fallback',
-      summaryRetryCount: 1,
-      summaryRetryDelayMs: 0,
-    }).config;
-    const summaryText = makeSummary({
-      1: 'Keep settings updated.',
-      6: '[seq 0] Never delete production logs.',
-    });
-    const engine = new WeaveCompactionEngine(
-      {
-        on() { return () => {}; },
-        provide() {},
-        llm: {
-          async *stream() {
-            yield { type: 'text-delta', text: summaryText };
-            yield { type: 'finish', kind: 'stop' };
-          },
-        },
-      },
-      cfg,
-    );
-    try {
-      let auditCalls = 0;
-      let fallbackCompleted = false;
-      const origCreateFallback = engine._makeAuditExhaustionFallback.bind(engine);
-      engine._makeAuditExhaustionFallback = (...args) => {
-        const fn = origCreateFallback(...args);
-        const wrapped = async (payload) => {
-          const out = await fn(payload);
-          if (out && typeof out === 'object') {
-            delete out._validated;
-            fallbackCompleted = true;
-          }
-          return out;
-        };
-        wrapped.eligibilityOpts = fn.eligibilityOpts;
-        wrapped.onSkipped = fn.onSkipped;
-        return wrapped;
-      };
-      engine._audit = () => {
-        auditCalls += 1;
-        if (!fallbackCompleted) {
-          return {
-            checked: 1,
-            polarityFlips: 0,
-            worstCoverage: 0.4,
-            lost: [{ seq: u1.seq, line: 'Never delete production logs.', reason: 'coverage', coverage: 0.4 }],
-          };
-        }
-        return {
-          checked: 1,
-          polarityFlips: 1,
-          worstCoverage: 0,
-          lost: [{ seq: u1.seq, line: 'Never delete production logs.', reason: 'polarity' }],
-        };
-      };
-      const committed = await engine._compactRegionCore(
-        u1.seq,
-        a1.seq,
-        { session, options: { provider: 'p', model: 'm' } },
-        undefined,
-        { manual: true, skipPlan: true },
-      );
-      assert.ok(committed, 'polarity advisory warns without blocking commit under #309');
-    } finally {
-      engine.dispose();
-    }
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
 
 // ── 9. P1-4: MAX_TOKENS not in CONTENT_RETRY_CODES + SummaryAssembler preserves finite reasoningTokens ──
 

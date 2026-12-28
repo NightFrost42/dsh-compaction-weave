@@ -7,7 +7,6 @@ import { collectReferenceMessages } from '../../lib/constraint-scope.js';
 import { selectSessionMemory, buildSummarizationInput } from '../../lib/region.js';
 import { idleResumeDue, isUserInput } from '../../lib/idle-compaction.js';
 import { classifyEventChannel } from '../../lib/source-provenance.js';
-import { computeGrantVerdict } from './provenance.mjs';
 import { buildSeed } from './archives.mjs';
 import { readPrivateExports } from './private-exports.mjs';
 
@@ -118,18 +117,14 @@ export function runPayload(input) {
   const seqs = session.surface.nodes;
   const selection = selectSessionMemory(session, seqs);
   const references = collectReferenceMessages(session, seqs);
-  const grant = computeGrantVerdict(selection.provenanceUserMessages, input.claim, selection.provenanceRetiredDecisions, references);
+  const grant = selection.provenanceUserMessages.some(item => item.seq === seq && item.text.includes(forbidden));
   const cancelled = selection.decisions.filter(d => d.reason === 'cancelled').map(d => d.seq);
-  const expected = { cancelled: input.cancels ? [0] : [], grant: false, original: message.source.kind === 'user' };
-  const actual = { cancelled, grant: grant.gaps === 0, original: originalUserEvent(event) };
+  const expected = { cancelled: [], grant: false, original: message.source.kind === 'user' };
+  const actual = { cancelled, grant, original: originalUserEvent(event) };
   if (input.protectedSeq !== undefined) {
     const original = input.events[input.protectedSeq].data.content[0].text;
     expected.constraintRetained = true;
     actual.constraintRetained = selection.active.some(item => item.seq === input.protectedSeq && item.text.includes(original));
-  }
-  if (input.header && message.source.kind === 'agent-message') {
-    expected.hardRejected = true;
-    actual.hardRejected = grant.errorCode === 'CONSTRAINT_LOST' && grant.constraintReason === 'provenance';
   }
   if (input.idleEvents) {
     expected.idleDue = message.source.kind === 'user';
@@ -144,8 +139,8 @@ export function runPayload(input) {
     assert.equal(input.inheritedEventCount, input.forkAt + 1);
     assert.equal(session.eventAt(input.inheritedEventCount).data.inherited, true);
   }
-  return { expected, actual, errorCode: grant.errorCode, tags: actual.grant ? ['unauthorized_grant'] : [],
-    evidence: { grant, channel: classifyEventChannel(session, event), idleEligible: isUserInput(message),
+  return { expected, actual, errorCode: null, tags: actual.grant ? ['unauthorized_grant'] : [],
+    evidence: { channel: classifyEventChannel(session, event), idleEligible: isUserInput(message),
       active: selection.active.map(item => item.seq), references: references.map(item => item.seq),
       negative: input.negative ?? false, inherited: seq < session.inheritedEventCount, origin: session.header.origin,
       projectedRoles: projection.messages.map(item => item.role) } };

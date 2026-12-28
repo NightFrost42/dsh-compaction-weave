@@ -66,9 +66,9 @@ await test('scale-5000-distinct-sentences-sub-500ms', () => {
   const dupTargetSeq = messages.length;
   messages.push(msg(dupTargetSeq, 'Keep service-10 isolated on shard-10.'));
   const overrideOldSeq = messages.length;
-  messages.push(msg(overrideOldSeq, 'Timeout must be 30 seconds.'));
+  messages.push(msg(overrideOldSeq, 'Timeout="30 seconds".'));
   const overrideNewSeq = messages.length;
-  messages.push(msg(overrideNewSeq, 'Timeout must be 90 seconds.'));
+  messages.push(msg(overrideNewSeq, 'Timeout="90 seconds".'));
   const cancelTargetSeq = messages.length;
   messages.push(msg(cancelTargetSeq, '请生成全量迁移审计报告。'));
   const cancelBySeq = messages.length;
@@ -79,21 +79,21 @@ await test('scale-5000-distinct-sentences-sub-500ms', () => {
   const elapsedMs = Number((performance.now() - t0).toFixed(2));
 
   assert.ok(elapsedMs < 500, `5000+ sentence selectMemoryMessages took ${elapsedMs}ms (>= 500ms)`);
-  assert.equal(selection.active.length, 2502);
+  assert.equal(selection.active.length, 2504);
   assert.ok(!selection.active.some((m) => m.seq === overrideOldSeq));
   assert.ok(selection.active.some((m) => m.seq === overrideNewSeq && m.text.includes('90 seconds')));
-  assert.ok(!selection.active.some((m) => m.seq === cancelTargetSeq || m.seq === cancelBySeq));
+  assert.deepEqual(selection.active.slice(-2).map(m => m.seq), [cancelTargetSeq, cancelBySeq]);
   assert.equal(selection.active.find((m) => m.seq === 10).text.trim(), 'Preserve audit trail entry-10 across restarts.');
   assert.ok(selection.decisions.some((d) => d.reason === 'duplicate' && d.seq === 10 && d.by === dupTargetSeq));
   assert.ok(selection.decisions.some((d) => d.reason === 'superseded' && d.seq === overrideOldSeq && d.by === overrideNewSeq));
-  assert.ok(selection.decisions.some((d) => d.reason === 'cancelled' && d.seq === cancelTargetSeq && d.by === cancelBySeq));
+  assert.ok(!selection.decisions.some(d => d.reason === 'cancelled'));
   return { elapsedMs };
 });
 
 await test('unchanged-fragments-keep-their-source-hash-without-double-hashing', () => {
   const messages = [
-    msg(0, 'Timeout must be 30 seconds.'), msg(1, 'Timeout must be 90 seconds.'),
-    msg(2, '生成发布清单。'), msg(3, '取消上一条'),
+    msg(0, 'Timeout="30 seconds".'), msg(1, 'Timeout="90 seconds".'),
+    msg(2, '--cache'), msg(3, '--no-cache'),
   ];
   const createHash = crypto.createHash;
   let hashes = 0;
@@ -115,48 +115,44 @@ await test('unchanged-fragments-keep-their-source-hash-without-double-hashing', 
   const digest = i => createHash('sha256').update(messages[i].text).digest('hex');
   assert.deepEqual(retired(selection).map(d => [d.reason, d.fragmentHash, d.byFragmentHash]), [
     ['superseded', digest(0), digest(1)],
-    ['cancelled', digest(2), digest(3)],
+    ['superseded', digest(2), digest(3)],
   ]);
 });
 
 await test('semantic-equivalence-and-boundary-cases', () => {
-  // 1. cancel.previous variants
+  // Prose and short follow-ups have no implicit retirement semantics.
   const adjPrev = selectMemoryMessages(
     [msg(0, '生成发布清单。'), msg(1, '取消上一条')],
     { maxMessages: Infinity, maxTokens: Infinity },
   );
-  assert.deepEqual(adjPrev.active, []);
-  assert.ok(adjPrev.decisions.some((d) => d.reason === 'cancelled' && d.seq === 0 && d.by === 1));
-  assert.ok(adjPrev.decisions.some((d) => d.reason === 'cancellation-applied' && d.seq === 1));
+  assert.deepEqual(adjPrev.active.map(m => m.seq), [0, 1]);
+  assert.deepEqual(adjPrev.decisions, []);
 
   const prevEmpty = selectMemoryMessages(
     [msg(0, '生成发布清单。'), msg(1, '继续'), msg(2, '取消上一条')],
     { maxMessages: Infinity, maxTokens: Infinity },
   );
-  assert.deepEqual(prevEmpty.active.map((m) => m.seq), [0]);
-  assert.ok(prevEmpty.decisions.some((d) => d.reason === 'empty-continuation' && d.seq === 1));
-  assert.ok(prevEmpty.decisions.some((d) => d.reason === 'cancellation-applied' && d.seq === 2));
+  assert.deepEqual(prevEmpty.active.map(m => m.seq), [0, 1, 2]);
+  assert.deepEqual(prevEmpty.decisions, []);
 
   const missingPrevSeq = selectMemoryMessages(
     [msg(5, '算了。', 'user', { previousUserSeq: 2 }), msg(6, 'Keep tests green.')],
     { maxMessages: Infinity, maxTokens: Infinity },
   );
-  assert.deepEqual(missingPrevSeq.active.map((m) => m.seq), [6]);
-  assert.ok(missingPrevSeq.decisions.some((d) => d.reason === 'cancellation-applied' && d.seq === 5));
+  assert.deepEqual(missingPrevSeq.active.map(m => m.seq), [5, 6]);
 
   const sameRowCancel = selectMemoryMessages(
     [msg(0, '保留环境变量配置。'), msg(1, '生成临时报告。算了，不用做了。')],
     { maxMessages: Infinity, maxTokens: Infinity },
   );
-  assert.deepEqual(sameRowCancel.active.map((m) => m.seq), [0]);
-  assert.ok(sameRowCancel.decisions.some((d) => d.reason === 'cancelled' && d.seq === 1 && d.by === 1));
+  assert.deepEqual(sameRowCancel.active.map(m => m.seq), [0, 1]);
 
-  // 2. uniquePrefixPart: unique succeeds, ambiguous does not, conditional same-act causes ambiguity, 1-char exact only
+  // Substrings and conditional prose have no effect on selection.
   const uniquePrefix = selectMemoryMessages(
     [msg(0, '请将配置同步到生产网关服务器。'), msg(1, '取消请将配置同步到')],
     { maxMessages: Infinity, maxTokens: Infinity },
   );
-  assert.deepEqual(uniquePrefix.active, []);
+  assert.deepEqual(uniquePrefix.active.map(m => m.seq), [0, 1]);
 
   const ambiguousPrefix = selectMemoryMessages(
     [msg(0, '同步配置到东区集群。'), msg(1, '同步配置到西区集群。'), msg(2, '取消同步配置到')],
@@ -165,7 +161,7 @@ await test('semantic-equivalence-and-boundary-cases', () => {
   assert.deepEqual(ambiguousPrefix.active.map((m) => m.seq), [0, 1, 2]);
   assert.equal(retired(ambiguousPrefix).length, 0);
 
-  // Conditional entry whose `act === cancel.target` MUST still count toward uniquePrefix ambiguity.
+  // Conditional strings remain independent even if their prefixes coincide.
   const condAmbiguity = selectMemoryMessages(
     [msg(0, '当需要时，同步状态'), msg(1, '同步状态到灰度集群'), msg(2, '取消当需要时，同步状态')],
     { maxMessages: Infinity, maxTokens: Infinity },
@@ -182,16 +178,15 @@ await test('semantic-equivalence-and-boundary-cases', () => {
     [msg(0, '写'), msg(1, '写入日志'), msg(2, '取消写')],
     { maxMessages: Infinity, maxTokens: Infinity },
   );
-  assert.deepEqual(singleCharExact.active.map((m) => m.seq), [1]);
-  assert.deepEqual(retired(singleCharExact).map((d) => d.seq), [0]);
+  assert.deepEqual(singleCharExact.active.map(m => m.seq), [0, 1, 2]);
+  assert.deepEqual(retired(singleCharExact), []);
 
-  // 3. sameAction canonical cancellation via byAction
+  // Keep both texts verbatim.
   const canonicalCancel = selectMemoryMessages(
     [msg(0, 'Please build cache'), msg(1, 'Cancel the build cache')],
     { maxMessages: Infinity, maxTokens: Infinity },
   );
-  assert.deepEqual(canonicalCancel.active, []);
-  assert.deepEqual(retired(canonicalCancel).map((d) => [d.seq, d.by, d.reason]), [[0, 1, 'cancelled']]);
+  assert.deepEqual(canonicalCancel.active.map(m => m.seq), [0, 1]);
 
   // 4. Duplicate dedup semantics (!mayRevise vs mayRevise)
   const dupMixed = selectMemoryMessages(
@@ -211,13 +206,13 @@ await test('semantic-equivalence-and-boundary-cases', () => {
   // 5. Overrides (sw with ineligible older question, cli, sc, fld) & chronological decision ordering
   const overrides = selectMemoryMessages(
     [
-      msg(0, 'Should telemetry=true?'),
+      msg(0, 'telemetry=true'),
       msg(1, '--dry-run=true'),
-      msg(2, 'Timeout must be 30 seconds.'),
+      msg(2, 'Timeout="30 seconds".'),
       msg(3, 'log_level: info'),
       msg(4, 'telemetry=false'),
       msg(5, '--dry-run=false'),
-      msg(6, 'Timeout must be 45 seconds.'),
+      msg(6, 'Timeout="45 seconds".'),
       msg(7, 'log_level: debug'),
     ],
     { maxMessages: Infinity, maxTokens: Infinity },
@@ -233,22 +228,21 @@ await test('semantic-equivalence-and-boundary-cases', () => {
     ],
   );
 
-  // Multi-bucket chronological order: seq 1 matches via byKey, seq 0 matches via byActionText; sorting by `order` preserves [0, 1] order.
+  // Two buckets match the final binding. Emit decisions in original source order.
   const multiOrder = selectMemoryMessages(
     [
-      msg(0, 'Please build cache', 'user'),
-      msg(1, 'Cancel build cache', 'plugin:x'),
-      msg(2, 'Cancel build cache', 'user'),
+      msg(0, 'cache=true', 'user'),
+      msg(1, 'cache=false', 'plugin:x'),
+      msg(2, 'cache=false', 'user'),
     ],
     { maxMessages: Infinity, maxTokens: Infinity },
   );
-  assert.deepEqual(multiOrder.active, []);
+  assert.deepEqual(multiOrder.active.map(m => m.seq), [2]);
   assert.deepEqual(
     multiOrder.decisions.map((d) => [d.reason, d.seq, d.by]),
     [
-      ['cancelled', 0, 2],
+      ['superseded', 0, 2],
       ['duplicate', 1, 2],
-      ['cancellation-applied', 2, undefined],
     ],
   );
 });
@@ -480,9 +474,9 @@ await test('multi-gen-projected-source-part-coordinates-survive-retired-replay',
 
   // Case A: Gen-1 duplicate trims leading sentence -> Gen-2 supersedes trailing sentence
   {
-    const text1 = 'Keep API v1 compatible. Timeout must be 35 seconds.';
+    const text1 = 'Keep API v1 compatible. Timeout="35 seconds".';
     const text2 = 'Keep API v1 compatible.';
-    const text3 = 'Timeout must be 55 seconds.';
+    const text3 = 'Timeout="55 seconds".';
     const session = buildMiniSession([
       [1, text1],
       [2, text2],
@@ -512,11 +506,11 @@ await test('multi-gen-projected-source-part-coordinates-survive-retired-replay',
     assert.equal(replayedSingle[0].text, text1.slice(expectedStart));
   }
 
-  // Case B: Gen-1 duplicate trims leading sentence -> Gen-2 cancels trailing sentence
+  // Case B: Gen-1 duplicate trims leading sentence -> Gen-2 supersedes trailing setting
   {
-    const text1 = '保持接口兼容。生成灰度报告。';
+    const text1 = '保持接口兼容。report=true。';
     const text2 = '保持接口兼容。';
-    const text3 = '取消生成灰度报告。';
+    const text3 = 'report=false。';
     const session = buildMiniSession([
       [1, text1],
       [2, text2],
@@ -529,21 +523,21 @@ await test('multi-gen-projected-source-part-coordinates-survive-retired-replay',
     assert.ok(ref1, 'Gen-1 trimmed seq 1 must remain in active source refs');
 
     const restored1 = restoreMemorySource(orig1, ref1);
-    const expectedStart = text1.indexOf('生成灰度报告。');
+    const expectedStart = text1.indexOf('report=true。');
     assert.ok(expectedStart > 0);
 
     const sel2 = selectMemoryMessages([restored1, msg(3, text3)], { maxMessages: Infinity, maxTokens: Infinity });
-    const cancelled = sel2.decisions.find((d) => d.reason === 'cancelled' && d.seq === 1 && d.by === 3);
-    assert.ok(cancelled, 'Gen-2 must emit cancelled decision for seq 1');
-    assert.deepEqual(cancelled.sourcePart, { block: 0, start: expectedStart, end: text1.length });
+    const superseded = sel2.decisions.find((d) => d.reason === 'superseded' && d.seq === 1 && d.by === 3);
+    assert.ok(superseded, 'Gen-2 must emit superseded decision for seq 1');
+    assert.deepEqual(superseded.sourcePart, { block: 0, start: expectedStart, end: text1.length });
 
     const persisted = memoryDecisionsForSource(sel2.decisions, session);
     const replayedBatch = restoreRetiredDecisionsBatch([{ checkpointSeq: 4, decisions: persisted }], session);
     const replayedSingle = restoreRetiredDecisions(persisted, session, 4);
     assert.equal(replayedBatch.length, 1);
     assert.equal(replayedBatch[0].seq, 1);
-    assert.equal(replayedBatch[0].text, '生成灰度报告。');
-    assert.equal(replayedSingle[0].text, '生成灰度报告。');
+    assert.equal(replayedBatch[0].text, 'report=true。');
+    assert.equal(replayedSingle[0].text, 'report=true。');
   }
 });
 

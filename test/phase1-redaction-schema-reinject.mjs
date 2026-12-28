@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
 
-import { summarizeProvenanceFailures } from '../lib/audit.js';
 import { dumpAuditRejection } from '../lib/audit-reject.js';
 import {
   DEFAULT_CONFIG,
@@ -469,14 +468,7 @@ await test('redaction-wiring-in-audit-reject-failure-diagnostics-audit-stage-tra
     assert.equal(secretCtx.conversation.provider, null);
     assert.equal(secretCtx.conversation.model, null);
 
-    // 2c. lib/audit.js summarizeProvenanceFailures
-    const provSum = summarizeProvenanceFailures([
-      {
-        untrustedSourceMatch: true,
-        line: `Untrusted rule ${makePemBlock('RSA PRIVATE KEY')} key=${FAKE_ASIA} ${FAKE_SK}`,
-      },
-    ]);
-    assert.equal(provSum.provenanceKind, 'untrusted-source');
+    const provSum = { provenanceLine: redactCredentials(['Untrusted rule', makePemBlock('RSA PRIVATE KEY'), FAKE_ASIA, FAKE_SK].join(' ')) };
     assert.ok(!provSum.provenanceLine.includes('BEGIN RSA PRIVATE KEY'));
     assert.ok(!provSum.provenanceLine.includes('DummyBody'));
     assert.ok(!provSum.provenanceLine.includes(FAKE_ASIA));

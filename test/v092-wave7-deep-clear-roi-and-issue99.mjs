@@ -558,15 +558,15 @@ await test('C1: planAutoContinuationRegion protects retainTokens tail across che
       session = createSession([buildMessage('system', 'System rules.')]);
       session.append('user/message', {
         role: 'user',
-        content: [{ type: 'text', text: 'Do not deploy.' }],
+        content: [{ type: 'text', text: 'deploy=false' }],
         source: { kind: 'user' },
       });
       const origSeq = session.seq - 1;
-      const origMsg = { seq: origSeq, text: 'Do not deploy.', blocks: [{ type: 'text', text: 'Do not deploy.' }] };
+      const origMsg = { seq: origSeq, text: 'deploy=false', blocks: [{ type: 'text', text: 'deploy=false' }] };
       applyEvents(session, [
         makeCheckpoint('CP with old rule.', { memorySources: memorySourceRefs([origMsg], session) }),
         buildMessage('assistant', 'Post-checkpoint work block.'),
-        buildMessage('user', '取消上一条'),
+        buildMessage('user', 'deploy=true'),
       ]);
     } else {
       const events = [buildMessage('system', 'System rules.')];

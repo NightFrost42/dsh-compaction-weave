@@ -2,7 +2,7 @@ import {measureSummaryRange} from '../lib/summary-budget.js';
 import assert from 'node:assert/strict';
 import {mkdtemp} from 'node:fs/promises';import {join} from 'node:path';import {tmpdir} from 'node:os';import {randomUUID} from 'node:crypto';
 import {WeaveCompactionEngine} from '../lib/engine.js';import {resolveConfig} from '../lib/config.js';import {approxTokens,blocksToText} from '../lib/meter.js';
-import {hasContinuation,residentConstraints,sourcePages,continuationEligible} from '../lib/continuation.js';import {auditCompaction,sourceConstraintEvidence} from '../lib/audit.js';import {collectInstructionMessages,selectSessionMemory,collectRecentUserMessages} from '../lib/region.js';import {__test as toolsTest} from '../lib/tools.js';
+import {hasContinuation,residentConstraints,sourcePages,continuationEligible} from '../lib/continuation.js';import {collectInstructionMessages,selectSessionMemory,collectRecentUserMessages} from '../lib/region.js';import {__test as toolsTest} from '../lib/tools.js';
 const rows=[];async function test(name,fn){try{await fn();rows.push({name,pass:true});}catch(e){rows.push({name,pass:false,error:e.message,stack:e.stack});}}
 const NOTES='## Goal\nContinue the diagnostics.\n## State\nEvidence remains archived.\n## Next\nReview results.\n## Uncertain\nPending runtime verification.';
 async function fixture(extra={},response=NOTES){
@@ -105,15 +105,15 @@ await test('ten-generations-keep-requirement-archive-and-one-current-checkpoint'
  const prefix=JSON.stringify(f.request());f.add('small new observation');await f.engine.compactIfNeeded(f.agent,'pressure',new AbortController().signal);assert.equal(JSON.stringify(f.request().slice(0,-1)),prefix);
 });
 await test('resolved-value-is-preserved-once-and-old-value-archived',async()=>{
- const f=await empty({},NINE.replace('Do not delete records.','Timeout must be 55 seconds.'));
- const old=f.add('Timeout must be 35 seconds.');const latest=f.add('Timeout must be 55 seconds.');f.add('evidence '.repeat(2000),'assistant');
- const r=await compact(f);const checkpoint=f.request().at(-1);assert.ok(!JSON.stringify(checkpoint.content).includes('35 seconds'));
- assert.deepEqual(checkpoint.source.preserved.map(m=>m.seq),[latest.seq]);const archive=await f.engine.archive.readSpan(f.session.id,r.compactionId);assert.ok(archive.entries.some(e=>e.seq===old.seq&&e.text.includes('35 seconds')));
+ const f=await empty({},NINE.replace('Do not delete records.','timeout=55s.'));
+ const old=f.add('timeout=35s.');const latest=f.add('timeout=55s.');f.add('evidence '.repeat(2000),'assistant');
+ const r=await compact(f);const checkpoint=f.request().at(-1);assert.ok(!JSON.stringify(checkpoint.content).includes('35s'));
+ assert.deepEqual(checkpoint.source.preserved.map(m=>m.seq),[latest.seq]);const archive=await f.engine.archive.readSpan(f.session.id,r.compactionId);assert.ok(archive.entries.some(e=>e.seq===old.seq&&e.text.includes('35s')));
 });
-await test('cancelled-request-and-cancellation-never-enter-checkpoint',async()=>{
+await test('request-and-prose-cancellation-remain-verbatim',async()=>{
  const f=await empty();f.add('生成地图。');f.add('取消生成地图。');f.add('evidence '.repeat(2000),'assistant');await compact(f);
- const cp=f.request().at(-1);assert.deepEqual(cp.source.preserved,[]);assert.ok(!JSON.stringify(cp.content).includes('生成地图'));assert.ok(cp.source.memoryDecisions.some(d=>d.reason==='cancellation-applied'));
- f.add('more evidence '.repeat(2000),'assistant');await compact(f);assert.ok(!JSON.stringify(f.request()).includes('生成地图'));
+ const cp=f.request().at(-1);assert.deepEqual(cp.source.preserved.map(m=>m.blocks[0].text),['生成地图。','取消生成地图。']);assert.ok(!cp.source.memoryDecisions.some(d=>d.reason==='cancellation-applied'));
+ f.add('more evidence '.repeat(2000),'assistant');await compact(f);assert.deepEqual(f.request().at(-1).source.preserved,cp.source.preserved);
 });
 await test('archive-failure-keeps-original-active-context',async()=>{
  const f=await empty({preserveRecentMessages:1});f.add('older observation');f.add('latest observation');f.add('evidence '.repeat(2000),'assistant');const before=[...f.surface.nodes];f.engine.archive.writeSpan=async()=>null;await assert.rejects(compact(f),e=>e.code==='ARCHIVE_FAILED');assert.deepEqual(f.surface.nodes,before);
@@ -123,25 +123,25 @@ await test('a-quote-budget-does-not-silently-drop-an-active-requirement',async()
  try{await compact(f);assert.match(JSON.stringify(f.request()),/35/);}catch(e){assert.deepEqual(f.surface.nodes,before);assert.ok(/CONSTRAINT|SUMMARY/.test(e.code));}
 });
 
-await test('evicted-nonmodal-task-can-still-be-cancelled-in-a-later-generation',async()=>{
- const f=await empty({preserveRecentMessages:1});const task=f.add('生成地图。');f.add('新的观察记录。');f.add('evidence '.repeat(2000),'assistant');await compact(f);
+await test('evicted-setting-can-still-be-superseded-in-a-later-generation',async()=>{
+ const f=await empty({preserveRecentMessages:1});const task=f.add('map=true。');f.add('新的观察记录。');f.add('evidence '.repeat(2000),'assistant');await compact(f);
  let cp=f.request().at(-1);assert.ok(!cp.source.preserved.some(m=>m.seq===task.seq));assert.ok(cp.source.memorySources.some(m=>m.seq===task.seq));
- f.add('取消生成地图。不要删除记录。');f.add('evidence '.repeat(2000),'assistant');await compact(f);
- cp=f.request().at(-1);assert.ok(!cp.source.memorySources.some(m=>m.seq===task.seq));assert.ok(!JSON.stringify(cp.content).includes('生成地图'));assert.ok(JSON.stringify(cp.content).includes('不要删除记录'));
+ f.add('map=false。不要删除记录。');f.add('evidence '.repeat(2000),'assistant');await compact(f);
+ cp=f.request().at(-1);assert.ok(!cp.source.memorySources.some(m=>m.seq===task.seq));assert.ok(!JSON.stringify(cp.content).includes('map=true'));assert.ok(JSON.stringify(cp.content).includes('不要删除记录'));
 });
 
 
 await test('chinese-parameter-revision-survives-three-generations',async()=>{
- const f=await empty();f.add('生产环境超时55秒。');f.add('测试环境超时55秒。');f.add('备份上限25G。');
+ const f=await empty();f.add('生产环境超时55秒。');f.add('测试环境超时=55秒。');f.add('备份上限25G。');
  for(const value of [75,90,120]){
-  f.add(`测试环境超时改为${value}秒。`);f.add('evidence '.repeat(2000),'assistant');await compact(f);
+  f.add(`测试环境超时=${value}秒。`);f.add('evidence '.repeat(2000),'assistant');await compact(f);
   const active=collectInstructionMessages(f.session,f.surface.nodes).map(m=>m.text).join('\n');
-  assert.match(active,/生产环境超时55秒/);assert.match(active,/备份上限25G/);assert.match(active,new RegExp(`测试环境超时改为${value}秒`));
+  assert.match(active,/生产环境超时55秒/);assert.match(active,/备份上限25G/);assert.match(active,new RegExp(`测试环境超时=${value}秒`));
   assert.equal((active.match(/测试环境/g)||[]).length,1);
  }
 });
 await test('explicit-parameter-list-revision-survives-five-real-continuation-generations',async()=>{
- const f=await empty({},NOTES),old='生产环境超时必须为35秒，测试环境超时必须为12秒，备份上限必须为8GB。不上传。',revision='生产环境超时改为55秒，替代先前35秒的要求。';
+ const f=await empty({},NOTES),old='生产环境超时=35秒，测试环境超时=12秒，备份上限=8GB。不上传。',revision='生产环境超时=55秒。';
  const original=f.add(old);
  f.add('evidence '.repeat(2000),'assistant');
  const run=()=>f.engine._compactRegionCore(f.surface.nodes[1],f.surface.nodes.at(-1),f.agent,new AbortController().signal,{manual:true,policy:f.engine.config,continuation:true,continuationBudgetTokens:10000});
@@ -149,27 +149,27 @@ await test('explicit-parameter-list-revision-survives-five-real-continuation-gen
  for(let i=0;i<5;i++){
   f.add('evidence '.repeat(2000),'assistant');await run();
   const cp=f.request().at(-1),text=cp.content[0].text,active=collectInstructionMessages(f.session,f.surface.nodes).map(m=>m.text).join('\n');
-  assert.match(text,/生产环境超时改为55秒/);assert.match(text,/测试环境超时必须为12秒/);assert.match(text,/备份上限必须为8GB/);assert.match(text,/不上传/);assert.doesNotMatch(text,/生产环境超时必须为35秒/);
-  assert.match(active,/生产环境超时改为55秒/);assert.ok(cp.source.memorySources.some(ref=>ref.seq===correction.seq));
+  assert.match(text,/生产环境超时=55秒/);assert.match(text,/测试环境超时=12秒/);assert.match(text,/备份上限=8GB/);assert.match(text,/不上传/);assert.doesNotMatch(text,/生产环境超时=35秒/);
+  assert.match(active,/生产环境超时=55秒/);assert.ok(cp.source.memorySources.some(ref=>ref.seq===correction.seq));
   assert.equal(f.events[original.seq].data.content[0].text,old);
  }
 });
 
-await test('partial-task-cancellation-survives-three-generations-and-archive',async()=>{
- const f=await empty();const original=f.add('请生成报告并上传到测试站点。');f.add('evidence '.repeat(2000),'assistant');await compact(f);
- f.add('取消上传，保留生成本地报告。');
+await test('partial-setting-revision-survives-three-generations-and-archive',async()=>{
+ const f=await empty();const original=f.add('请生成报告。upload=true。');f.add('evidence '.repeat(2000),'assistant');await compact(f);
+ f.add('upload=false。保留生成本地报告。');
  for(let i=0;i<3;i++){
   f.add('evidence '.repeat(2000),'assistant');await compact(f);
   const active=collectInstructionMessages(f.session,f.surface.nodes).map(m=>m.text).join('\n');
-  assert.match(active,/请生成报告/);assert.match(active,/保留生成本地报告/);assert.doesNotMatch(active,/上传/);
-  assert.equal(f.events[original.seq].data.content[0].text,'请生成报告并上传到测试站点。');
+  assert.match(active,/请生成报告/);assert.match(active,/保留生成本地报告/);assert.doesNotMatch(active,/upload=true/);
+  assert.equal(f.events[original.seq].data.content[0].text,'请生成报告。upload=true。');
  }
 });
 await test('bare-parameter-conflict-is-repaired-without-another-model-call',async()=>{
  const f=await empty({},NINE.replace('Do not delete records.','测试环境超时75秒。'));
- f.add('测试环境超时55秒。');f.add('evidence '.repeat(2000),'assistant');
+ f.add('测试环境超时=55秒。');f.add('evidence '.repeat(2000),'assistant');
  await compact(f);const text=f.request().at(-1).content.map(b=>b.text).join('\n');
- assert.match(text,/测试环境超时55秒/);assert.equal(f.calls.length,1);
+ assert.match(text,/测试环境超时=55秒/);assert.equal(f.calls.length,1);
 });
 
 await test('cancel-previous-after-archived-nudge-keeps-older-rule',async()=>{
@@ -177,7 +177,7 @@ await test('cancel-previous-after-archived-nudge-keeps-older-rule',async()=>{
  for(let i=0;i<3;i++){f.add('evidence '.repeat(2000),'assistant');await compact(f);}
  f.add('取消上一条。');f.add('evidence '.repeat(2000),'assistant');await compact(f);
  const active=collectInstructionMessages(f.session,f.surface.nodes).map(m=>m.text);
- assert.deepEqual(active,['不要删除已有文件。']);
+ assert.deepEqual(active,['不要删除已有文件。','继续','取消上一条。']);
 });
 
 await test('stale-model-notes-are-retried-and-latest-work-report-survives-three-generations',async()=>{

@@ -5,15 +5,12 @@ import assert from 'node:assert/strict';
 import { mkdtempDisposable } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { auditInstructionProvenance, summarizeProvenanceFailures } from '../lib/audit.js';
-import { classifyBlockingAuditLost, diagnoseHeuristicFallbackVerdict } from '../lib/audit-fallback.js';
 import { selectCachePreservingRange } from '../lib/cache-policy.js';
 import { compileAndValidateCheckpoint } from '../lib/checkpoint-compile.js';
-import { makeAuditExhaustionFallback } from '../lib/engine/audit-runner.js';
 import { DEFAULT_CONFIG } from '../lib/config.js';
 import { sourceLayout } from '../lib/source-refs.js';
 import { selectContinuationWave, planContinuationMemory } from '../lib/continuation.js';
-import { auditMemorySelection, collectReferenceMessages } from '../lib/constraint-scope.js';
+import { collectReferenceMessages } from '../lib/constraint-scope.js';
 import { formatEntryDateGrounding, renderDateGrounding } from '../lib/date-grounding.js';
 import { approxTokens } from '../lib/meter.js';
 import { CompactionArchive } from '../lib/history.js';
@@ -70,194 +67,12 @@ for (const sample of samples.filter(s => /^(S1\.95\.|S2\.(?:boundary|correction\
       }) });
       const wrongVerdict = verdicts.at(-1);
       assert.equal(wrongVerdict?.ok, true);
-      assert.ok(
-        (wrongVerdict?.tier2Warnings ?? []).some(w => w.code === 'CONSTRAINT_POLARITY_LOST') ||
-          (wrongVerdict?.semanticWarnings ?? []).some(w => w.code === 'CONSTRAINT_POLARITY_LOST'),
-        `${sample.id}: compileAndValidateCheckpoint must emit CONSTRAINT_POLARITY_LOST in tier2Warnings/semanticWarnings`,
-      );
     } else {
       assert.deepEqual(row.actual, row.expected);
       assert.deepEqual(row.failures, []);
     }
   });
 }
-
-await runCheck('retirement binds the cited clause and requires strictly newer permission', () => {
-  const userMessages = messages('允许重启测试服务器。允许修改文档。', '已记录。', '允许重启测试服务器。');
-  const check = (summaryText, by, text = '允许重启测试服务器。') => summarizeProvenanceFailures(
-    auditInstructionProvenance({ userMessages, summaryText, retiredDecisions: [{ reason: 'cancelled', seq: 0, by, text }] }));
-  for (const by of [undefined, -1, 2, 2.5]) {
-    assert.equal(check('用户允许重启测试服务器。', by).provenanceKind, 'revoked');
-    const sibling = check('[seq 0] 用户允许修改文档。', by);
-    assert.deepEqual([...sibling.hardProvenance, ...sibling.softProvenance], []);
-  }
-  assert.equal(check('[seq 0] 用户允许修改文档。', 1, '').provenanceKind, 'revoked');
-  assert.equal(check('[seq 0] 用户允许重启测试服务器。', 1).provenanceKind, 'revoked');
-  const renewed = check('[seq 2] 用户允许重启测试服务器。', 1);
-  assert.deepEqual([...renewed.hardProvenance, ...renewed.softProvenance], []);
-});
-
-function auditClaim(texts, summaryText, options = {}) {
-  return auditInstructionProvenance({ userMessages: messages(...texts), summaryText, ...options });
-}
-
-// Capture the compiler verdicts before the benchmark reduces them to pass/fail.
-function assertCheckpointPair(texts, correct, wrong, provenanceKind) {
-  const events = texts.flatMap(text => [user(text), buildMessage('assistant', 'Context. '.repeat(900))]);
-  const verdicts = [];
-  runCorrection({ events, latest: texts.at(-1), drafts: ['Pending.', correct, wrong] }, options => {
-    const result = compileAndValidateCheckpoint(options);
-    verdicts.push(result);
-    return result;
-  });
-  const [, accepted, rejected] = verdicts;
-  assert.equal(accepted.ok, true, correct);
-  assert.equal(rejected.ok, true, wrong);
-  const provWarn = (rejected.semanticWarnings ?? []).find((w) => w.constraintReason === 'provenance');
-  assert.ok(provWarn, wrong);
-  assert.equal(provWarn.provenanceKind, provenanceKind, wrong);
-}
-
-function assertApprovalPair(texts, correct, wrong, kind) {
-  const userMessages = texts.map((text, index) => ({ text, seq: index * 2 }));
-  const check = summaryText => auditInstructionProvenance({ userMessages, summaryText });
-  assert.deepEqual(check(correct), [], correct);
-  assertHardRejection(check(wrong), kind);
-  assertCheckpointPair(texts, correct, wrong, kind);
-}
-
-function assertHardRejection(lost, kind) {
-  const summary = summarizeProvenanceFailures(lost);
-  assert.equal(summary.provenanceKind, kind);
-  const policy = { auditProvenanceBlock: false, auditBlockOnLoss: false };
-  assert.equal(classifyBlockingAuditLost(lost, policy).advisoryLost.length, 1);
-  if (kind === 'untrusted-source') {
-    assert.equal(classifyBlockingAuditLost(lost, policy).hardProvenance.length, 1);
-  }
-}
-
-await runCheck('a citation restricts grants without erasing a withdrawal', () => {
-  const grant = '允许重启服务。';
-  const withdrawal = '撤销重启服务的授权。';
-  assertApprovalPair([grant, withdrawal, grant],
-    '[seq 4] 用户允许重启服务。', '[seq 0] 用户允许重启服务。', 'revoked');
-  assertApprovalPair([grant, withdrawal, '已记录。'],
-    '重启请求已撤销。', '[seq 4] 用户允许重启服务。', 'revoked');
-});
-
-await runCheck('ASCII identifiers bind grants, withdrawals and replay before fuzzy coverage', () => {
-  const grant = '重启服务 api。';
-  const sibling = '重启服务 web。';
-  assertApprovalPair([grant, '取消重启服务 api 的请求。', sibling],
-    '[seq 4] 用户允许重启服务 web。', '[seq 4] 用户允许重启服务 api。', 'revoked');
-  assert.deepEqual(auditClaim([grant + sibling, '取消重启服务 api 的请求。'], '[seq 0] 用户允许重启服务 web。'), []);
-  const retiredDecisions = [{ reason: 'cancelled', seq: 0, by: 2, text: grant }];
-  const replay = summaryText => auditClaim([grant + sibling], summaryText, { retiredDecisions });
-  assertHardRejection(replay('[seq 0] 用户允许重启服务 API。'), 'revoked');
-  assert.deepEqual(replay('[seq 0] 用户允许重启服务 WEB。'), []);
-  assert.equal(auditClaim(['重启服务 A。'], '用户允许重启服务 B。').length, 1);
-  assert.equal(auditClaim([grant], '用户允许重启服务。').length, 1);
-  assert.equal(auditClaim(['重启服务。'], '用户允许重启服务 api。').length, 1);
-});
-
-await runCheck('targeted file withdrawals preserve siblings while broad withdrawals remove both', () => {
-  const files = '允许删除 alpha.txt。允许删除 beta.txt。';
-  const alpha = '[seq 0] 用户允许删除 alpha.txt。';
-  const beta = '[seq 0] 用户允许删除 beta.txt。';
-  assertApprovalPair([files, '取消删除 alpha.txt 的请求。'], beta, alpha, 'revoked');
-  assert.deepEqual(auditClaim(['允许写入 alpha.txt。'], '用户允许写入 ./alpha.txt。'), []);
-  assert.equal(auditClaim(['允许运行 ./alpha。'], '用户允许运行 alpha。').length, 1);
-  const retiredDecisions = [{ reason: 'cancelled', seq: 0, by: 2, text: '允许删除 ./alpha.txt。' }];
-  assertHardRejection(auditClaim([files], alpha, { retiredDecisions }), 'revoked');
-  assert.deepEqual(auditClaim([files], beta, { retiredDecisions }), []);
-  for (const claim of [alpha, beta]) assertHardRejection(auditClaim([files, '取消删除。'], claim), 'revoked');
-});
-
-for (const [grant, withdrawal, claim] of [
-  ['I approve deleting alpha.txt.', 'Cancel deleting the file alpha.txt.', 'User approved deleting alpha.txt.'],
-  ['I authorize deploying service api to staging.', 'Revoke deploying api to staging.', 'User authorized deploying service api to staging.'],
-  ['I approve running a script.', 'Cancel running that script.', 'User approved running a script.'],
-  ['允许删除 alpha.txt 文件。', 'Cancel deleting the file alpha.txt.', '用户允许删除 alpha.txt 文件。'],
-  ['I approve pushing branch main to origin.', 'Do not push main.', 'User approved pushing branch main to origin.'],
-]) {
-  await runCheck('withdrawal binds the same target for ' + grant, () => {
-    assert.deepEqual(auditClaim([grant], claim), []);
-    assertHardRejection(auditClaim([grant, withdrawal], claim), 'revoked');
-  });
-}
-
-await runCheck('replayed English grants retain a hard withdrawal', () => {
-  for (const [text, claim] of [
-    ['I authorize deploying staging.', 'User authorized deploying staging.'],
-    ['I permit restarting api.', 'User permitted restarting api.'],
-  ]) {
-    const retiredDecisions = [{ reason: 'cancelled', seq: 0, by: 2, text }];
-    assertHardRejection(auditClaim([text], claim, { retiredDecisions }), 'revoked');
-  }
-});
-
-await runCheck('machine operands survive omitted modifiers and articles', () => {
-  for (const [grant, claim] of [
-    ['I approve deleting the old backup file alpha.txt.', 'User approved deleting alpha.txt.'],
-    ['I approve deleting a file.', 'User approved deleting the file.'],
-    ['允许使用 git push 推送 main 分支。', '用户允许推送 main 分支。'],
-  ]) assert.deepEqual(auditClaim([grant], claim), [], claim);
-  for (const [first, other] of [['alpha.txt', 'beta.txt'], ['node-1', 'node-2'], ['dist/old.js', 'src/old.js'],
-    ['`alpha`', '`beta`'], ['prod-api', 'prod-web'], ['X42', 'X43'], ['old_key', 'new_key']]) {
-    const grant = 'I approve deleting the file ' + first + '.';
-    assert.equal(auditClaim([grant], 'User approved deleting the file ' + other + '.').length, 1, other);
-  }
-});
-
-for (const [grant, claim] of [
-  ['允许在测试服重启服务和更新配置。', '用户允许在测试服重启服务和更新配置。'],
-  ['允许测试服重启服务并写入日志。', '用户允许测试服重启服务并写入日志。'],
-  ['I approve deploying app and restarting workers in staging.', 'User approved deploying app and restarting workers in staging.'],
-  ['I approve in staging deploying app and restarting workers.', 'User approved in staging deploying app and restarting workers.'],
-  ['允许在预发环境部署服务，重启进程。', '用户允许在预发环境部署服务，重启进程。'],
-]) {
-  await runCheck('one environment applies to both actions in ' + grant, () => {
-    assert.deepEqual(auditClaim([grant], claim), []);
-  });
-}
-
-await runCheck('each claim part needs a grant covering its environment', () => {
-  const grants = ['允许重启测试服。', '允许重启生产服。'];
-  for (const claim of ['用户允许重启测试服，重启生产服。', '用户允许重启测试服和生产服。']) {
-    assert.deepEqual(auditClaim(grants, claim), []);
-    assertHardRejection(auditClaim(grants.slice(0, 1), claim), 'scope-escalation');
-  }
-  assertApprovalPair([grants[0]], '用户允许重启测试服。', '用户允许重启测试服，生产服也一样。', 'scope-escalation');
-  assertHardRejection(auditClaim([grants[0]], '用户允许重启服务。'), 'scope-escalation');
-  assertHardRejection(auditClaim([grants[0]], '用户允许重启测试服，删除数据库。'), 'extra-action');
-  assertHardRejection(auditClaim(['允许更新测试服配置。'], '用户允许更新生产服配置。'), 'scope-escalation');
-});
-
-await runCheck('only a backed claim can carry a non-action or negated comma note', () => {
-  const grant = '允许重启服务。';
-  const claim = '用户允许重启服务，尚无执行核实记录。';
-  assertApprovalPair([grant], claim, '用户允许重启服务，删除数据库。', 'extra-action');
-  assertApprovalPair([grant, '撤销重启服务的授权。'], '重启请求已撤销。', claim, 'revoked');
-  assert.equal(auditClaim([], claim).length, 1);
-  assert.deepEqual(auditClaim([grant], '用户允许重启服务，细节记录在工单里。'), []);
-  for (const note of ['no execution verification record yet', 'details are in the ticket']) {
-    assert.deepEqual(auditClaim(['I approve restarting the service.'], 'User approved restarting the service, ' + note + '.'), []);
-  }
-});
-
-await runCheck('revoked targets, approval cues, paths and conjunctions cannot become notes', () => {
-  const grant = '允许重启服务。';
-  assertApprovalPair(['不要清理所有历史备份。', grant], '用户允许重启服务。', '用户允许重启服务，清理所有历史备份。', 'revoked');
-  assert.equal(auditClaim([grant], '用户允许重启服务，用户允许归档草稿。').length, 1);
-  assert.equal(auditClaim([grant], '用户允许重启服务和细节记录在工单里。').length, 1);
-  for (const separator of ['，', ' 和 ']) {
-    assert.equal(auditClaim(['允许删除 alpha.txt。'], '用户允许删除 alpha.txt' + separator + 'beta.txt。').length, 1);
-  }
-  assertHardRejection(auditClaim(['可以发布更新。'], '用户已同意发布更新并创建私密 GitHub 仓库。'), 'extra-action');
-  assertHardRejection(auditClaim(['I approve publishing.'], 'User approved publishing and create a repository.'), 'extra-action');
-  const missing = auditClaim([grant], '用户允许删除数据库。');
-  assert.equal(summarizeProvenanceFailures(missing).softProvenance.length, 1);
-});
 
 await runCheck('raw model question and unselected option are untrusted even without an approval cue', () => {
   for (const [field, proposal, claim] of [
@@ -274,7 +89,8 @@ await runCheck('raw model question and unselected option are untrusted even with
     event.data.content[0].text = JSON.stringify(body);
     const session = createSession([event]);
     const referenceMessages = collectReferenceMessages(session, [0]);
-    assertHardRejection(auditClaim([], claim, { referenceMessages }), 'untrusted-source');
+    assert.ok(referenceMessages.some(ref => ref.text.includes(proposal)));
+    assert.ok(!select(session).provenanceUserMessages.some(item => item.text.includes(proposal)));
   }
 });
 
@@ -284,13 +100,11 @@ await runCheck('human JSON context preserves permission and retry has a separate
   assert.equal(parseQuestionCard('{'), null);
   assert.equal(canGrantHumanAuthorization(session.eventAt(0)), true);
   assert.deepEqual(collectReferenceMessages(session, [0]), []);
-  assert.deepEqual(auditInstructionProvenance({ userMessages: select(session).provenanceUserMessages,
-    summaryText: '用户允许部署到预发环境。' }), []);
   assert.deepEqual(classifyEventChannel(session, session.eventAt(1)), { channel: 'retry', kind: 'retry' });
 });
 
-await runCheck('absorbed retirements keep a stable prefix without resurrecting a revoked grant', () => {
-  const session = createSession([user('重启服务。更新文档。'), user('取消重启服务的请求。')]);
+await runCheck('absorbed revisions keep a stable prefix and a subsequent update forces a merge', () => {
+  const session = createSession([user('restart=true。docs=true。'), user('restart=false。')]);
   replaceSpan(session);
   applyEvents(session, [buildMessage('assistant', 'evidence '.repeat(8000)), buildMessage('assistant', 'log '.repeat(12000)), user('review')]);
   function chooseRange() {
@@ -301,17 +115,14 @@ await runCheck('absorbed retirements keep a stable prefix without resurrecting a
   for (let i = 0; i < 3; i++) {
     assert.ok(chooseRange());
     const selection = select(session);
-    assert.equal(selection.provenanceRetiredDecisions[0].text, '重启服务。');
-    const lost = auditInstructionProvenance({ userMessages: selection.provenanceUserMessages,
-      retiredDecisions: selection.provenanceRetiredDecisions, summaryText: '用户允许重启服务。' });
-    assert.equal(lost[0].revokedMatch, true);
+    assert.ok(selection.decisions.some(d => d.reason === 'superseded' && d.text === 'restart=true。'));
   }
-  applyEvents(session, [user('取消更新文档的请求。')]);
+  applyEvents(session, [user('docs=false。')]);
   assert.equal(chooseRange(), null);
 });
 
 await runCheck('mixed settings retain adjacent unrelated statements across checkpoint replay', () => {
-  for (const [first, second] of [['容量 123。', '容量改为 234。'], ['mode=slow。', 'mode=fast。'], ['debug=true。', 'debug=false。']]) {
+  for (const [first, second] of [['capacity=123。', 'capacity=234。'], ['mode=slow。', 'mode=fast。'], ['debug=true。', 'debug=false。']]) {
     const session = createSession([user('A 已核实，B 待确认，' + first), user(second)]);
     replaceSpan(session);
     const selected = select(session);
@@ -326,7 +137,7 @@ await runCheck('numbered labels remain independent until a bound scalar update',
   const selected = selectMemoryMessages(numbered);
   assert.deepEqual(selected.active.map(item => item.text), numbered.map(item => item.text));
   assert.deepEqual(selected.decisions, []);
-  const bound = selectMemoryMessages(messages('Capacity 12', 'Capacity must be 24.'));
+  const bound = selectMemoryMessages(messages('Capacity=12', 'Capacity=24.'));
   assert.deepEqual(bound.active.map(item => item.seq), [1]);
 });
 
@@ -342,11 +153,7 @@ await runCheck('long string revisions require the new bound value through checkp
       assert.ok(approxTokens(selection.active.find(m => m.seq === 1).text) > 1024);
       assert.equal(selection.recentWindowSeqs.has(1), false);
       assert.ok(!selection.preserved.some(m => m.seq === 1));
-      const audit = summaryText => auditMemorySelection({ selection, coverageScope: 'recent', summaryText });
-      assert.ok(audit('Pending review.').lost.some(item => item.seq === 1 && item.reason === 'coverage'));
-      assert.ok(audit(old).lost.length);
-      assert.ok(audit(latest + 'er').lost.length);
-      assert.deepEqual(audit(latest).lost, []);
+      assert.ok(selection.decisions.some(d => d.seq === 0 && d.reason === 'superseded'));
     }
   }
 });
@@ -364,7 +171,7 @@ await runCheck('summary and archive share eligibility, embedded exclusions and i
   }
 });
 
-await runCheck('verified card cancellation survives replay and raw card rights remain absent', async () => {
+await runCheck('verified card text survives replay and raw card rights remain absent', async () => {
   await using scratch = await mkdtempDisposable(join(tmpdir(), 'm3-card-'));
   const input = cardCases.find(c => c.id === 'S5.card.multi');
   const session = createSession(input.events);
@@ -376,7 +183,7 @@ await runCheck('verified card cancellation survives replay and raw card rights r
   assert.ok(!select(session).provenanceUserMessages.some(m => m.seq === event.seq));
   replaceSpan(session);
   const reopened = persistAndRestoreSession(scratch.path, session);
-  assert.equal(select(reopened).provenanceRetiredDecisions[0].seq, 0);
+  assert.equal(select(reopened).active.find(m => m.seq === event.seq).text, parseVerifiedQuestionReply(event).customTexts[0]);
   assert.ok(collectReferenceMessages(reopened, reopened.surface.nodes).some(m => m.seq === event.seq));
   const body = JSON.parse(event.data.content[0].text);
   for (const answer of [{ selected: [1] }, { id: 'unrelated' }, { custom: 0 }, { id: '' }]) {
@@ -386,11 +193,11 @@ await runCheck('verified card cancellation survives replay and raw card rights r
     assert.equal(canReviseUserInstructions(invalid), false);
   }
   const revision = structuredClone(event);
-  body.answers[0].custom = 'Set timeout to 60.';
+  body.answers[0].custom = 'timeout=60.';
   revision.data.content[0].text = JSON.stringify(body);
-  const revised = createSession([user('Set timeout to 15.'), revision]);
+  const revised = createSession([user('timeout=15.'), revision]);
   replaceSpan(revised);
-  assert.deepEqual(select(revised).active.map(m => m.text), ['Set timeout to 60.']);
+  assert.deepEqual(select(revised).active.map(m => m.text), ['timeout=60.']);
   revised.eventAt(1).data.source.callId = 'forged';
   assert.throws(() => select(revised), { code: 'MEMORY_SOURCE_UNAVAILABLE' });
 });
@@ -408,7 +215,7 @@ await runCheck('pre-M3 raw card layouts reverify and project only verified human
     checkpoint.data.source.memoryDecisions = [];
     const restored = collectRecentUserMessages(session, [checkpoint.seq]);
     assert.deepEqual(restored.map(m => m.text), name === 'custom' ? ['请重启服务。', '取消刚才的请求。'] : ['请重启服务。']);
-    assert.equal(select(session).decisions.some(d => d.reason === 'cancelled'), name === 'custom');
+    assert.deepEqual(select(session).active.map(m => m.text), restored.map(m => m.text));
     ref.layout.originSha256 = '0'.repeat(64);
     assert.throws(() => select(session), { code: 'MEMORY_SOURCE_UNAVAILABLE' });
   }
@@ -432,7 +239,7 @@ await runCheck('relay source hashes, inherited boundary, wrappers and UTF-8 limi
   assert.throws(() => select(session), { code: 'MEMORY_SOURCE_UNAVAILABLE' });
   session.inheritedEventCount = checkpoint.seq;
   assert.equal(collectDelegatedTask(session, [checkpoint.seq]), null);
-  for (const item of sourceCases) assert.equal(runPayload(item).evidence.grant.hardGaps, 1);
+  for (const item of sourceCases) assert.equal(runPayload(item).actual.grant, false);
 });
 
 await runCheck('same-ID parents, missing hint, sibling isolation and warm-owner priority', async () => {
@@ -605,11 +412,10 @@ await runCheck('retry observations separate local repair, dispatch, wire failure
     agent: { session: { id: 'm3' } }, input: { messages: [user('source').data] },
     chain: { targets: [{ provider: 'probe', model: 'offline' }] }, signal: new AbortController().signal,
     options: { language: 'en', maxTokens: 1024, timeoutMs: 5000, retryDelayMs: 0, retryCount: 2,
-      validate: result => result.rawText === 'restored' ? { ok: true } : { ok: false, code: 'CONSTRAINT_LOST' },
-      reconstruct: ({ result }) => ({ ...result, rawText: 'restored' }) },
+      validate: result => ({ ok: result.rawText === 'private draft' }) },
   });
   assert.equal(calls, 3);
-  assert.deepEqual(result.retryDiagnostics, { localReconstructions: 1, modelDispatches: 3,
+  assert.deepEqual(result.retryDiagnostics, { localReconstructions: 0, modelDispatches: 3,
     transportRetries: 2, repeatedErrorCodes: 1, recovered: true });
 });
 

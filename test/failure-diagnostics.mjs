@@ -13,8 +13,8 @@ await test('terminal-report-contains-each-attempt-no-transcript-or-credentials',
 });
 await test('successful-retry-retains-attempt-trace-without-failure-outcome',async()=>{const d=new FailureDiagnostics(join(root,'recovered'));const r=await d.run(session,{trigger:'automatic'},()=>summarizeWithChain(args(n=>n===1?err('ECONNRESET'):'accepted')));assert.equal(r.rawText,'accepted');const files=await readdir(d.root);const log=JSON.parse(await readFile(join(d.root,files[0]),'utf8'));assert.equal(log.outcome,'recovered');assert.deepEqual(log.attempts.map(x=>x.outcome),['failed','accepted']);});
 await test('diagnostic-disk-failure-is-explicit-and-preserves-original-error',async()=>{const bad=join(root,'not-directory');await writeFile(bad,'x');const d=new FailureDiagnostics(bad),original=err('ECONNRESET');const e=await rejected(d.run(session,{trigger:'manual',commandId:'disk'},()=>{throw original;}));assert.equal(e,original);const r=diagnosticFor(e);assert.equal(r.status,'failed');assert.match(diagnosticText(e),/诊断日志保存失败/);assert.match(diagnosticText(e),/ECONNRESET/);assert.ok(!r.path);});
-await test('audit-rejection-file-is-linked-and-ready-before-notification',async()=>{const dir=join(root,'audit');const d=new FailureDiagnostics(dir);const e=await rejected(d.run(session,{trigger:'manual'},()=>summarizeWithChain(args(()=> 'bad',{retryCount:0,validate:()=>({ok:false,code:'CONSTRAINT_LOST'}),onRejected:()=>dumpAuditRejection({storageRoot:dir,sessionId:session.id,compactionId:'test',modelRawText:'LOCAL_SOURCE'})}))));const log=JSON.parse(await readFile(diagnosticFor(e).path,'utf8'));assert.equal(log.auditReports.length,1);assert.equal(log.auditReports[0].saved,true);assert.match(await readFile(log.auditReports[0].path,'utf8'),/LOCAL_SOURCE/);});
-await test('audit-write-failure-is-mentioned-in-main-notice',async()=>{const dir=join(root,'audit-disk');const d=new FailureDiagnostics(dir);await writeFile(join(root,'audit-blocker'),'x');const e=await rejected(d.run(session,{trigger:'manual'},()=>summarizeWithChain(args(()=> 'bad',{retryCount:0,validate:()=>({ok:false,code:'CONSTRAINT_LOST'}),onRejected:()=>dumpAuditRejection({storageRoot:join(root,'audit-blocker'),sessionId:session.id,compactionId:'test'})}))));assert.match(diagnosticText(e),/详细审计记录保存失败/);assert.equal(diagnosticFor(e).auditWriteFailures,1);});
+await test('audit-rejection-file-is-linked-and-ready-before-notification',async()=>{const dir=join(root,'audit');const d=new FailureDiagnostics(dir);const e=await rejected(d.run(session,{trigger:'manual'},()=>summarizeWithChain(args(()=> 'bad',{retryCount:0,validate:()=>({ok:false,code:'SUMMARY_STRUCTURE_INVALID'}),onRejected:()=>dumpAuditRejection({storageRoot:dir,sessionId:session.id,compactionId:'test',modelRawText:'LOCAL_SOURCE'})}))));const log=JSON.parse(await readFile(diagnosticFor(e).path,'utf8'));assert.equal(log.auditReports.length,1);assert.equal(log.auditReports[0].saved,true);assert.match(await readFile(log.auditReports[0].path,'utf8'),/LOCAL_SOURCE/);});
+await test('audit-write-failure-is-mentioned-in-main-notice',async()=>{const dir=join(root,'audit-disk');const d=new FailureDiagnostics(dir);await writeFile(join(root,'audit-blocker'),'x');const e=await rejected(d.run(session,{trigger:'manual'},()=>summarizeWithChain(args(()=> 'bad',{retryCount:0,validate:()=>({ok:false,code:'SUMMARY_STRUCTURE_INVALID'}),onRejected:()=>dumpAuditRejection({storageRoot:join(root,'audit-blocker'),sessionId:session.id,compactionId:'test'})}))));assert.match(diagnosticText(e),/详细审计记录保存失败/);assert.equal(diagnosticFor(e).auditWriteFailures,1);});
 await test('nested-operations-produce-one-file',async()=>{const d=new FailureDiagnostics(join(root,'nested')),original=err('ENOSPC');const e=await rejected(d.run(session,{trigger:'manual',commandId:'a'},()=>d.run(session,{trigger:'region'},()=>{throw original;})));assert.equal((await readdir(d.root)).length,1);assert.equal(d.forCommand(session,'a'),diagnosticFor(e));});
 await test('concurrent-sessions-do-not-mix-attempts',async()=>{const d=new FailureDiagnostics(join(root,'concurrent'));const es=await Promise.all([1,2].map(i=>{const s={id:'session-'+i},a=args(()=>err(i===1?'ECONNRESET':'EPIPE'),{retryCount:i});a.agent.session=s;return rejected(d.run(s,{trigger:'manual',commandId:'same'},()=>summarizeWithChain(a)));}));const logs=await Promise.all(es.map(e=>readFile(diagnosticFor(e).path,'utf8').then(JSON.parse)));assert.deepEqual(logs.map(x=>x.totalAttempts),[2,3]);assert.notEqual(logs[0].sessionHash,logs[1].sessionHash);});
 await test('no-report-for-user-cancellation',async()=>{const d=new FailureDiagnostics(join(root,'cancel')),reason=err('ABORTED');await rejected(d.run(session,{trigger:'manual',commandId:'cancel',signal:AbortSignal.abort(reason)},()=>{throw reason;}));assert.equal(diagnosticFor(reason),null);assert.equal(d.forCommand(session,'cancel'),null);});
@@ -110,30 +110,27 @@ await test('support-measurements-store-numbers-and-precision-without-source-mess
  const d=new FailureDiagnostics(join(root,'measurements'));const e=await rejected(d.run(session,{trigger:'pressure'},()=>{noteDiagnosticMeasurement({totalTokens:170000,precision:'heuristic',nodes:[{text:'PRIVATE_MESSAGE'}]},{thresholdTokens:158808,targetTokens:136000});noteDiagnosticMeasurement({totalTokens:120000,precision:'mixed',nodes:[1,2]},{stage:'after'});throw err('COMPACTION_FAILED');}));const text=await readFile(diagnosticFor(e).path,'utf8');const log=JSON.parse(text);assert.equal(log.measurements.before.estimatedInputTokens,170000);assert.equal(log.measurements.before.targetTokens,136000);assert.equal(log.measurements.after.estimatedInputTokens,120000);assert.equal(log.measurements.after.precision,'mixed');assert.doesNotMatch(text,/PRIVATE_MESSAGE/);
 });
 await test('content-rejections-and-network-failures-remain-distinct-in-usage-trace',async()=>{
- const d=new FailureDiagnostics(join(root,'failure-kinds'));let attempted=0;const a=args(()=> 'bad',{retryCount:1,validate:()=>({ok:false,code:'CONSTRAINT_LOST'})});a.ctx.llm.stream=async function*(){if(++attempted===1)throw err('ECONNRESET');yield {type:'text-delta',text:'bad'};yield {type:'usage',usage:{inputTokens:30,outputTokens:10,totalTokens:40}};yield {type:'finish',kind:'stop'};};
+ const d=new FailureDiagnostics(join(root,'failure-kinds'));let attempted=0;const a=args(()=> 'bad',{retryCount:1,validate:()=>({ok:false,code:'SUMMARY_STRUCTURE_INVALID'})});a.ctx.llm.stream=async function*(){if(++attempted===1)throw err('ECONNRESET');yield {type:'text-delta',text:'bad'};yield {type:'usage',usage:{inputTokens:30,outputTokens:10,totalTokens:40}};yield {type:'finish',kind:'stop'};};
  const e=await rejected(d.run(session,{trigger:'manual'},()=>summarizeWithChain(a)));const log=JSON.parse(await readFile(diagnosticFor(e).path,'utf8'));assert.deepEqual(log.attempts.map(x=>x.failureKind),['request','content-validation']);assert.equal(log.attempts[0].usageKnown,false);assert.equal(log.attempts[1].usage.outputTokens,10);assert.deepEqual(log.attempts.map(x=>x.retryDelayMs),[0,0]);
 });
-await test('zero-failure-accepted-reconstruction-does-not-write-recovered-diagnostic',async()=>{
- const dir=join(root,'reconstruction');const d=new FailureDiagnostics(dir);let dumpPromise=null;const result=await d.run(session,{trigger:'manual'},()=>summarizeWithChain(args(()=> 'bad',{retryCount:0,validate:r=>({ok:r.rawText==='repaired',code:'CONSTRAINT_LOST'}),reconstruct:({result})=>({...result,rawText:'repaired'}),onRejected:()=> (dumpPromise=dumpAuditRejection({storageRoot:dir,sessionId:session.id,compactionId:'reconstruction',modelRawText:'bad'}))})));
+await test('zero-failure-accepted-draft-does-not-write-recovered-diagnostic',async()=>{
+ const dir=join(root,'first-draft');const d=new FailureDiagnostics(dir);const result=await d.run(session,{trigger:'manual'},()=>summarizeWithChain(args(()=> 'repaired',{retryCount:0,validate:r=>({ok:r.rawText==='repaired'})})));
  assert.equal(result.rawText,'repaired');
  const files=existsSync(d.root)?await readdir(d.root):[];
- assert.equal(files.length,0,'single-attempt accepted-after-reconstruction with zero failed attempts must not emit recovered diagnostic');
- const auditPath=await dumpPromise;
- assert.ok(auditPath,'audit-reject artifact can still be persisted asynchronously');
+ assert.equal(files.length,0,'single-attempt acceptance with zero failed attempts must not emit recovered diagnostic');
  assert.match(diagnosticText({id:'test',status:'saved',attempts:1,path:'local'}),/提交日志是可选/);
  assert.match(diagnosticText({id:'test',status:'saved',attempts:1,path:'local'}),/AI 脱敏也可能遗漏隐私/);
 });
-await test('multi-attempt-failure-before-reconstruction-retains-recovered-diagnostic-and-linked-audit',async()=>{
+await test('multi-attempt-validation-failure-retains-recovered-diagnostic-and-linked-audit',async()=>{
  const dir=join(root,'reconstruction-after-failure');const d=new FailureDiagnostics(dir);
  let attempt=0;
  const result=await d.run(session,{trigger:'manual'},()=>summarizeWithChain(args(()=>{
   attempt++;
   if(attempt===1)throw err('ECONNRESET');
-  return 'bad';
+  return attempt===2?'bad':'repaired';
  },{
-  retryCount:1,
-  validate:r=>({ok:r.rawText==='repaired',code:'CONSTRAINT_LOST'}),
-  reconstruct:({result})=>({...result,rawText:'repaired'}),
+  retryCount:2,
+  validate:r=>({ok:r.rawText==='repaired',code:'SUMMARY_STRUCTURE_INVALID'}),
   onRejected:()=>dumpAuditRejection({storageRoot:dir,sessionId:session.id,compactionId:'reconstruction-after-failure',modelRawText:'bad'}),
  })));
  assert.equal(result.rawText,'repaired');
@@ -141,7 +138,7 @@ await test('multi-attempt-failure-before-reconstruction-retains-recovered-diagno
  assert.equal(files.length,1);
  const log=JSON.parse(await readFile(join(d.root,files[0]),'utf8'));
  assert.equal(log.outcome,'recovered');
- assert.deepEqual(log.attempts.map(x=>x.outcome),['failed','accepted-after-reconstruction']);
+ assert.deepEqual(log.attempts.map(x=>x.outcome),['failed','failed','accepted']);
  assert.equal(log.auditReports[0].saved,true);
 });
 await test('window-lookup-failure-is-recorded-sanitized-and-surfaced-on-local-capacity-rejection',async()=>{
@@ -245,22 +242,22 @@ await test('engine-resolveSpec-tracks-and-clears-windowLookupFailure-in-diagnost
 });
 await test('provenance-untrusted-and-revoked-guidance-qualifies-external-bridge-config',()=>{
  for(const provenanceKind of['untrusted-source','revoked']){
-  const text=failureExplanation(err('CONSTRAINT_LOST',{constraintReason:'provenance',provenanceKind,provenanceLine:'用户已同意改为每晚发两条评论。'}));
+  const text=failureExplanation(err('SUMMARY_STRUCTURE_INVALID',{constraintReason:'provenance',provenanceKind,provenanceLine:'用户已同意改为每晚发两条评论。'}));
   assert.match(text,/仅提醒不阻断/);
   assert.match(text,/二次确认/);
   assert.match(text,/audit-reject/);
-  assert.ok(failureExplanation(err('CONSTRAINT_LOST',{constraintReason:'provenance',provenanceKind}),null,null,{locale:'zh'}).length<=150);
-  assert.ok(failureExplanation(err('CONSTRAINT_LOST',{constraintReason:'provenance',provenanceKind}),null,null,{locale:'en'}).length<=150);
+  assert.ok(failureExplanation(err('SUMMARY_STRUCTURE_INVALID',{constraintReason:'provenance',provenanceKind}),null,null,{locale:'zh'}).length<=150);
+  assert.ok(failureExplanation(err('SUMMARY_STRUCTURE_INVALID',{constraintReason:'provenance',provenanceKind}),null,null,{locale:'en'}).length<=150);
  }
 });
 await test('extractPluginStackFrame-captures-lib-subdirectory-frames-and-filters-external-paths',async()=>{
  const d=new FailureDiagnostics(join(root,'subdir-frames'));
  const makeStackErr=(frameLine)=>Object.assign(new Error('opaque failure'),{stack:`Error: opaque failure\n    at evalAudit (${frameLine})`});
- const eHit=await rejected(d.run(session,{trigger:'manual'},()=>{throw makeStackErr('/mirror-checkout/lib/audit/compaction.js:42:7');}));
+ const eHit=await rejected(d.run(session,{trigger:'manual'},()=>{throw makeStackErr('/mirror-checkout/lib/core/text-structure.js:42:7');}));
  const logHit=JSON.parse(await readFile(diagnosticFor(eHit).path,'utf8'));
- assert.equal(logHit.errors[0].pluginFrame,'lib/audit/compaction.js:42:7');
+ assert.equal(logHit.errors[0].pluginFrame,'lib/core/text-structure.js:42:7');
 
- for(const extFrame of ['/mirror/node_modules/other/lib/audit/compaction.js:12:3','/mirror/lib/nonexistent/foo.js:9:1']){
+ for(const extFrame of ['/mirror/node_modules/other/lib/core/text-structure.js:12:3','/mirror/lib/nonexistent/foo.js:9:1']){
   const eExt=await rejected(d.run(session,{trigger:'manual'},()=>{throw makeStackErr(extFrame);}));
   const logExt=JSON.parse(await readFile(diagnosticFor(eExt).path,'utf8'));
   assert.equal(logExt.errors[0].pluginFrame,undefined,`external/unknown frame must be omitted: ${extFrame}`);

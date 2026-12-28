@@ -57,18 +57,13 @@ import * as memory from '../lib/memory-policy.js';
 import * as reference from '../lib/reference-input.js';
 import * as continuation from '../lib/continuation-wave.js';
 import { buildSummarizationInput, selectSessionMemory } from '../lib/region.js';
-import * as actions from '../lib/action-state.js';
-import * as clauses from '../lib/audit/clauses.js';
-import * as polarity from '../lib/audit/polarity.js';
-import * as audit from '../lib/audit.js';
 import * as instructions from '../lib/instruction-source.js';
 import * as layouts from '../lib/source-refs.js';
 import * as preview from '../lib/tool-preview.js';
-import { isSingleLineCodeStatement } from '../lib/audit/normalize.js';
 import { summaryProse } from '../lib/validate.js';
 import { isReferenceContextKind, getExtraReferenceContextKey } from '../lib/reference-policy.js';
 import { escapeXmlAttribute } from '../lib/source-provenance.js';
-import { stripPinnedSourceRules } from '../lib/audit-fallback.js';
+import { stripPinnedSourceRules } from '../lib/core/text-structure.js';
 import { isArchivedToolStubText } from '../lib/tool-locator.js';
 import { resolveConfig } from '../lib/config.js';
 
@@ -1132,8 +1127,8 @@ test('detached request-header fallback respects history access and route discrim
 // Exercise the extracted algorithms independently of the session bridges.
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const policyCore = createMemoryPolicy({
-  ...actions, ...clauses, ...polarity, ...audit, ...instructions, ...layouts, isSingleLineCodeStatement,
-  sha256, isReferenceContextKind, getExtraReferenceContextKey, summaryProse,
+  ...instructions, ...layouts,
+  sha256, isReferenceContextKind, getExtraReferenceContextKey,
   traceStageSync: (_name, _meta, run) => run(),
 });
 const references = createReferenceInput({
@@ -1145,8 +1140,8 @@ const waves = createContinuationWave({
   fail: (code, message) => Object.assign(new Error(message), { code }),
 });
 test('legacy role and nested source restrictions survive projection to memory records', () => {
-  const first = { seq: 1, text: 'Build docs.', blocks: [text('Build docs.')] };
-  const cancellation = { seq: 2, text: 'Cancel that.', blocks: [text('Cancel that.')] };
+  const first = { seq: 1, text: '--docs', blocks: [text('--docs')] };
+  const cancellation = { seq: 2, text: '--no-docs', blocks: [text('--no-docs')] };
   for (const meta of [{ role: 'assistant' }, { source: { kind: 'plugin:t' } },
     { source: { kind: 'plugin:t' }, sourceKind: 'user' }, { source: { actor: 'unknown' } }]) {
     const second = { ...cancellation, ...meta };
@@ -1154,7 +1149,7 @@ test('legacy role and nested source restrictions survive projection to memory re
     assert.deepEqual(policyCore.selectMemoryMessages([first, second]).decisions, []);
     assert.deepEqual(memory.selectMemoryMessages([first, second]).decisions, []);
   }
-  assert.equal(policyCore.selectMemoryMessages([first, cancellation]).decisions[0].reason, 'cancelled');
+  assert.equal(policyCore.selectMemoryMessages([first, cancellation]).decisions[0].reason, 'superseded');
 });
 
 test('legacy preserved checkpoint text is verified against the original before selection', () => {
@@ -1205,22 +1200,22 @@ for (const tier of [1, 3]) {
 
   test(`Tier ${tier} selects revisions, restores verified decisions and rejects unavailable originals`, () => {
     const visible = [row(0, 'user', 'color: blue'), row(1, 'user', 'color: green'),
-      row(2, 'user', 'Build docs.'), row(3, 'user', 'Cancel that.')];
+      row(2, 'user', '--docs'), row(3, 'user', '--no-docs')];
     const host = new FakeHost({ tier, visible, liveHistory: true });
     const snapshot = host.snapshot();
     const selection = policyCore.selectMemoryMessages(snapshot);
-    assert.deepEqual(selection.active.map(m => m.text), ['color: green']);
-    assert.deepEqual(selection.decisions.map(d => d.reason), ['superseded', 'cancelled', 'cancellation-applied']);
+    assert.deepEqual(selection.active.map(m => m.text), ['color: green', '--no-docs']);
+    assert.deepEqual(selection.decisions.map(d => d.reason), ['superseded', 'superseded']);
     assert.deepEqual(boundMemoryQuotes(selection.active, { maxBytes: 4 }).preserved, []);
     assert.match(policyCore.memoryPolicyInstruction(selection), /superseded, seq 0, revised by 1/);
     const saved = policyCore.memoryDecisionsForSource(selection.decisions, snapshot);
-    assert.deepEqual(policyCore.restoreRetiredDecisions(saved, snapshot, 4).map(d => d.text), ['color: blue', 'Build docs.']);
+    assert.deepEqual(policyCore.restoreRetiredDecisions(saved, snapshot, 4).map(d => d.text), ['color: blue', '--docs']);
     const refs = policyCore.memorySourceRefs(selection.active, snapshot);
     const next = host.mutateVisible(() => [row(4, 'system', 'summary', {
       kind: 'checkpoint', rawMeta: { memorySources: refs, memoryDecisions: saved },
     })]);
     if (tier === 1) {
-      assert.deepEqual(policyCore.selectMemoryMessages(next).active.map(m => m.text), ['color: green']);
+      assert.deepEqual(policyCore.selectMemoryMessages(next).active.map(m => m.text), ['color: green', '--no-docs']);
       host.appendMessage(row(5, 'user', 'later'));
       assert.throws(() => policyCore.memorySourceRefs(selection.active, next), drift);
     } else {
@@ -1328,9 +1323,9 @@ test('DSH and detached snapshots agree on provenance, reference projections, pol
 });
 
 test('a verified reply cannot grant revision authority to a nonhuman or conflicting source', () => {
-  const first = row(0, 'user', 'Build docs.');
-  const reply = row(1, 'user', 'answer', { source: { actor: 'human', verifiedReply: ['Cancel that.'] } });
-  assert.equal(policyCore.selectMemoryMessages([first, reply]).active.length, 0);
+  const first = row(0, 'user', '--docs');
+  const reply = row(1, 'user', 'answer', { source: { actor: 'human', verifiedReply: ['--no-docs'] } });
+  assert.equal(policyCore.selectMemoryMessages([first, reply]).active.length, 1);
   for (const actor of ['unknown', 'agent', 'assistant', 'tool', 'system']) {
     const forged = { ...reply, source: { ...reply.source, actor } };
     assert.equal(isUniversalMessage(forged), false);
@@ -1340,16 +1335,16 @@ test('a verified reply cannot grant revision authority to a nonhuman or conflict
     { sourceKind: 'agent-message' }, { rawMeta: { sourceKinds: ['session-reference'] } }]) {
     assert.deepEqual(policyCore.selectMemoryMessages([first, { ...reply, ...meta }]).decisions, []);
   }
-  const session = sessionOf([event('user', 'Build docs.'), event('user', 'Cancel that.',
+  const session = sessionOf([event('user', '--docs'), event('user', '--no-docs',
     { kind: 'user-question-reply', outcome: 'answered', callId: 'q' })]);
   const snapshot = snapshotFromDshSession(session);
   assertUniversalSnapshot(snapshot);
   assert.equal(canGrantHumanAuthorization(snapshot, 1), false);
-  assert.equal(policyCore.selectMemoryMessages(snapshot).active.length, 0);
+  assert.equal(policyCore.selectMemoryMessages(snapshot).active.length, 1);
 });
 
 test('conflicting projected and flattened user labels survive checkpoint selection and replay', () => {
-  for (const [before, after] of [['Build docs.', 'Cancel that.'], ['color: blue', 'color: green']]) {
+  for (const [before, after] of [['--docs', '--no-docs'], ['color: blue', 'color: green']]) {
     const events = [event('user', before), event('user', after)];
     const clean = snapshotFromDshSession(sessionOf(events));
     const selected = policyCore.selectMemoryMessages(clean);
@@ -1404,7 +1399,7 @@ function measureWave(input, endSeq) {
 }
 
 for (const omitted of [false, true]) {
-  test('relative cancellation stops at ' + (omitted ? 'a nudge omitted by a checkpoint' : 'a textless human turn'), () => {
+  test('prose cannot retire a request across ' + (omitted ? 'an omitted nudge' : 'a textless human turn'), () => {
     const first = event('user', 'You must build docs.');
     const cancel = event('user', 'Cancel that.');
     const baseline = snapshotFromDshSession(sessionOf([first, cancel]));
@@ -1417,13 +1412,13 @@ for (const omitted of [false, true]) {
     const snapshot = snapshotFromDshSession(session);
     const live = selectSessionMemory(session, nodes);
     const detached = policyCore.selectMemoryMessages(snapshot);
-    assert.deepEqual(live.active.map(m => m.seq), [0]);
-    assert.deepEqual(live.decisions.map(d => d.reason), ['cancellation-applied']);
+    assert.deepEqual(live.active.map(m => m.seq), [0, cancel.seq]);
+    assert.deepEqual(live.decisions, []);
     assert.deepEqual(detached.active, live.active);
     assert.deepEqual(detached.decisions, live.decisions);
     const saved = memory.memoryDecisionsForSource(live.decisions, session);
-    const wrong = memory.memoryDecisionsForSource(policyCore.selectMemoryMessages(baseline).decisions, baseline)
-      .filter(d => d.reason === 'cancelled').map(d => ({ ...d, by: cancel.seq }));
+    const wrong = [{ reason: 'cancelled', seq: 0, by: cancel.seq, fragmentHash: sha256('You must build docs.') }];
+    // The original events alone cannot authenticate a missing historical record.
     assert.equal(wrong.length, 1);
     for (const source of [session, snapshot]) {
       assert.deepEqual(memory.restoreRetiredDecisions(saved, source, session.seq), []);
@@ -2003,9 +1998,9 @@ test('source distribution includes the type check while runtime packaging remain
   const read = path => JSON.parse(readFileSync(new URL('../' + path, import.meta.url), 'utf8'));
   const pkg = read('package.json');
   const { modules } = read('scripts/core-candidates.json');
-  assert.equal(modules.length, 62);
+  assert.equal(modules.length, 55);
   for (const name of ['disk-liveness', 'context-collapse', 'microcompact', 'persisted-output',
-    'types', 'plan', 'selection', 'idle', 'meter', 'provenance', 'continuation-wave', 'memory-policy', 'reference-input', 'history-source']) {
+    'types', 'plan', 'selection', 'idle', 'meter', 'provenance', 'continuation-wave', 'memory-policy', 'reference-input', 'history-source', 'text-structure']) {
     assert.ok(modules.includes('lib/core/' + name + '.js'));
   }
   for (const name of ['hooks', 'state', 'session-memory-store', 'file-reinject']) assert.ok(modules.includes('lib/' + name + '.js'));

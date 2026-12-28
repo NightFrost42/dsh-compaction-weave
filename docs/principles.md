@@ -148,7 +148,7 @@ $$D = \min(T - 1,\ \lfloor \text{currentInput} \times 0.8 \rfloor)$$
 - **前置检查（滞回 Stage-1 归档存根掩码与同轮未读保护，仅开启归档、`history_*` 工具可用、未启用后台分页接续且 `observationMaskingEnabled` 为开启时执行）**：采用滞回清扫扫描近期尾部之外达到字符阈值且非报错的工具输出（若仍存在可压前序历史且未触及非倒挂 `hardWallTokens`，会保护当前未闭合轮次最新一条未读 `history_search`/`history_read` 结果不被抢先折叠；当单一不可切分高并发工具突发卡阻 Stage-2 时，由 `tryOpenTurnToolRescue` 执行“清旧保新”掩码救生）。在 `pressure` 触发下，当估算节省量足以达到初始缩减目标时先写入归档并替换表面，随后重新实测，仅当总输入同时低于阈值 $T$ 且达到目标上限时才直接结束本轮；在 `context-overflow` 触发下则先做一轮归档折叠，避免宿主自带裁剪丢弃原文。如果此时仍高于触发阈值或通过 `/compact`、`context_compact`、闲置完整摘要触发，则继续下面五步（由 [checkpoint-compile.js](../lib/checkpoint-compile.js) 与规划期统一决策协调，并在默认 `sessionMemoryMode: 'jit'` 下优先等待与校验兼容后台预热）：
   1. **选区、通道隔离与源数据提取**：结合规划期统一决策确定工具配对平衡与 Stage-2 合法边界切点对齐的跨度，基于宿主通道和显式 XML 引用标签区分真实用户指令与外部参考，提取有效要求、预算内近期原话、结构化进度事实与跨度内最新助手工作报告。
   2. **生成候选摘要（含 ADR-039 零正文思考自愈与 ADR-040 条件性工具隔离）**：向解析出的摘要目标发起请求，获取 v2 四节摘要候选（同路由且装得下时原样保留前缀以利缓存命中，否则使用外部读取与无签名 `reasoning` 投影并附 `<untrusted_reference>`；`cacheDynamicFallback` 会正确解包 `SUMMARY_ALL_FAILED`，`48` 条用户消息波次封顶仅作用于 `thresholdTokens > 160000` 超大窗口）。若遇零正文长思考超时/空响应，单次自愈降至更低推理力度并放宽输出与活跃流截止时间；若误发 `tool-call`，则以确定性文本展平历史工具块（`flattenToolInputForIsolation`）并剥离 `tools`/`toolHistory` 后隔离重试且不污染缓存健康观测。
-  3. **内存统一编译与校验**：通过 [checkpoint-compile.js](../lib/checkpoint-compile.js) 填入第 4 节近期原话并组装完整检查点块（视体积保留或精简 `History archive` 归档指针），依次执行四节结构校验、废弃要求复燃检查、原话覆盖核对、估算 tokens 与规范化 UTF-8 字节双重严格缩小检查、结构化进度核对、授权出处核对与 A1 确定性机器级要求审计（含必要的受控瞬时 `<pinned-source-rules>` Pin 与有限确定性要求行重建）。首次通过校验时，引擎缓存已验收的结果块，若提交前可见消息表面未发生改变，直接复用而无需重复编译与二次审计。
+  3. 使用 [checkpoint-compile.js](../lib/checkpoint-compile.js) 编译完整检查点，核验章节、原话、令牌数与规范化字节数的缩小幅度和硬预算。原文、格式、可见消息与预算仍匹配时可复用已验证的结果块。
   4. **写入并校验原文归档**：全部校验通过后，将选定跨度的原始事件与附件通过 [history.js](../lib/history.js) 写入本地归档（`writeSpan()` 遇到超时或 `AbortSignal` 中止时会原样向上透传中止异常，不再误归因成 `ARCHIVE_FAILED`），并按需回读核对条数与事件序号。
   5. **持久化事务提交与发布**：归档确认完成后，先核验是否存在未恢复的 `.rollback`/`.tail` 原子日志并比对宿主存储方法指纹。若匹配已审核的 `DSH 0.2.2-rc.1` / `rc.2` / `rc.3` / `0.2.3-alpha.2` 原文或归一化指纹，按“单趟复制兼计算 SHA-256 生成 `.rollback` 备份、写事务日志、写入持久化替换并记录成功决定、发布内存表面”的顺序提交替换；若默认 `strictHostFingerprints: false` 且宿主私有持久化方法体随小版本升级发生变化，则确认无未恢复原子日志后发出一次兼容提示，改为调用宿主公开的 `Session.append(..., { surfaceOp: { op: 'replace' } })` 与 `sessions.flush()` 安全提交替换（仍完整保留前置归档）。
 
@@ -193,12 +193,10 @@ $$D = \min(T - 1,\ \lfloor \text{currentInput} \times 0.8 \rfloor)$$
 
 任一指标大于或等于被替换跨度时，候选即被判定为 `SUMMARY_NOT_SMALLER` 并拒绝提交，防止附加原话或元数据后反而放大上下文。同时，无论跨度长短，只要附上 `Archived files` 清单或整条 `History archive` 指针会导致检查点未能在 tokens 或规范化 UTF-8 字节上严格缩小，引擎就会先尝试仅保留 `History archive: <compactionId> (seq start-end)`，若仍超标则省略该指针行，尽量让合格跨度顺利缩小提交。
 
-### 5.2 A1 确定性红线审计、授权出处核对、瞬时固定兜底与批查护栏
+### 5.2 来源通道、用户原话和回查
 
-- **A1 确定性机器级要求审计（已移除散文正则闭包与 `audit-verifier.js`）**：自 `0.8.0` 起，插件移除脆弱的自由散文自然语言正则闭包，并移除额外的 LLM 二审模块 `lib/audit-verifier.js` 与 `auditSemanticVerifier` 配置项，专注于**确定性机器级规则**——布尔开关（`key=true|false` 等）、CLI `--flag` / `--no-flag`、精确标量/同族单位、简短硬禁止项极性对称，以及与近期原话锚点配合的覆盖核对（`auditCoverageScope` 默认 `'recent'` 聚焦近期窗口与本跨度新增要求，同时在全部三档下全局执行硬语义与硬溯源规则）。这一瘦身配合 `compact-compile` 消除了超长老会话历史叙述误报问题（Issue `#37`）。从 `0.9.0` 起，这些规则**只提醒，不拦下提交**：有怀疑时，引擎把相关用户原话按时间排列，附在检查点最前面（`<pinned-source-rules>`，最多 3 句、`<= 2048 B`），并注明前面的内容可能已被后来的进展更新。开关写反、已取消的要求重新出现或授权来自外部内容时，前台会多请求一次摘要；仍有怀疑也照常提交。
-- **授权与批准出处核对**：只要**候选摘要正文**中出现“用户已批准/允许/同意执行某操作”的声明（含 Markdown 标题或孤立 `[seq N]` 引用句），引擎就会按真实用户消息的时间顺序重放真实的授权与撤回记录，逐条比对动作、范围、数值、传输方向与例外对象（先批准后撤回的操作不再算作有效授权，且按操作或特定编号撤回时互不误伤），找不到真实授权时，在检查点里附一句提醒，要求模型在敏感或外部操作前先向用户确认。
-- **显式 `key: value` 结构化进度校验（Progress Validation）**：聚焦代码块与引用块之外的显式结构化键值事实（键名后缀为 `Count`、`Completed`、`Generated`、`Passed`、`Failed`、`Path`、`State`、`Status` 以及 `nextAction`，按 `batch` / `批次` 工作作用域分别比对并用 SHA-256 防篡改）。改动已知值或凭空篡改 `null` 状态会记一条 `PROGRESS_FACT_CONFLICT` 提醒，不拦下提交（带明确单一历史 `seq=N` 标注且无“当前/最新”误导的客观历史转述允许）。同时保留跨度内最新助手 `work-report`（`<= 3072 B` 或来源序号提示）、`date-grounding.js` 相对日期锚定（并保护显式历史日期头不被系统时钟覆写）与 `postCompactReinjectEnabled` 工作区文件脱敏重注入（支持 `postCompactReinjectExcludeGlobs` 与 `postCompactReinjectWorkspaceOverrides`）。
-- **不改写摘要正文**：`0.8.26` 及更早版本会用用户原话替换有争议的句子，可能把“已修好，`status=200`”换回当初的 `status=500`。从 `0.9.0` 起只在前面附原句，正文保持模型写的内容。
+Wave 8 停用对摘要正文的语义审计。提示词要求保留原意，引擎隔离用户与参考通道，保留近期原话并支持归档回查。结构化进度事实仍单独采集、呈现。正文差异不会触发置顶或额外摘要调用。旧配置仍可读取。
+
 - **校准缓存观测、精确时间序检索与连续回查刹车**：非原样前缀复用路径下，外部读取会投影为紧凑坐标；[cache-health.js](../lib/cache-health.js) 在 `>= 8192` tokens 大请求上校准观测真实缓存命中率，并在必要时切至紧凑路径（同时在重生成阶段保留第 1 块固定指令字节一致以保护 KV 断点）。归档写入经凭据脱敏、`ARCHIVE_PLANNING_BYTES`（`24 MiB`）预规划与 `32 MiB` 上限检查后落盘 `zstd`（并在索引记入 `firstSurfaceSeq`/`lastSurfaceSeq`）；工具侧 `history_search` 支持单次 **`queries[]` 最多 `4` 条并行批查**、`order: 'chronological'` 下精确命中优先分层与 `totalMatches` 全量透出，以及按归档版本绑定的回合级连续回查连击刹车，同时配合 `history_read({ seqs })` 跨 span 复用解压缓存。
 
 ---
@@ -234,7 +232,7 @@ $$D = \min(T - 1,\ \lfloor \text{currentInput} \times 0.8 \rfloor)$$
 - **容量目标与分词计量边界**：默认的 20% 最小缩减幅度（`minimumReductionRatio: 0.2`）是自动压缩的规划目标。当系统提示词、近期保留尾部 $R$ 或不可拆分的单组超大工具调用占满窗口时，单次压缩可能无法释放 20% 空间，此时会跳过或转入后台接续。主上下文估算与摘要请求的 UTF-8 字节预算均为保守工程计量，并非模型供应商底层的精确分词器。
 - **宿主兼容范围与私有方法指纹边界**：插件声明兼容 `dsh >=0.2.2-rc.1 <1.0.0-0`（覆盖 `0.2.2-rc.1` 起的 `0.2.x` 至 `0.x` 系列版本；按 npm semver 规则不含 `1.0.0`），并已在 `DSH 0.2.2-rc.1`、`0.2.2-rc.2`、`0.2.2-rc.3` 与 `0.2.3-alpha.2` 上完成原生 `.rollback` 原子事务验证（早期基线记录见 [benchmarks/rc3-host-compatibility.json](benchmarks/rc3-host-compatibility.json)，`0.7.0` 双宿主验证见 [测试记录](testing.md)）。由于默认启用了兼容模式（`strictHostFingerprints: false`），后续不影响核心语义的 `0.x` 小版本若调整宿主私有持久化方法实现，只要磁盘上没有遗留未恢复的 `.rollback`/`.tail` 原子日志，引擎会在保留前置本地归档的前提下发出一次提醒并平顺降级为宿主公开替换 API（`Session.append(replace)` + `sessions.flush()`）；仅当配置开启 `strictHostFingerprints: true` 时，才对未入白名单的方法体改动硬性拒绝压缩。
 - **多块提交与故障恢复边界**：后台分页接续在全部页面完成前不会替换主历史；常规多块压缩若中途失败或被取消，已落盘提交的分块会保留以支持后续断点续压（用户取消路径保持 `error.code === 'cancelled'`）。调用方应通过报错与诊断对象上的结构化字段（`partialCommit`、`committedChunks`、`compactionIds`、`remainingSeqsCount`、`retryable`、`causeCode`）判定状态，无需解析报错文本；磁盘持久提交后的内存发布失败可通过重新打开会话对齐磁盘状态；若 `.rollback` 原子恢复本身失败，会话写入会被隔离并保留现场恢复文件供排查。
-- **有界确定性防线契约**：`lib/redact.js` 的凭据/私钥脱敏、`lib/file-reinject.js` 的工作区敏感路径黑名单与 `lib/audit/*` 的确定性机器级红线（参数/开关/极性/精确标量与 `[seq N]` 授权溯源）均为面向真实工程配置、边界约束及 DSH 原生输出的有界确定性防线，有意停止追逐易误杀自然语言的散文正则堆叠；详见 [代码导航](architecture.md)。
+- 凭据脱敏和敏感文件路径检查覆盖可识别的格式与路径。
 - **Token 缩减与实际 API 费用边界**：减少单次输入 tokens 与总账单变化受不同因素支配。即使第一级工具折叠免除摘要调用、同路由前缀复用与默认 `jit` 步末预热提升了缓存命中，总费用仍取决于校验重生成、压缩后工作上下文留存规模与供应商计费规则。基于开源评测台 [**agent-compaction-bench**](https://github.com/NightFrost42/agent-compaction-bench) 完成的全量双工况评测仍**冻结于 `v0.8.1`（`b469113`）**（`full` 极限小窗 15 题库 7 臂、`long-100k` 12 题库 8 臂且实测 `retainRatio=0.10`）；跨批次并发差异、小窗相对裸跑成本、汇总审核拒绝实值及 JIT 样本量说明详见 [测试记录](testing.md)。
 
 ---
@@ -248,8 +246,8 @@ $$D = \min(T - 1,\ \lfloor \text{currentInput} \times 0.8 \rfloor)$$
 - 第一级工具输出归档折叠、Tier-4 预览、主流水线与统一检查点编译：[../lib/observation-mask.js](../lib/observation-mask.js)、[../lib/tool-preview.js](../lib/tool-preview.js)、[../lib/engine.js](../lib/engine.js)、[../lib/checkpoint-compile.js](../lib/checkpoint-compile.js)
 - 缓存健康校准、前缀保留策略、跨度选区、日期锚定与摘要预算规划：[../lib/cache-health.js](../lib/cache-health.js)、[../lib/cache-policy.js](../lib/cache-policy.js)、[../lib/region.js](../lib/region.js)、[../lib/date-grounding.js](../lib/date-grounding.js)、[../lib/summary-budget.js](../lib/summary-budget.js)
 - 宿主通道分类、XML 引用边界与请求投影：[../lib/source-provenance.js](../lib/source-provenance.js)、[../lib/instruction-source.js](../lib/instruction-source.js)、[../lib/reference-input.js](../lib/reference-input.js)
-- $O(1)$ 用户要求生命周期、源坐标映射、动作状态归一与第 4 节锚点选择：[../lib/memory-policy.js](../lib/memory-policy.js)、[../lib/source-refs.js](../lib/source-refs.js)、[../lib/action-state.js](../lib/action-state.js)
-- A1 确定性机器级要求与出处审计、结构化进度核对与确定性行重建：[../lib/audit.js](../lib/audit.js)、[../lib/progress-facts.js](../lib/progress-facts.js)、[../lib/reconstruct.js](../lib/reconstruct.js)
+- 用户消息选择和原文坐标 · [memory-policy.js](../lib/memory-policy.js), [core/memory-policy.js](../lib/core/memory-policy.js), [source-refs.js](../lib/source-refs.js)
+- 文本结构和进度事实 · [core/text-structure.js](../lib/core/text-structure.js), [progress-facts.js](../lib/progress-facts.js), [checkpoint-compile.js](../lib/checkpoint-compile.js)
 - 凭据/私钥脱敏与压缩后工作区文件安全重注入：[../lib/redact.js](../lib/redact.js)、[../lib/file-reinject.js](../lib/file-reinject.js)
 - 后台容量分页接续、持久化进度账本与默认 `jit` 会话记忆预热：[../lib/continuation.js](../lib/continuation.js)、[../lib/continuation-progress.js](../lib/continuation-progress.js)、[../lib/session-memory.js](../lib/session-memory.js)
 - 本地 `zstd` 归档、BM25F 多字段批查、附件存储与回查工具：[../lib/history.js](../lib/history.js)、[../lib/history-search.js](../lib/history-search.js)、[../lib/attachments.js](../lib/attachments.js)、[../lib/tools.js](../lib/tools.js)

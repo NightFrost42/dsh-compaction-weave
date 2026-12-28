@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
-import { auditCompaction, auditInstructionProvenance } from '../lib/audit.js';
 import { approxTokens } from '../lib/meter.js';
 import {
   MICROCOMPACT_SUPERSEDED_MARKER,
@@ -335,32 +334,6 @@ await test('reference-input-never-double-truncates-archived-stubs-and-audit-clea
   const microProjected = projectSummaryMessage({ eventAt: () => microEv }, microEv, microEv.data.message);
   assert.ok(!microProjected.content[0].text.includes('Tool output projected for summary'));
 
-  // Preview wrapped inside referenceMessages must not cause auditCompaction / auditInstructionProvenance false positives
-  const diagText = [
-    ...Array.from({ length: 40 }, (_, i) => `setup ${i} log line with baseline initialization details`),
-    'Error: socket hang up while reaching staging host',
-    ...Array.from({ length: 200 }, (_, i) => `more ${i} filler line text ok during staging check`),
-  ].join('\n');
-  const masked = formatMaskedToolText(diagText, { compactionId: 'c-audit', seq: 7, toolName: 'bash', target: 'curl' });
-  assert.ok(masked);
-  const summaryText = [
-    '## 1. Current Task',
-    'Investigate staging failure shown in tool output.',
-    '## 2. Active User Requirements',
-    '- seq 1: Keep production read-only.',
-    '## 3. Completed Progress',
-    'Collected diagnostic log snippet.',
-    '## 6. All User Messages',
-    '- seq 1: Keep production read-only.',
-  ].join('\n');
-  const userMessages = [{ seq: 1, text: 'Keep production read-only.' }];
-  const referenceMessages = [{ seq: 7, text: `<untrusted_reference seq="7" kind="tool-result">\n${masked}\n</untrusted_reference>` }];
-
-  const audit = auditCompaction({ userMessages, summaryText, checkpointText: summaryText, referenceMessages });
-  assert.equal(audit.lost.length, 0);
-  assert.equal(audit.polarityFlips, 0);
-  const prov = auditInstructionProvenance({ userMessages, referenceMessages, summaryText });
-  assert.equal(prov.length, 0);
 });
 
 await test('diagnostic-stack-traces-ts-js-python-go-rust-and-benign-zero-guard', () => {

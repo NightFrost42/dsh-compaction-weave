@@ -10,10 +10,8 @@ import { planObservationMask, commitObservationMask } from '../lib/observation-m
 import { instructionText, referenceTexts } from '../lib/instruction-source.js';
 import { projectSummaryMessage } from '../lib/reference-input.js';
 import { sourcePages } from '../lib/continuation.js';
-import { auditCompaction, auditInstructionProvenance, scalarRequirement } from '../lib/audit.js';
-import { hasPreviousCancellation, selectMemoryMessages, restoreRetiredDecisions, deduplicateNotes } from '../lib/memory-policy.js';
+import { selectMemoryMessages, restoreRetiredDecisions, deduplicateNotes } from '../lib/memory-policy.js';
 import { validateSummaryStructure, materializeUserMessageSection, unwrapJsonSectionMap, EN_V2_SECTION_TITLES, ZH_V2_SECTION_TITLES } from '../lib/validate.js';
-import { actionState, sameAction } from '../lib/action-state.js';
 import { extractProgressFacts, collectProgressFacts, validateProgressFacts } from '../lib/progress-facts.js';
 import { normalizeHostMethodSource } from '../lib/transaction-host.js';
 import { buildSummarizationInput } from '../lib/region.js';
@@ -332,9 +330,9 @@ await test('reference-input-and-continuation-prevent-leading-tag-spoofing-and-es
 // [ARCHIVED v0.8.0 Step 2 A1 (audit-exception-polarity-and-scalar-value-guards): moved to test/archived-regex/v080-prose-audit-cases.mjs]
 
 await test('memory-policy-english-conditional-cancellation-and-cn-compounds', () => {
-  assert.equal(hasPreviousCancellation({ seq: 2, text: 'cancel that, if approved' }), false);
+  assert.equal(selectMemoryMessages([{ seq: 2, text: 'cancel that, if approved' }]).decisions.some(d => d.reason === 'cancelled'), false);
 
-  // `并购协议` must stay intact (not split at `并` -> `购协议`), whereas `请生成报告并上传到测试站点。` splits cleanly.
+  // `并购协议` must stay intact (not split at `并` -> `购协议`), whereas `请生成报告。上传到测试站点。` splits cleanly.
   const compoundKept = selectMemoryMessages([
     { seq: 1, text: '请审阅并购协议' },
     { seq: 2, text: '取消购协议' },
@@ -342,11 +340,11 @@ await test('memory-policy-english-conditional-cancellation-and-cn-compounds', ()
   assert.equal(compoundKept.active.length, 2);
 
   const conjSplit = selectMemoryMessages([
-    { seq: 1, text: '请生成报告并上传到测试站点。' },
+    { seq: 1, text: '请生成报告。上传到测试站点。' },
     { seq: 2, text: '取消上传到测试站点' },
   ]);
-  assert.equal(conjSplit.active.length, 1);
-  assert.equal(conjSplit.active[0].text, '请生成报告');
+  assert.equal(conjSplit.active.length, 2);
+  assert.equal(conjSplit.active[0].text, '请生成报告。上传到测试站点。');
 
   // Corrupt user/message (including `[null]` content array) fails closed in restoreRetiredDecisions
   for (const corruptContent of [undefined, [null]]) {
@@ -366,21 +364,6 @@ await test('memory-policy-english-conditional-cancellation-and-cn-compounds', ()
   }
 });
 
-await test('action-state-enforces-english-word-boundary-and-contractions', () => {
-  const notify = actionState('notify owners');
-  assert.ok(notify);
-  assert.equal(notify.negative, false);
-  assert.equal(notify.key, 'notify owners');
-
-  const dont = actionState("don't delete files");
-  const pos = actionState('delete files');
-  assert.ok(dont && pos);
-  assert.equal(dont.negative, true);
-  assert.equal(pos.negative, false);
-  assert.equal(sameAction(dont, pos), true);
-
-  assert.equal(actionState("'quoted'"), null);
-});
 
 await test('progress-facts-cjk-batch-value-boundaries-and-string-content', () => {
   const batches = extractProgressFacts('批次 A：checkedFileCount: 10\n批次 B：checkedFileCount: 20', { seq: 1 });
@@ -697,33 +680,6 @@ await test('unwrap-json-section-map-unwraps-single-key-markdown-wrapper-and-vali
   }
 });
 
-await test('audit-matches-space-delimited-backticked-scalars-while-rejecting-mismatches-and-ranges', () => {
-  const zhHeadings = ZH_V2_SECTION_TITLES.map((t, i) => `## ${i + 1}. ${t}`);
-  const makeZhSummary = (sec2, sec3) =>
-    zhHeadings
-      .map((h, i) => `${h}\n${i === 1 ? sec2 : i === 3 ? '[由引擎填充]' : i === 2 ? sec3 : '(无)'}`)
-      .join('\n\n');
-
-  const ok = auditCompaction({
-    userMessages: [{ seq: 4, sourceKind: 'user', text: 'listenPort: 9443' }],
-    summaryText: makeZhSummary('基线：`listenPort 9443`、`prodTimeoutSec 35`', 'listenPort: 9443'),
-  });
-  assert.deepEqual(ok.lost, []);
-
-  const wrongVal = auditCompaction({
-    userMessages: [{ seq: 4, sourceKind: 'user', text: 'listenPort: 9443' }],
-    summaryText: makeZhSummary('基线：`listenPort 8080`、`prodTimeoutSec 35`', '(无)'),
-  });
-  assert.ok(wrongVal.lost.some((item) => item.reason === 'value'));
-
-  for (const rangeExpr of ['listenPort 9443~9500', 'listenPort 9443..9500', 'listenPort 9443 to 9500']) {
-    const rangeCheck = auditCompaction({
-      userMessages: [{ seq: 4, sourceKind: 'user', text: 'listenPort: 9443' }],
-      summaryText: makeZhSummary(`范围：${rangeExpr}`, '(无)'),
-    });
-    assert.ok(rangeCheck.lost.some((item) => item.reason === 'value'), `expected range rejection for ${rangeExpr}`);
-  }
-});
 
 console.log(JSON.stringify({ passed: results.filter((r) => r.pass).length, failed: results.filter((r) => !r.pass).length, results }, null, 2));
 if (results.some((r) => !r.pass)) process.exitCode = 1;

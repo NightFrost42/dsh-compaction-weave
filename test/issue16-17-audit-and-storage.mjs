@@ -3,18 +3,9 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-import {
-  auditCompaction,
-  extractConstraintLines,
-  negationsOf,
-  scalarRequirement,
-  sourceConstraintEvidence,
-} from '../lib/audit.js';
 import { dumpAuditRejection } from '../lib/audit-reject.js';
 import { CompactionArchive } from '../lib/history.js';
 import { CompactionJournal } from '../lib/journal.js';
-import { buildCompactionInstruction } from '../lib/prompt.js';
-import { EN_V2_SECTION_TITLES } from '../lib/validate.js';
 
 const results = [];
 async function test(name, fn) {
@@ -25,12 +16,6 @@ async function test(name, fn) {
   } catch (error) {
     results.push({ name, pass: false, ms: Date.now() - started, error: error.message, stack: error.stack });
   }
-}
-
-const EN_HEADINGS = EN_V2_SECTION_TITLES.map((t, i) => `## ${i + 1}. ${t}`);
-
-function makeSummary(body = 'Preserved details.') {
-  return EN_HEADINGS.map((h, i) => `${h}\n${i === 5 ? '[filled by engine]' : body}`).join('\n\n');
 }
 
 // [ARCHIVED v0.8.0 Step 2 A1: issue17 bare-modals & issue16-a0 avoid/double-neg moved to test/archived-regex/v080-prose-audit-cases.mjs]

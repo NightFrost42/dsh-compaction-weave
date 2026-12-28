@@ -606,8 +606,8 @@ node scripts/test.mjs --host-modules /path/to/dsh/node_modules
 
 - 压缩主流水线、统一检查点编译与结果状态汇总：[../lib/engine.js](../lib/engine.js)、[../lib/checkpoint-compile.js](../lib/checkpoint-compile.js)、[../lib/engine/span-commit.js](../lib/engine/span-commit.js)
 - 路由锁窗、缓存健康度、前缀保留策略与选区计算：[../lib/window.js](../lib/window.js)、[../lib/cache-health.js](../lib/cache-health.js)、[../lib/cache-policy.js](../lib/cache-policy.js)、[../lib/region.js](../lib/region.js)、[../lib/date-grounding.js](../lib/date-grounding.js)
-- 确定性机器级要求/极性/来源审计、否定范围与进度事实核对：[../lib/audit.js](../lib/audit.js)、[../lib/audit/compaction.js](../lib/audit/compaction.js)、[../lib/constraint-scope.js](../lib/constraint-scope.js)、[../lib/progress-facts.js](../lib/progress-facts.js)
-- 确定性要求行重建、$O(1)$ 用户要求生命周期与瞬时 Pin 兜底：[../lib/reconstruct.js](../lib/reconstruct.js)、[../lib/memory-policy.js](../lib/memory-policy.js)、[../lib/audit-fallback.js](../lib/audit-fallback.js)
+- 结构、来源隔离和进度事实 · [core/text-structure.js](../lib/core/text-structure.js), [constraint-scope.js](../lib/constraint-scope.js), [progress-facts.js](../lib/progress-facts.js)
+- 检查点校验和用户原话 · [checkpoint-compile.js](../lib/checkpoint-compile.js), [memory-policy.js](../lib/memory-policy.js), [validate.js](../lib/validate.js)
 - 线性凭据脱敏、工作区文件重注入与 Tier-4 工具预览：[../lib/redact.js](../lib/redact.js)、[../lib/file-reinject.js](../lib/file-reinject.js)、[../lib/tool-preview.js](../lib/tool-preview.js)
 - 后台分页接续、调用预算、进度账本与阶段归因追踪：[../lib/continuation.js](../lib/continuation.js)、[../lib/continuation-budget.js](../lib/continuation-budget.js)、[../lib/continuation-progress.js](../lib/continuation-progress.js)、[../lib/stage-trace.js](../lib/stage-trace.js)
 - 本地 `zstd` 归档、BM25F 批查、附件存储、工具执行与事务提交：[../lib/history.js](../lib/history.js)、[../lib/history-search.js](../lib/history-search.js)、[../lib/attachments.js](../lib/attachments.js)、[../lib/tools.js](../lib/tools.js)、[../lib/transaction.js](../lib/transaction.js)

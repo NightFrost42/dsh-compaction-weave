@@ -49,8 +49,8 @@ async function fixture({compression='none',seedDefaultTurn=true,cwd}={}){
     session.append('turn/start',{turn:1});
     session.append('step/start',{turn:1,step:1});
     add('system','Stable system prefix.');
-    add('user','Timeout must be 35 seconds.');
-    add('user','Timeout must be 55 seconds.');
+    add('user','Timeout="35 seconds".');
+    add('user','Timeout="55 seconds".');
     add('assistant','Work notes. '.repeat(6000));
     session.append('step/end',{turn:1,step:1});
     session.append('turn/end',{turn:1});

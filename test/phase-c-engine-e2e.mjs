@@ -552,10 +552,6 @@ await test('session-memory-exact-reuse-zero-llm-with-validation-archive-disk-liv
         assert.ok(fallbackRes?.compactionId);
         assert.equal(fallbackRes.sessionMemoryReused, 'exact', 'semantic advisory on cached memory must still reuse without live LLM retry (#309)');
         assert.equal(fDegrade.llmCalls.length, 0, 'reuse advisory must spend 0 live LLM calls');
-        assert.ok(
-          fDegrade.logs.some((l) => l.level === 'warn' && /advisory/i.test(l.msg)),
-          'reuse advisory must log a warning',
-        );
       } finally {
         await fDegrade.cleanup();
       }

@@ -7,8 +7,6 @@ import {summarizeWithChain} from '../lib/summary.js';
 import {WeaveCompactionEngine} from '../lib/engine.js';
 import {resolveConfig} from '../lib/config.js';
 import {approxTokens, blocksToText} from '../lib/meter.js';
-import {auditCompaction} from '../lib/audit.js';
-import {reconstructDisputedLines} from '../lib/reconstruct.js';
 import {continuationBudgetInfo, continuationBudgetText, budgetForCommand} from '../lib/continuation-budget.js';
 
 const rows = [], observations = [];
@@ -26,12 +24,6 @@ const HARD_REJECT = 'unstructured invalid output without headings';
 const CONTRADICTION = NOTES.replace('Review results.', '可以写库。');
 const budgetError = () => Object.assign(new Error('acceptedPages=0, totalPages=12, requests=1, extraCalls=0'), {code:'CONTINUATION_CALL_BUDGET'});
 
-await test('fixture-is-real-polarity-conflict-and-cannot-be-reconstructed', () => {
-  const messages = [{seq:1, text:SOURCE}];
-  const audit = auditCompaction({userMessages:messages, summaryText:CONTRADICTION, checkpointText:SOURCE, includeAllConflicts:true});
-  assert.ok(audit.lost.some(x => x.reason === 'polarity'));
-  assert.equal(reconstructDisputedLines({text:CONTRADICTION, userMessages:messages, audit, format:'continuation'}), null);
-});
 
 for (const allowedCalls of [0, 1]) await test('budget-rethrow-preserves-identity-after-' + allowedCalls + '-requests', async () => {
   const original = budgetError(); let calls = 0;
@@ -40,7 +32,7 @@ for (const allowedCalls of [0, 1]) await test('budget-rethrow-preserves-identity
     agent:{}, input:{messages:[]}, chain:{targets:[{provider:'p',model:'m'}, {provider:'unused',model:'m'}]},
     options:{retryDelayMs:0,singleTarget:true, maxTokens:8192, timeoutMs:5000, language:'en',
       beforeRequest:() => { if (calls >= allowedCalls) throw original; },
-      validate:() => ({ok:false, code:'CONSTRAINT_LOST', message:'controlled real rejection'})},
+      validate:() => ({ok:false, code:'SUMMARY_STRUCTURE_INVALID', message:'controlled real rejection'})},
     signal:new AbortController().signal,
   }));
   observations.push({case:'summary-propagation', allowedCalls, calls, code:error.code, sameError:error === original});

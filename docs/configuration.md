@@ -44,7 +44,7 @@
 | 摘要并发数 | `summaryConcurrency` | 2 | 1–6 整数（多块并行生成，严格按顺序提交；遇到 HTTP 429 自动降为 1） |
 | 摘要推理力度 | `summaryReasoningEffort` | `auto` | `auto`（默认按路由自适应：仅 Anthropic 同路由继承，非 Anthropic 路由有思考时压到 `low`，主会话未开思考或为 `none`/`off`/`disabled` 时保持关闭）/ `low` / `none`（显式关闭思考：当目标模型声明了关闭档位 `none`/`off`/`disabled` 时优先匹配下发以防止省略后回落到模型 `defaultEffort`，若仅声明更高档且默认档位更高则降到最低合法档，仅在无思考元数据等场景省略）/ `minimal` / `medium` / `high` / `xhigh` / `max` / `inherit`（跟随会话）；不支持或遇大思考自愈/截断重试时自动向下回退，且绝不因省略参数反向升回更高的 `defaultEffort`（ADR-039） |
 | CJK 预算保守权重 | `summaryCjkTokensPerChar` | `0.75` | `0.5–1.5`（默认 `0.75`，使 128k 中文会话正常保留前部 KV 缓存；需要兼容较碎分词器时可调到 `1.0`） |
-| 覆盖率审计窗口范围 | `auditCoverageScope` | `'recent'` | 决定哪些用户原话漏写时会提醒并附上原句：`'recent'`（默认：近期保留窗口和本次压缩范围内较新的原话，至少取 `32` 条 / `4096` token）/ `'span-new'`（只看本次范围内新增的原话）/ `'all'`（全部原话）。超出范围的只记日志。数值、开关和授权类检查不受此项影响 |
+| 旧版覆盖率范围 | `auditCoverageScope` | `'recent'` | 兼容旧配置，仍接受 `'recent'`、`'span-new'` 和 `'all'`。此项不改变近期原话的保留范围 |
 | 自动压缩熔断后策略 | `pressureBreakerAction` | `'confirm'` | `'confirm'`（默认：暂停自动发送并在输入框卡片提供重试与两步确认放行）/ `'degrade'`（未超硬预算时告警并暂跳过自动压缩）/ `'block'`（严格阻断） |
 | 压缩后工作区文件重注入 | `postCompactReinjectEnabled` | `true`（开启） | 开启（0 额外摘要模型调用；最多重读 5 个本地工作区文件，默认值 `24576 B` 在较紧窗口如 `64k` 下按 `retainTokens × 2.0` 自适应收紧，显式非默认值直接生效；对含 `1→` 行号/缩进/引号/未闭合/错标签 PEM 与 `PGP PRIVATE KEY BLOCK`、`Authorization: Basic/Token/Bearer`、`x-api-key`、`db_password`/`refresh_token`、显式密钥键下 40 位 hex 及未闭合引号凭据、`github_pat_`、裸 JWT、`scheme://user:pass@` URL 与 `*_AWS_SECRET` 脱敏且保留非密钥字段 40 位 SHA-1；自动跳过 `.env`/`..env`/`...env*`/`.envrc`、`.ssh/` 私钥及 `.ssh/config`（保留 `.ssh/authorized_keys`/`known_hosts`/`*.pub`）、`terraform.tfstate`、`.gnupg/secring.gpg`、`.vault-token`、`.s3cfg`/`.boto`/`.htpasswd`、`*.tfvars`/`*.tfvars.json`、`auth.json`、`service-account*.json`/`serviceAccountKey.json`、`appsettings.*.json`、`.aws/config`、`*.p8`/`*.ppk` 与 `AGENTS.md`/`CLAUDE.md`，属有界正则/路径防线）/ 关闭 |
 | 本地归档占用警告阈值 | `archiveWarnBytes` | `536870912`（512 MiB） | `0`（关闭提醒）– `107374182400`（100 GiB / 102400 MiB）整数，超出阈值仅温和提示并附设置页无损压缩与孤儿清理入口 |
@@ -78,15 +78,10 @@
 
 > 上述 3 档均默认开启 `observationMaskingEnabled`、`persistedOutputEnabled`、`microcompactEnabled`、`snipEnabled` 四层 0-LLM 防线并关闭 `contextCollapseEnabled`。
 
-### 要求保留审计、断点续传、斜杠命令与实时进度卡片
+### 提交校验、断点续传、斜杠命令与实时进度卡片
 
-- **摘要审核（`auditEnabled`，默认开启）**：提交前检查摘要有没有漏掉要求、写错数值或开关、写出没有依据的授权。从 `0.9.0` 起**只提醒，不会因此拦下压缩或你的消息**：
-  - 有怀疑时，把相关的用户原话附在检查点最前面（最多 3 句、`2048` 字节），按时间排列，并注明前面的内容可能已被后来的进展更新。附上后反而没有变小时，就不附。
-  - 授权没有依据时，附一句提醒，要求模型在敏感或外部操作前向你确认。
-  - 开关写反、已取消的要求重新出现，或授权来自工具输出等外部内容时，会多请求一次摘要；仍有怀疑也照常提交。分页或并行摘要时，每段最多多请求一次。后台预热不会多请求。
-  - 记录在 `audit-reject/`，进度卡片会显示“受控兜底”。设为 `auditEnabled: false` 时跳过以上全部检查，也不多请求。
-  - 摘要为空、结构不完整、混入工具调用、没有变小、近期原话没有逐字保留，或归档失败时，仍然不会提交。
-  - 旧选项 `auditBlockOnLoss`、`auditProvenanceBlock` 和 `auditExhaustionPolicy` 仍可填写，但不再影响能否提交。
+- **提交校验**。Weave 检查摘要非空、章节结构、近期原话逐字一致、来源通道隔离、压缩后体积和预算。续写分页还会拒绝工具调用语法。归档失败时不提交。
+- **旧版审核选项**。六个 `audit*` 配置键仍可读取，均不控制上述校验。自然语言语义检查已停用，不再因此发出警告、附加引文、请求额外摘要或写入 `audit-reject/`。核对细节时可查阅近期原话或归档原文。
 - **单次聚焦压缩、全量折叠、跳过与状态命令（`/compact <focus>`、`/compact --all`、`/compact -- <focus>`、`/compact skip-once`、`/compact reset-window`、`/compact status`、`/compact help`、`/compact reset`）**：
   - `/compact <focus>`（如 `/compact 保留 API 鉴权细节和报错行号`）可在手动压缩时传入单次聚焦指令（自动去除控制字符并压缩空白，最长 500 字符），在不漏掉用户约束或虚构事实的前提下优先保留指定上下文；内置保留子命令包括 `migrate`、`backups`、`restore [backupId]`、`resume`、`cancel`、`discard`、`reset`、`skip-once`、`reset-window`、`status`、`help`（及 `?`/`-h`/`--help`），其余任意非空文本解析为聚焦指令。如果与内置子命令只差 1 个编辑距离（缺/多/替 1 字母或相邻 2 字母写反），或已知子命令后带了多余文字，插件会提示正确用法并给出可复制的 `/compact -- <原文>`，不再静默开始聚焦压缩。若聚焦内容恰好以保留关键字开头（如 `-- resume notes` 或 `-- status`），可使用 `/compact -- <focus>` 强制按聚焦指令解析。**`/compact --all`**（自 `0.8.1` 起）或 `/compact --all <focus>` 会在该次手动压缩中一次性跳过尾部保留，全量折叠全部可压历史；无参数的 `/compact` 则遵循统一手动留尾规则与断点续传行为。
   - `/compact skip-once` 让你的下一条消息不触发自动压缩，直到这条消息处理完，中间助手多次调用工具也不会打断。再下一条消息恢复正常。普通待续传断点不再拦截，仅事务未提交完需恢复（`RECOVERY_REQUIRED`）或超出硬预算时仍会拦截；`/compact reset-window` 清除当前会话窗口锁并在下次请求重新探测；`/compact status`（与 `/weave-status` 同效）及 `/compact help` / `?` 均为零模型调用；`/compact resume` 统一接管当前会话未完成的压缩或迁移断点。
@@ -259,10 +254,10 @@ Weave 按缓存友好与零额外计费优先的顺序分层缩减上下文：
 | `archiveWarnBytes` | `536870912`（512 MiB） | 本地归档（`sessions/`）占用超过阈值时仅触发卡片温和提醒（`0` 关闭提醒；`0–102400 MiB` 对应字节范围，提供设置页手动无损压缩旧段与确认清理孤儿归档入口） |
 | `maxVisibleAttachmentBytes` | `16777216`（16 MiB） | 可见表面未卸载图片字节高水位阈值（`0` 关闭字节触发；超过阈值时采用高低双水位迟滞策略，单批原生 `image/offload` 卸载较早图片并保留最新 6 张热点图片以维持 KV 缓存稳定，不重置周期会话记忆计数） |
 | `maxVisibleImages` | `24` | 可见表面未卸载图片张数高水位阈值（`0` 关闭张数触发，允许 `1–500`；另设长边 `>2000px` 超过 `20` 张护栏；触线时单批卸载至低水位，且严格不改写 `user/message` 原文） |
-| `auditEnabled` | `true` | 检查摘要有没有漏掉要求、写错数值或开关、写出没有依据的授权。只提醒并附上原句，不拦下压缩。设为 `false` 时全部跳过 |
-| `auditCoverageThreshold` | `0.6` | 启发式要求覆盖率审计通过门槛（`0–1`）；仅控制词面覆盖率判定，语义冲突与授权溯源红线不受此阈值放行 |
+| `auditEnabled` | `true` | 兼容旧配置。开关不影响提交校验 |
+| `auditCoverageThreshold` | `0.6` | 兼容旧配置，仍接受 `0–1`，不再计算词面覆盖率 |
 | `auditBlockOnLoss` | `true` | 仅为兼容旧配置保留，从 `0.9.0` 起不再影响能否提交 |
-| `auditCoverageScope` | `'recent'` | 决定哪些用户原话漏写时会提醒并附上原句（可在设置页热生效）：`'recent'`（默认：`preserveRecentMessages` / `preserveRecentUserTokens` 近期保留窗口，加上本次压缩范围内较新的原始用户消息，至少取 `32` 条 / `4096` token）、`'span-new'`（只看本次范围内新增、不是旧检查点带来的原始 `user/message`）或 `'all'`（全部原话）。超出范围的遗漏只记日志并计入 `softCoverageCount`。`/compact <focus>` 时，普通遗漏不附原句。数值、开关和授权类检查不受此项影响，第 4 节近期原话始终逐字保存 |
+| `auditCoverageScope` | `'recent'` | 兼容旧配置，仍接受 `'recent'`、`'span-new'` 和 `'all'`。近期原话的保留范围由 `preserveRecentMessages` 和 `preserveRecentUserTokens` 控制 |
 | `auditProvenanceBlock` | `true` | 仅为兼容旧配置保留，从 `0.9.0` 起不再影响能否提交 |
 | `auditExhaustionPolicy` | `'fallback'` | 仅为兼容旧配置保留（`'fallback'` 或 `'block'`），从 `0.9.0` 起两个值结果相同 |
 | `extraReferenceSourceKinds` | `[]` | 额外视为非用户参考通道的 `source.kind` 字符串数组（最多 64 项，严禁包含 `'user'` 或 `'compact-checkpoint'`）；内置已自动隔离 `wechat`、`qq`、`wechat-bridge`、`qq-bridge`、`im-bridge` 等桥接通道 |

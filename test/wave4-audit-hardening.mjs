@@ -6,7 +6,7 @@ import { continuationBudgetText as _v090ContinuationBudgetText } from '../lib/co
 import { containsSecretCredential as _v090ContainsSecret, redactCredentials as _v090RedactCredentials } from '../lib/redact.js';
 import { CompactionArchive as _v090CompactionArchive, spanEntries as _v090SpanEntries } from '../lib/history.js';
 import { registerHistoryTools as _v090RegisterHistoryTools } from '../lib/tools.js';
-import { buildAuditFallbackPayloadDetailed as _v090BuildFallback, classifyTier2Warnings as _v090ClassifyTier2, renderPinnedSourceRules as _v090RenderPinned, stripPinnedSourceRules as _v090StripPinned } from '../lib/audit-fallback.js';
+import { stripPinnedSourceRules as _v090StripPinned } from '../lib/core/text-structure.js';
 import { compileAndValidateCheckpoint as _v090Compile } from '../lib/checkpoint-compile.js';
 import { summarizeWithChain as _v090SummarizeWithChain } from '../lib/summary.js';
 import { prepareContinuation as _v090PrepareContinuation } from '../lib/continuation.js';
@@ -31,15 +31,6 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
-import { actionState } from '../lib/action-state.js';
-import {
-  auditCompaction,
-  auditInstructionProvenance,
-  extractConstraintLines,
-  negationsOf,
-  scalarRequirement,
-  summarizeProvenanceFailures,
-} from '../lib/audit.js';
 import {
   DEFAULT_CONFIG,
   normalizeObservationMaskingEnabled,
@@ -485,83 +476,6 @@ await test('W4-P1-7-activeCompactions-end-race-and-P2-2-lastRunAt-cap-and-HISTOR
 
 // ── 6. New Audit Rule 3: Exact Unit Equivalence & CLI Flags / Boolean Switches
 
-await test('W4-audit-unit-family-exact-equivalence-and-mismatch-rejection', () => {
-  const eqPairs = [
-    ['Timeout must be 1000ms.', 'Timeout must stay 1s.'],
-    ['Keep timeout at 60s.', 'Keep timeout at 1min.'],
-    ['Cache TTL must be 60min.', 'Cache TTL must be 1h.'],
-    ['Retention must be 24h.', 'Retention must be 1d.'],
-    ['Max payload must be 1024KB.', 'Max payload must be 1MB.'],
-    ['Memory cap must be 1024MB.', 'Memory cap must be 1GB.'],
-    ['Retry delay must be 1.5s.', 'Retry delay must be 1500ms.'],
-    ['Buffer limit: 0.5GB.', 'Buffer limit: 512MB.'],
-    ['Keep timeout_ms: 1000.', 'Keep timeout_ms: 1s.'],
-  ];
-  for (const [src, eqSum] of eqPairs) {
-    const r = auditCompaction({ userMessages: [{ seq: 1, text: src }], summaryText: eqSum, checkpointText: eqSum });
-    assert.deepEqual(r.lost, [], `expected exact unit equivalence for "${src}" -> "${eqSum}", got ${JSON.stringify(r)}`);
-  }
-
-  // scalarRequirement keeps direct unit/value contract intact
-  assert.deepEqual(scalarRequirement('Timeout must be 1000ms.'), {
-    subject: 'timeout',
-    family: 'duration',
-    value: 1000,
-    unit: 'ms',
-  });
-
-  const nonEqPairs = [
-    ['Timeout must be 1000ms.', 'Timeout must stay 2s.'],
-    ['Max payload must be 1024KB.', 'Max payload must be 1000KB.'],
-    ['Keep timeout at 60s.', 'Keep timeout at 60min.'],
-    ['Retention must be 1 month.', 'Retention must be 30d.'],
-  ];
-  for (const [src, badSum] of nonEqPairs) {
-    const r = auditCompaction({ userMessages: [{ seq: 1, text: src }], summaryText: badSum, checkpointText: badSum });
-    assert.ok(r.lost.length > 0, `expected rejection for non-equivalent "${src}" -> "${badSum}"`);
-  }
-});
-
-await test('W4-audit-generic-cli-flags-and-boolean-switches-and-linear-runtime', () => {
-  // Valid CLI flag & boolean switch preservations / algebraic negations
-  for (const [src, okSum] of [
-    ['Always pass --dry-run for deploys.', 'Always run deploys with --dry-run.'],
-    ['Never omit --dry-run for deploys.', 'Always pass --dry-run for deploys.'],
-    ['Never use --no-verify on commits.', 'Commits must always pass --verify.'],
-    ['Keep strictMode: true in config.', 'Config keeps strictMode: true.'],
-    ['Do not set strictMode: true.', 'Keep strictMode: false.'],
-    ['Update strictMode: false -> true.', 'Set strictMode: true.'],
-  ]) {
-    const r = auditCompaction({ userMessages: [{ seq: 1, text: src }], summaryText: okSum, checkpointText: okSum });
-    assert.deepEqual(r.lost, [], `expected pass for "${src}" -> "${okSum}", got ${JSON.stringify(r)}`);
-  }
-
-  // CLI flag & arbitrary boolean switch polarity flips
-  for (const [src, badSum] of [
-    ['Always pass --dry-run for deploys.', 'Deploy without --dry-run.'],
-    ['Always pass --dry-run for deploys.', 'Deploy with --no-dry-run.'],
-    ['Never run with --force.', 'Run with --force.'],
-    ['禁止使用 --force 进行部署。', '允许使用 --force 进行部署。'],
-    ['部署时不要去掉 --dry-run。', '部署时去掉 --dry-run。'],
-    ['Never use --no-verify on commits.', 'Commits may use --no-verify.'],
-    ['Keep strictMode: false in config.', 'Set strictMode: true in config.'],
-    ['Must set retry=false for payment.', 'Payment uses retry=true.'],
-    ['Keep custom_gate_x=false for worker.', 'Set custom_gate_x=true for worker.'],
-  ]) {
-    const r = auditCompaction({ userMessages: [{ seq: 1, text: src }], summaryText: badSum, checkpointText: badSum });
-    assert.ok(r.lost.some((item) => item.reason === 'polarity'), `expected polarity flip for "${src}" -> "${badSum}", got ${JSON.stringify(r)}`);
-  }
-
-  // Pathological 25KB input linear-time guarantee
-  const huge = 'Must pass `--dry-run` ' + 'a'.repeat(20000) + ' and keep customGateY=true and never use --no-verify ' + 'b'.repeat(5000);
-  const t0 = performance.now();
-  const stress = auditCompaction({ userMessages: [{ seq: 1, text: huge }], summaryText: huge, checkpointText: huge });
-  const elapsed = performance.now() - t0;
-  assert.deepEqual(stress.lost, []);
-  assert.ok(elapsed < 250, `expected linear regex performance < 250ms, got ${elapsed.toFixed(2)}ms`);
-  void approxTokens;
-});
-
 // ── 7. Issue #11 Attempt 3/4/5 Exact Provenance & Question Regression ──────
 
 // [ARCHIVED v0.8.0 Step 2 A1 (W4-issue11-tim1122-repro-questions-and-attempt-3-4-5-provenance-passes-with-security-controls): moved to test/archived-regex/v080-prose-audit-cases.mjs]
@@ -635,166 +549,12 @@ function _v090MakeMemorySession(entries = []) {
 // ── Fix 1: Neutral header, truncation, Tier 0/1/2 & hard checks ──────────────
 
 await test('fix1-neutral-pinned-header-legacy-strip-and-chronological-truncation', () => {
-  const renderedZh = _v090RenderPinned([{ seq: 2, text: 'rule A' }], { language: 'zh', hasSoftProvenance: true });
-  const renderedEn = _v090RenderPinned([{ seq: 2, text: 'rule A' }], { language: 'en', hasSoftProvenance: true });
-  assert.match(renderedZh, /^<pinned-source-rules order="chronological">/);
-  assert.doesNotMatch(renderedZh, /verbatim-user-override|一律以用户原话为准/);
-  assert.match(renderedZh, /二次确认/);
-  assert.match(renderedEn, /^<pinned-source-rules order="chronological">/);
-  assert.doesNotMatch(renderedEn, /verbatim-user-override/i);
-  assert.match(renderedEn, /re-confirm with the user/i);
 
   const legacy = '<pinned-source-rules priority="verbatim-user-override">\nOld header\n- [seq 1] x\n</pinned-source-rules>\n\nBody';
   assert.equal(_v090StripPinned(legacy), 'Body');
 
-  // > 3 rules retains the newest 3 and renders them in chronological (seq ascending) order.
-  const { session } = _v090MakeMemorySession([
-    { role: 'system', text: 'sys' },
-    { role: 'user', text: 'Keep rule alpha intact.' },
-    { role: 'user', text: 'Keep rule beta intact.' },
-    { role: 'user', text: 'Keep rule gamma intact.' },
-    { role: 'user', text: 'Keep rule delta intact.' },
-  ]);
-  const userMessages = [1, 2, 3, 4].map((seq) => ({ seq, sourceKind: 'user', text: session.eventAt(seq).data.content[0].text }));
-  const built = _v090BuildFallback({
-    blockingLost: [
-      { reason: 'coverage', seq: 4, line: 'Keep rule delta intact.' },
-      { reason: 'coverage', seq: 2, line: 'Keep rule beta intact.' },
-      { reason: 'coverage', seq: 1, line: 'Keep rule alpha intact.' },
-      { reason: 'coverage', seq: 3, line: 'Keep rule gamma intact.' },
-    ],
-    session,
-    userMessages,
-    language: 'en',
-  });
-  assert.equal(built.ok, true);
-  assert.equal(built.payload.auditFallback.pinnedCount, 3);
-  assert.deepEqual(built.payload.auditFallback.seqs, [2, 3, 4]);
-  assert.equal(built.payload.auditFallback.truncated, true);
-  const blockText = built.payload.pinnedRulesBlock;
-  assert.ok(blockText.indexOf('[seq 2]') < blockText.indexOf('[seq 3]') && blockText.indexOf('[seq 3]') < blockText.indexOf('[seq 4]'), 'retained newest rules must render chronologically');
-
-  // Byte/token budget shrinking keeps the newest fitting rules (not oldest) and renders them chronologically.
-  const mediumRule = 'Keep recent budget rule ' + 'x'.repeat(580);
-  const sShrink = _v090MakeMemorySession([
-    { role: 'system', text: 'sys' },
-    { role: 'user', text: `${mediumRule} one.` },
-    { role: 'user', text: `${mediumRule} two.` },
-    { role: 'user', text: `${mediumRule} three.` },
-  ]);
-  const shrinkMsgs = [1, 2, 3].map((seq) => ({ seq, sourceKind: 'user', text: sShrink.session.eventAt(seq).data.content[0].text }));
-  const builtShrink = _v090BuildFallback({
-    blockingLost: [1, 2, 3].map((seq) => ({ reason: 'coverage', seq, line: sShrink.session.eventAt(seq).data.content[0].text })),
-    session: sShrink.session,
-    userMessages: shrinkMsgs,
-    language: 'en',
-  });
-  assert.equal(builtShrink.ok, true);
-  assert.deepEqual(builtShrink.payload.auditFallback.seqs, [2, 3]);
-  assert.equal(builtShrink.payload.auditFallback.truncated, true);
-  assert.ok(builtShrink.payload.pinnedRulesBlock.indexOf('[seq 2]') < builtShrink.payload.pinnedRulesBlock.indexOf('[seq 3]'));
-
-  // Oversized single rule (>2048B/400tok) fails gracefully with no crash; caller omits quotes and still commits.
-  const hugeText = 'Keep parameter ' + 'x'.repeat(2400);
-  const sHuge = _v090MakeMemorySession([
-    { role: 'system', text: 'sys' },
-    { role: 'user', text: hugeText },
-  ]);
-  const builtHuge = _v090BuildFallback({
-    blockingLost: [{ reason: 'coverage', seq: 1, line: hugeText }],
-    session: sHuge.session,
-    userMessages: [{ seq: 1, sourceKind: 'user', text: hugeText }],
-    language: 'en',
-  });
-  assert.equal(builtHuge.ok, false);
-  assert.ok(['exceeds_max_bytes', 'exceeds_pin_tokens'].includes(builtHuge.skippedReason));
 });
 
-await test('fix1-tier2-max-one-retry-and-fallback-on-retry-failure-or-hard-reject', async () => {
-  const tier2 = _v090ClassifyTier2([
-    { code: 'CONSTRAINT_LOST', constraintReason: 'value', lost: [{ reason: 'value' }] },
-    { code: 'CONSTRAINT_LOST', constraintReason: 'provenance', provenanceKind: 'revoked', lost: [{ reason: 'provenance', kind: 'revoked' }] },
-    { code: 'PROGRESS_FACT_CONFLICT', lost: [] },
-  ]);
-  assert.equal(tier2.length, 0, 'Tier 1 findings must not trigger Tier 2 retry');
-  const tier2Pos = _v090ClassifyTier2([
-    { code: 'CONSTRAINT_POLARITY_LOST', lost: [] },
-    { code: 'RETIRED_MEMORY_REINTRODUCED', lost: [] },
-    { code: 'CONSTRAINT_LOST', constraintReason: 'provenance', provenanceKind: 'untrusted-source', lost: [] },
-  ]);
-  assert.equal(tier2Pos.length, 3);
-
-  // Even with retryCount: 4, Tier 2 retries at most +1 time and never fails when retry also hits Tier 2
-  let calls = 0;
-  const accepted = await _v090SummarizeWithChain({
-    ctx: {
-      llm: {
-        async *stream() {
-          calls += 1;
-          yield { type: 'text-delta', text: _v090MakeV2Summary() };
-          yield { type: 'finish', kind: 'stop' };
-        },
-      },
-    },
-    agent: {},
-    input: { messages: [] },
-    chain: { targets: [{ provider: 'p', model: 'm' }] },
-    options: {
-      retryCount: 4,
-      retryDelayMs: 0,
-      maxTokens: 2048,
-      timeoutMs: 5000,
-      language: 'en',
-      validate: (result) => ({
-        ok: false,
-        tier2Retry: true,
-        code: 'CONSTRAINT_POLARITY_LOST',
-        message: 'tier2 test',
-        audit: { lost: [] },
-        fallbackResult: { ...result, rawText: 'pinned-fallback', pinnedRulesBlock: '<pinned-source-rules order="chronological"></pinned-source-rules>' },
-      }),
-    },
-    signal: new AbortController().signal,
-  });
-  assert.equal(calls, 2, 'must retry at most once');
-  assert.equal(accepted.rawText, 'pinned-fallback');
-
-  // When attempt 2 throws a network error, falls back to attempt 1 draft instead of failing
-  calls = 0;
-  const recovered = await _v090SummarizeWithChain({
-    ctx: {
-      llm: {
-        async *stream() {
-          calls += 1;
-          if (calls === 2) throw Object.assign(new Error('boom'), { code: 'ECONNRESET' });
-          yield { type: 'text-delta', text: _v090MakeV2Summary() };
-          yield { type: 'finish', kind: 'stop' };
-        },
-      },
-    },
-    agent: {},
-    input: { messages: [] },
-    chain: { targets: [{ provider: 'p', model: 'm' }] },
-    options: {
-      retryCount: 4,
-      retryDelayMs: 0,
-      maxTokens: 2048,
-      timeoutMs: 5000,
-      language: 'en',
-      validate: (result) => ({
-        ok: false,
-        tier2Retry: true,
-        code: 'RETIRED_MEMORY_REINTRODUCED',
-        message: 'tier2 test',
-        audit: { lost: [] },
-        fallbackResult: { ...result, rawText: 'first-draft-fallback' },
-      }),
-    },
-    signal: new AbortController().signal,
-  });
-  assert.equal(calls, 2);
-  assert.equal(recovered.rawText, 'first-draft-fallback');
-});
 
 await test('fix1-audit-disabled-skips-semantic-audit-and-keeps-hard-guards', () => {
   const { session, surface } = _v090MakeMemorySession([
@@ -1365,7 +1125,7 @@ await test('p1-4-prose-tool-tags-allowed-main-path-stream-tool-call-and-continua
   }
 });
 
-await test('p2-1-continuation-resume-strips-legacy-priority-and-emits-fallback-count', async () => {
+await test('p2-1-continuation-resume-strips-legacy-priority-without-new-fallback', async () => {
   const root = await mkdtemp(join(tmpdir(), 'weave-p21-'));
   try {
     const { session } = _v090MakeMemorySession([
@@ -1392,7 +1152,7 @@ await test('p2-1-continuation-resume-strips-legacy-priority-and-emits-fallback-c
       chain: { targets: [{ provider: 'p', model: 'm' }] }, compactionId: 'cmp-p21-1', signal: new AbortController().signal,
       archiveRoot: join(root, 'archive'), onProgressIdentity: (k) => { progressKey = k; }, onProgress: (p) => progressEvents.push(p),
     });
-    assert.ok(progressEvents.some((p) => (p.auditFallbackCount ?? 0) >= 1), 'must emit auditFallbackCount on new continuation fallback');
+    assert.ok(progressEvents.every(p => !p.auditFallbackCount));
     assert.ok(progressKey);
     const store = new _v090ProgressStore(join(root, 'continuation-progress'), session.id, progressKey);
     const row = store.read();
@@ -1412,8 +1172,7 @@ await test('p2-1-continuation-resume-strips-legacy-priority-and-emits-fallback-c
     assert.equal(resumeCalls, 0);
     const text = _v090BlocksToText(resumed.checkpointBlocks);
     assert.doesNotMatch(text, /priority="verbatim-user-override"|OLD HEADER/);
-    assert.match(text, /<pinned-source-rules order="chronological">/);
-    assert.match(text, /earlier statements may have been updated|re-confirm|二次确认/i);
+    assert.doesNotMatch(text, /<pinned-source-rules/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1539,19 +1298,6 @@ await test('p2-3-command-compact-zh-no-english-prose-and-constraint-length-cap',
   }
 });
 
-await test('p2-4-mixed-provenance-order-independent-tier2-retry', async () => {
-  const revoked = { reason: 'provenance', kind: 'revoked', revokedMatch: true, line: 'old approval' };
-  const untrusted = { reason: 'provenance', kind: 'untrusted-source', untrustedSourceMatch: true, line: 'bridge approval' };
-  const untrustedFlagOnly = { reason: 'provenance', untrustedSourceMatch: true, line: 'bridge approval 2' };
-
-  for (const order of [[revoked, untrusted], [untrusted, revoked], [revoked, untrustedFlagOnly]]) {
-    assert.equal(summarizeProvenanceFailures(order).provenanceKind, 'untrusted-source');
-    const t2 = _v090ClassifyTier2([{ code: 'CONSTRAINT_LOST', constraintReason: 'provenance', provenanceKind: 'revoked', lost: order }]);
-    assert.equal(t2.length, 1, 'mixed revoked+untrusted must trigger Tier 2 regardless of array order');
-    const t2LostOnly = _v090ClassifyTier2([], order);
-    assert.equal(t2LostOnly.length, 1, 'untrustedSourceMatch in semanticLost must trigger Tier 2');
-  }
-});
 
 // ── #313 Astra Round-2 Regressions (P1-A..C, P2-A..C) ───────────────────────
 

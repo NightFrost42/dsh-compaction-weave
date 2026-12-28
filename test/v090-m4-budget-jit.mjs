@@ -713,8 +713,8 @@ await test('expansion permits ordinary fold with prior source provenance and rea
       buildMessage('system', 'log'),
       user('Inspect records.', delivery.source),
       user('Do not publish.'),
-      user('Please build cache'),
-      user('Cancel build cache'),
+      user('cache=true'),
+      user('cache=false'),
       assistant('x'.repeat(35000)),
       user('继续。'),
       assistant('已完成扫描，图表尚未验证。\nscanCompleted=true'),
@@ -755,7 +755,7 @@ await test('expansion permits ordinary fold with prior source provenance and rea
       assert.ok(second.compactionId && !hasContinuation(session));
       const next = getMessages(session).find((m) => m.source.compactionId === second.compactionId).source;
       assert.ok(next.childArchiveIds.includes(first.compactionId));
-      for (const reason of ['cancelled', 'cancellation-applied']) {
+      for (const reason of ['superseded']) {
         const decision = old.memoryDecisions.find((item) => item.reason === reason);
         assert.ok(decision, reason);
         assert.deepEqual(next.memoryDecisions.find((item) => item.reason === reason), decision);

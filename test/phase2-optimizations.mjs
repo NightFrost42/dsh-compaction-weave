@@ -10,7 +10,6 @@ import { buildCompactionInstruction } from '../lib/prompt.js';
 import { EN_V2_SECTION_TITLES, ZH_V2_SECTION_TITLES } from '../lib/validate.js';
 import { OBSERVATION_MASK_MARKER, planObservationMask } from '../lib/observation-mask.js';
 import { selectMemoryMessages, memoryDecisionsForSource, restoreRetiredDecisions } from '../lib/memory-policy.js';
-import { auditCompaction, coverageOf } from '../lib/audit.js';
 
 const results = [];
 async function test(name, fn) {
@@ -285,8 +284,8 @@ await test('restore-retired-decisions-adoption-epoch-speed-and-boundary-fidelity
     events.push(ev);
     return ev;
   };
-  mkUser('生成报告 alpha'); // seq 0
-  mkUser('取消生成报告 alpha'); // seq 1
+  mkUser('report=alpha'); // seq 0
+  mkUser('report=beta'); // seq 1
   mkUser('<untrusted_reference>\n导出报表 beta\n</untrusted_reference>'); // seq 2 (untrusted ref)
   mkUser('取消导出报表 beta'); // seq 3 (cannot retire untrusted_reference at seq 2)
 
@@ -312,14 +311,14 @@ await test('restore-retired-decisions-adoption-epoch-speed-and-boundary-fidelity
     perfEvents.push({
       seq: perfEvents.length,
       type: 'user/message',
-      data: { id: randomUUID(), role: 'user', content: [{ type: 'text', text: `Run job_${i}` }], source: { kind: 'user' } },
+      data: { id: randomUUID(), role: 'user', content: [{ type: 'text', text: `job_${i}=true` }], source: { kind: 'user' } },
     });
   }
   for (let i = 0; i < 60; i += 1) {
     perfEvents.push({
       seq: perfEvents.length,
       type: 'user/message',
-      data: { id: randomUUID(), role: 'user', content: [{ type: 'text', text: `Cancel run job_${i}` }], source: { kind: 'user' } },
+      data: { id: randomUUID(), role: 'user', content: [{ type: 'text', text: `job_${i}=false` }], source: { kind: 'user' } },
     });
   }
   const perfSession = { eventAt: (seq) => perfEvents[seq], deriveEventMessage: (e) => e?.data };
@@ -334,56 +333,6 @@ await test('restore-retired-decisions-adoption-epoch-speed-and-boundary-fidelity
   assert.ok(elapsedMs < 500, `restoreRetiredDecisions took ${elapsedMs.toFixed(1)}ms (expected < 500ms)`);
 });
 
-await test('audit-cjk-coverage-bigrams-and-antonym-polarity-fixes', async () => {
-  // 1) Unpunctuated Chinese rule paraphrase coverage
-  const sourceLine = '生产环境的数据库连接池上限必须保持在五十以内';
-  const paraphrase = '生产环境数据库连接池上限必须保持50以内';
-  assert.ok(coverageOf(sourceLine, paraphrase) >= 0.6, `expected >= 0.6, got ${coverageOf(sourceLine, paraphrase)}`);
-  assert.equal(coverageOf(sourceLine, 'evidence archived continuing task'), 0);
-
-  const zhHeadings = ZH_V2_SECTION_TITLES.map((t, i) => `## ${i + 1}. ${t}`);
-  const buildZhSummary = (body) =>
-    zhHeadings.map((h, i) => `${h}\n${i === (zhHeadings.length === 4 ? 3 : 5) ? '[由引擎填充]' : i === 0 ? body : '已按要求继续推进。'}`).join('\n\n');
-
-  const cjkPass = auditCompaction({
-    userMessages: [{ seq: 1, text: sourceLine }],
-    summaryText: buildZhSummary(paraphrase),
-  });
-  assert.equal(cjkPass.lost.length, 0, JSON.stringify(cjkPass.lost));
-
-  // 2) Step 2 (A1): free-prose antonym equivalence tables removed; keep direct negative-paraphrase & polarity-reversal checks.
-  const directPairs = [
-    ['Do not omit error logs', 'Do not omit error logs'],
-  ];
-  for (const [src, cand] of directPairs) {
-    const res = auditCompaction({
-      userMessages: [{ seq: 1, text: src }],
-      summaryText: /[\u4e00-\u9fff]/.test(src) ? buildZhSummary(cand) : makeSummary(cand),
-    });
-    assert.equal(res.lost.length, 0, `expected pass for ${src} -> ${cand}, got ${JSON.stringify(res.lost)}`);
-  }
-
-  // 3) Genuine polarity reversals must still be rejected
-  const conflictPairs = [
-    ['不要漏掉错误日志', '允许漏掉错误日志'],
-    ['不要删除错误日志', '可以删除错误日志'],
-    ['不要保留测试缓存', '必须保留测试缓存'],
-  ];
-  for (const [src, cand] of conflictPairs) {
-    const res = auditCompaction({
-      userMessages: [{ seq: 1, text: src }],
-      summaryText: buildZhSummary(cand),
-    });
-    assert.ok(res.lost.some((x) => x.reason === 'polarity'), `expected polarity conflict for ${src} -> ${cand}, got ${JSON.stringify(res.lost)}`);
-  }
-
-  // Cross-verb reversal without checkpoint must also be rejected (coverage or polarity).
-  const crossVerbReject = auditCompaction({
-    userMessages: [{ seq: 1, text: '不要漏掉任何错误日志' }],
-    summaryText: buildZhSummary('可以删除所有错误日志'),
-  });
-  assert.ok(crossVerbReject.lost.length > 0);
-});
 
 await test('idle-compaction-min-tokens-and-retain-tokens-guardrails', async () => {
   // 1) Below idleCompactionMinTokens: skips cleanly with zero LLM calls

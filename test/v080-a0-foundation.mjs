@@ -4,20 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import {
-  AUDIT_KERNEL_VERSION,
-  CHECKPOINT_TEMPLATE_VERSION,
-  LIFECYCLE_RULES_VERSION,
-  buildValidatedReuseKey,
-  canReuseValidatedCheckpoint,
-  compileAndValidateCheckpoint,
-  computePinnedRulesHash,
-  computeSourceIdentityHash,
-  evaluateCheckpointAuditGate,
-  getCheckpointVersionIdentity,
-  isHardConstraintConflict,
-  splitAuditFindings,
-} from '../lib/checkpoint-compile.js';
+import { AUDIT_KERNEL_VERSION, CHECKPOINT_TEMPLATE_VERSION, LIFECYCLE_RULES_VERSION, buildValidatedReuseKey, canReuseValidatedCheckpoint, compileAndValidateCheckpoint, computePinnedRulesHash, computeSourceIdentityHash, getCheckpointVersionIdentity } from '../lib/checkpoint-compile.js';
 import { resolveConfig } from '../lib/config.js';
 import { prepareContinuation } from '../lib/continuation.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
@@ -548,7 +535,7 @@ await test('group2-span-commit-auditEnabled-false-blocks-hard-redlines-allows-so
       assert.equal(okRes.pinnedRulesBlock, undefined);
       const onRes = await fOn.engine.compactNow(fOn.agent, new AbortController().signal);
       assert.ok(onRes?.compactionId, 'auditEnabled=true attaches chronological anchor for soft coverage gap');
-      assert.match(blocksToText(onRes.summary ?? []), /<pinned-source-rules order="chronological">/);
+      assert.doesNotMatch(blocksToText(onRes.summary ?? []), /<pinned-source-rules/);
     } finally {
       await fOff.cleanup();
       await fOn.cleanup();
@@ -771,10 +758,7 @@ await test('group3-validated-reuse-key-binds-pinnedRules-format-sourceIdentity-a
       memorySelection: { active: preserved, retained: [], decisions: [] },
       policy: f.cfg,
       compactionId: 'cmp-cache-test',
-      buildBlocks: (summary, _txt, pinned) => {
-        const blocks = buildCheckpointBlocks(summary, preserved, 'Preamble');
-        return pinned ? [{ type: 'text', text: pinned }, ...blocks] : blocks;
-      },
+      buildBlocks: summary => buildCheckpointBlocks(summary, preserved, 'Preamble'),
       estimateTokens: (blocks) => approxTokens(blocksToText(blocks)),
       shadowedTokenCount: 5000,
       shadowedCanonicalBytes: 25000,
@@ -786,69 +770,15 @@ await test('group3-validated-reuse-key-binds-pinnedRules-format-sourceIdentity-a
     assert.equal(compiled.ok, true);
     const staleValidated = compiled.validated;
 
-    // Engine-level verify: makeAuditExhaustionFallback binds full reuse key (pinnedRulesHash, format, sourceIdentityHash, localCheckpointBudgetTokens)
-    const fbCfg = resolveConfig({
-      archiveDir: join(f.root, 'archive-fb'),
-      auditExhaustionPolicy: 'fallback',
-      auditEnabled: true,
-      auditBlockOnLoss: true,
-    }).config;
-    const fbSession = createHarnessSession('sess-fb');
-    fbSession.addSystem('System');
-    fbSession.addUser('Never drop audit_metrics backups before signoff.');
-    fbSession.addAssistant('Very detailed execution output '.repeat(120));
-    const fbActive = [{ seq: 1, blocks: [{ type: 'text', text: 'Never drop audit_metrics backups before signoff.' }], text: 'Never drop audit_metrics backups before signoff.' }];
-    const fbSelection = { active: fbActive, retained: [], decisions: [], preserved: [] };
-    const fallbackFn = f.engine._makeAuditExhaustionFallback({
-      session: fbSession.session,
-      policy: fbCfg,
-      compactionId: 'cmp-fb-key',
-      shadowedSeqs: [1, 2],
-      shadowedTokenCount: 5000,
-      shadowedCanonicalBytes: 25000,
-      preserved: [],
-      expectedUserMessages: fbActive,
-      memorySelection: fbSelection,
-      progressSelection: { events: [], facts: [], scope: 'span' },
-      referenceMessages: [],
-      auditSelection: fbSelection,
-      preSummarySurfaceNodes: fbSession.surface.nodes,
-      preSummaryReplaceGen: fbSession.surface.replaceGeneration,
-      buildSpanCheckpoint: (sum, _txt, pinned) => {
-        const blocks = buildCheckpointBlocks(sum, [], 'Preamble');
-        return pinned ? [{ type: 'text', text: pinned }, ...blocks] : blocks;
-      },
-      localCheckpointBudgetTokens: 2000,
+    const same = buildValidatedReuseKey({
+      rawText: compiled.rawText, surfaceNodes: f.surface.nodes, replaceGeneration: f.surface.replaceGeneration,
+      format: compiled.format, sourceIdentityHash: compiled.sourceIdentityHash, localCheckpointBudgetTokens: 2000,
     });
-    const fbOut = fallbackFn({
-      result: { rawText: makeV2Summary({ 1: 'Fallback summary body.' }), summary: [{ type: 'text', text: 'fallback' }], language: 'en' },
-      verdict: {
-        ok: false,
-        code: 'CONSTRAINT_LOST',
-        audit: {
-          lost: [{ seq: 1, reason: 'coverage', line: 'Never drop audit_metrics backups before signoff.' }],
-        },
-      },
-    });
-    assert.ok(fbOut?._validated, 'makeAuditExhaustionFallback must populate _validated reuse descriptor');
-    const fbExpectedSame = buildValidatedReuseKey({
-      rawText: fbOut.rawText,
-      surfaceNodes: fbSession.surface.nodes,
-      replaceGeneration: fbSession.surface.replaceGeneration,
-      pinnedRulesBlock: fbOut.pinnedRulesBlock,
-      format: 'v2',
-      sourceIdentityHash: computeSourceIdentityHash({
-        shadowedSeqs: [1, 2],
-        preserved: [],
-        memorySelection: fbSelection,
-      }),
-      localCheckpointBudgetTokens: 2000,
-    });
-    assert.equal(canReuseValidatedCheckpoint(fbOut._validated, fbExpectedSame), true);
-    assert.equal(canReuseValidatedCheckpoint(fbOut._validated, { ...fbExpectedSame, pinnedRulesHash: computePinnedRulesHash('') }), false);
-    assert.equal(canReuseValidatedCheckpoint(fbOut._validated, { ...fbExpectedSame, format: 'v1' }), false);
-    assert.equal(canReuseValidatedCheckpoint(fbOut._validated, { ...fbExpectedSame, sourceIdentityHash: computeSourceIdentityHash({ shadowedSeqs: [1, 2], preserved: [{ seq: 1, text: 'Keep retry_count=99.' }] }) }), false);
-    assert.equal(canReuseValidatedCheckpoint(fbOut._validated, { ...fbExpectedSame, localCheckpointBudgetTokens: 1500 }), false);
+    assert.equal(canReuseValidatedCheckpoint(staleValidated, same), true);
+    assert.equal(canReuseValidatedCheckpoint(staleValidated, { ...same, pinnedRulesHash: computePinnedRulesHash('legacy') }), false);
+    assert.equal(canReuseValidatedCheckpoint(staleValidated, { ...same, format: 'v2' }), false);
+    assert.equal(canReuseValidatedCheckpoint(staleValidated, { ...same, sourceIdentityHash: computeSourceIdentityHash({ shadowedSeqs: [1, 2], preserved: [{ seq: 1, text: 'Keep retry_count=99.' }] }) }), false);
+    assert.equal(canReuseValidatedCheckpoint(staleValidated, { ...same, localCheckpointBudgetTokens: 1500 }), false);
   } finally {
     await f.cleanup();
   }
@@ -885,41 +815,6 @@ await test('group4-session-memory-three-version-fingerprint-and-hard-conflict-cl
     computeSessionMemoryPolicyFingerprint(policy, { lifecycleRulesVersion: 3 }),
   );
 
-  // Verify hard vs soft conflict classification directly
-  assert.equal(isHardConstraintConflict({ reason: 'polarity' }), true);
-  assert.equal(isHardConstraintConflict({ reason: 'scope' }), true);
-  assert.equal(isHardConstraintConflict({ reason: 'range' }), true);
-  assert.equal(isHardConstraintConflict({ reason: 'relation' }), true);
-  assert.equal(isHardConstraintConflict({ reason: 'exception' }), true);
-  assert.equal(isHardConstraintConflict({ reason: 'value', scalarSubjectMismatch: true }), true);
-  assert.equal(isHardConstraintConflict({ reason: 'value', scalarSubjectMismatch: true, percentUnitOnlyDiff: true }), true);
-  assert.equal(isHardConstraintConflict({ reason: 'condition', heuristicFallbackEligible: true }), false);
-  assert.equal(isHardConstraintConflict({ reason: 'coverage' }), false);
-
-  const split = splitAuditFindings(
-    [
-      { seq: 1, reason: 'coverage' },
-      { seq: 2, reason: 'condition', heuristicFallbackEligible: true },
-      { seq: 3, reason: 'value', scalarSubjectMismatch: true },
-    ],
-    { auditEnabled: false },
-  );
-  assert.equal(split.hardConflicts.length, 1);
-  assert.equal(split.softConflicts.length, 1);
-  assert.equal(split.coverageOther.length, 1);
-
-  const gateOff = evaluateCheckpointAuditGate({
-    auditReport: { lost: [{ seq: 1, reason: 'coverage' }, { seq: 2, reason: 'condition' }], checked: 2 },
-    policy: { auditEnabled: false, auditBlockOnLoss: true },
-  });
-  assert.equal(gateOff.ok, true);
-
-  const gateHardOff = evaluateCheckpointAuditGate({
-    auditReport: { lost: [{ seq: 3, reason: 'value', scalarSubjectMismatch: true }], checked: 1 },
-    policy: { auditEnabled: false, auditBlockOnLoss: false },
-  });
-  assert.equal(gateHardOff.ok, true);
-  assert.deepEqual(gateHardOff.semanticWarnings, []);
 });
 
 // ── Group 5: finishAutoBatch soft-target non-fatal guard (< messageBudgetTokens) ──

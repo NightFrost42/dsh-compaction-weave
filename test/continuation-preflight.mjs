@@ -57,7 +57,7 @@ for(const continuation of [true,false])await test('incremental-'+(continuation?'
  try{await f.engine._compactRegionCore(start,end,f.agent,new AbortController().signal,{manual:true,policy:f.engine.config,continuation});}catch(e){error=e;}
  assert.deepEqual(f.surface.nodes.slice(0,prefix.length),prefix);assert.deepEqual(prefix.map(seq=>JSON.stringify(f.session.deriveEventMessage(f.events[seq]))),frozen);
  if(error){assert.equal(f.surface.replaceGeneration,before);assert.ok(f.surface.nodes.includes(start));}
- else{const txt=JSON.stringify(f.request());assert.match(txt,/pinned-source-rules order=\\"chronological\\"/);assert.match(txt,/earlier statements may have been updated|前面的内容可能已被后来的话|re-confirm|二次确认/i);assert.ok(txt.includes('不要写库'));}
+ else{const txt=JSON.stringify(f.request());assert.doesNotMatch(txt,/pinned-source-rules/);assert.ok(txt.includes('不要写库'));}
  assert.ok(f.calls.some(c=>JSON.stringify(c.messages).includes('Other active requirements already visible outside this span')));
 });
 await test('bug08-usable-note-floor-under-heavy-constraints-and-cordis-patch-hint',()=>{

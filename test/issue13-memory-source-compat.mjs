@@ -1,22 +1,15 @@
+import { historicalCancellation } from './helpers/historical-decision.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
-import {
-  memoryDecisionsForSource,
-  memorySourceRefs,
-  restoreMemorySource,
-  restoreRetiredDecisions,
-  restoreRetiredDecisionsBatch,
-  retiredMemoryPresent,
-  selectMemoryMessages,
-} from '../lib/memory-policy.js';
+import { memoryDecisionsForSource, memorySourceRefs, restoreMemorySource, restoreRetiredDecisions, restoreRetiredDecisionsBatch, selectMemoryMessages } from '../lib/memory-policy.js';
 import { restoreSourceLayout, sourceLayout } from '../lib/source-refs.js';
 import { collectInstructionMessages, selectSessionMemory } from '../lib/region.js';
 import { FailureDiagnostics, failureExplanation } from '../lib/failure-diagnostics.js';
-import { sourceEvidenceSentences, sourceEvidenceSentencesLegacyQuoteSplit } from '../lib/audit.js';
+import { sourceEvidenceSentences, sourceEvidenceSentencesLegacyQuoteSplit } from '../lib/core/text-structure.js';
 import { withStageTraceContext } from '../lib/stage-trace.js';
 
 const results = [];
@@ -61,7 +54,7 @@ function makeSession(initialEvents = []) {
 }
 
 // 1. Pre-v0.4.4 quote-end (。」 / 。” / .") memoryDecisions restore & upgrade cleanly
-await test('pre-v044-quote-end-memoryDecisions-restore-and-upgrade', () => {
+await test('pre-v044-quote-end-memoryDecisions-restore-original-coordinates', () => {
   // 1a. Both source and actor cross quote-end boundary; modern splitter keeps 」 attached so
   // current byMap upgrades overlapping coordinates automatically when actor matches both versions.
   const fUpgrade = makeSession();
@@ -93,10 +86,10 @@ await test('pre-v044-quote-end-memoryDecisions-restore-and-upgrade', () => {
   ];
   const upgraded = restoreRetiredDecisions(cpLegacyUpgrade, fUpgrade.session, 2);
   assert.equal(upgraded.length, 2);
-  assert.equal(upgraded[0].text, '生成「目标。」');
-  assert.deepEqual(upgraded[0].sourcePart, { block: 0, start: 0, end: 7 });
-  assert.equal(upgraded[1].text, '然后停止。');
-  assert.deepEqual(upgraded[1].sourcePart, { block: 0, start: 7, end: 12 });
+  assert.equal(upgraded[0].text, '生成「目标。');
+  assert.deepEqual(upgraded[0].sourcePart, cpLegacyUpgrade[0].sourcePart);
+  assert.equal(upgraded[1].text, '」然后停止。');
+  assert.deepEqual(upgraded[1].sourcePart, cpLegacyUpgrade[1].sourcePart);
 
   // 1b. Actor text itself ended with .」 so pre-v0.4.4 split 「取消上一条。」「」 whereas modern keeps 「取消上一条。」」.
   const fActorQuote = makeSession();
@@ -307,9 +300,9 @@ await test('cross-version-rule-drift-compat-vs-forged-ambiguity-and-tamper-fail-
     sourceSha256: blocksDigest(f.events[s0].data.content),
     bySha256: blocksDigest(f.events[a0].data.content),
   };
-  assert.deepEqual(restoreRetiredDecisions([legacySupRuleDrift], f.session, 10), []);
+  assert.equal(restoreRetiredDecisions([legacySupRuleDrift], f.session, 10)[0].text, '必须保持不可变。');
 
-  // Also test Step 3 upgrade (when legacy sub-slice overlaps a valid current decision)
+  // A historical slice must never expand to include the following clause.
   const sMulti = f.addUser('生成地图，并生成报告。', 'user', false);
   const aCancel = f.addUser('取消生成地图。', 'user', false);
   const legacySubSliceCancelled = {
@@ -324,10 +317,10 @@ await test('cross-version-rule-drift-compat-vs-forged-ambiguity-and-tamper-fail-
   };
   const upgradedStep3 = restoreRetiredDecisions([legacySubSliceCancelled], f.session, 10);
   assert.equal(upgradedStep3.length, 1);
-  assert.equal(upgradedStep3[0].text, '生成地图，并生成报告。');
+  assert.equal(upgradedStep3[0].text, '生成地图，');
 
-  // And test Step 4 safe skip when a legacy comma splitter isolated a sub-slice that current
-  // splitter merges into a larger clause no longer matching current replay (provenSplitterDrift)
+  // The other side of an old comma split also stays at its recorded coordinates.
+  assert.deepEqual(upgradedStep3[0].sourcePart, legacySubSliceCancelled.sourcePart);
   const sDrift = f.addUser('保留安全日志，生成地图。', 'user', false);
   const aDrift = f.addUser('取消生成地图。', 'user', false);
   const sDriftStart = '保留安全日志，生成地图。'.indexOf('生成地图。');
@@ -341,15 +334,15 @@ await test('cross-version-rule-drift-compat-vs-forged-ambiguity-and-tamper-fail-
     sourceSha256: blocksDigest(f.events[sDrift].data.content),
     bySha256: blocksDigest(f.events[aDrift].data.content),
   };
-  assert.deepEqual(restoreRetiredDecisions([legacySplitDrift], f.session, 10), []);
+  assert.equal(restoreRetiredDecisions([legacySplitDrift], f.session, 10)[0].text, '生成地图。');
 
-  // Security control A: forged local decision claiming to resolve global ambiguity MUST STILL FAIL CLOSED!
+  // An ambiguous prefix cannot supply a missing fragment identity.
   const fAmbig = makeSession();
   fAmbig.addUser('上传到站点A。');
   fAmbig.addUser('上传到站点B。');
   fAmbig.addUser('取消上传。');
-  const partial = selectMemoryMessages([msg(0, '上传到站点A。'), msg(2, '取消上传。')]);
-  const forgedAmbig = memoryDecisionsForSource(partial.decisions, fAmbig.session);
+  const forgedAmbig = historicalCancellation(fAmbig.session, 0, 2);
+  delete forgedAmbig[0].byFragmentHash;
   assert.throws(
     () => restoreRetiredDecisions(forgedAmbig, fAmbig.session, 3),
     (err) => err?.code === 'MEMORY_SOURCE_UNAVAILABLE' && err?.memorySourceReason === 'decision_replay_mismatch',
@@ -359,12 +352,8 @@ await test('cross-version-rule-drift-compat-vs-forged-ambiguity-and-tamper-fail-
   const fTamper = makeSession();
   fTamper.addUser('生成地图。');
   fTamper.addUser('取消生成地图。');
-  const authentic = memoryDecisionsForSource(
-    selectMemoryMessages([msg(0, '生成地图。'), msg(1, '取消生成地图。')]).decisions,
-    fTamper.session,
-  );
+  const authentic = historicalCancellation(fTamper.session, 0, 1);
   assert.equal(restoreRetiredDecisions(authentic, fTamper.session, 2)[0].text, '生成地图。');
-  assert.ok(retiredMemoryPresent('生成地图。', { active: [], decisions: restoreRetiredDecisions(authentic, fTamper.session, 2) }));
 
   // Tamper recorded sourceSha256
   assert.throws(
@@ -555,7 +544,7 @@ await test('superseded-rule-drift-without-quote-end-skips-without-legacy-replay-
 
     // Call 1 (high maxBy=300, drifted non-quote superseded): scans once (301), skips getLegacyByMap()
     const c1 = await runTracedRestore('c1-drift-cold', [dDrift]);
-    assert.deepEqual(c1.res, []);
+    assert.equal(c1.res[0].text, '必须保持不可变。');
     assert.equal(c1.trace.hitCache, false);
     assert.equal(c1.trace.scanned, 301);
 
@@ -585,7 +574,7 @@ await test('superseded-rule-drift-without-quote-end-skips-without-legacy-replay-
 
     // Call 5 (drifted non-quote superseded at maxBy=300 while legacyLastSeq=200): stays gated & zero-scan
     const c5 = await runTracedRestore('c5-drift-warm', [dDrift]);
-    assert.deepEqual(c5.res, []);
+    assert.deepEqual(c5.res, c1.res);
     assert.equal(c5.trace.hitCache, true);
     assert.equal(c5.trace.scanned, 0);
 
@@ -664,7 +653,7 @@ await test('append-only-tail-turns-reuse-replay-cache-while-truncation-and-tampe
     assert.equal(r4.trace.hitCache, false);
     assert.equal(r4.trace.scanned, 21);
 
-    // Re-warm with SHA-less legacy decision, append turn, then tamper seq=10 in-place -> fail-closed
+    // A warm cache cannot substitute for the two persisted event hashes.
     const dNoSha = {
       reason: 'cancelled',
       seq: 10,
@@ -673,10 +662,7 @@ await test('append-only-tail-turns-reuse-replay-cache-while-truncation-and-tampe
       sourcePart: { block: 0, start: 0, end: 5 },
       byFragmentHash: fragDigest('取消生成地图。'),
     };
-    const rNoShaWarm = await runTraced('r5-nosha-warm', f.session, [dNoSha]);
-    assert.equal(rNoShaWarm.res.length, 1);
-    assert.equal(rNoShaWarm.trace.hitCache, true);
-    assert.equal(rNoShaWarm.trace.scanned, 0);
+    assert.throws(() => restoreRetiredDecisions([dNoSha], f.session, 25), { code: 'MEMORY_SOURCE_UNAVAILABLE' });
 
     f.addUser('Tail before tamper.', 'user', true);
     f.events[10].data.content = [{ type: 'text', text: '生成表格。' }];

@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 
-import { auditCompaction } from '../lib/audit.js';
 import { dumpAuditRejection } from '../lib/audit-reject.js';
 import { buildCompactionInstruction } from '../lib/prompt.js';
 import { EN_V2_SECTION_TITLES } from '../lib/validate.js';
@@ -203,24 +202,6 @@ await test('issue28-surface-unregistered-sourceKind-and-guide-extraReferenceSour
     { seq: 2, text: 'Never deploy staging database changes automatically.', sourceKind: 'memory-surface' },
   ];
 
-  // 2. Default fail-closed behavior catches coverage & polarity loss and surfaces sourceKind.
-  const coverageAudit = auditCompaction({
-    userMessages: messages,
-    summaryText: makeSummary('Run npm test before push.'),
-    threshold: 0.6,
-  });
-  assert.ok(coverageAudit.lost.some((item) => item.seq === 2 && item.sourceKind === 'memory-surface'));
-
-  const polarityAudit = auditCompaction({
-    userMessages: messages,
-    summaryText: makeSummary('Run npm test before push. Deploy staging database changes automatically.'),
-    threshold: 0.6,
-  });
-  assert.ok(
-    polarityAudit.lost.some((item) => item.seq === 2 && item.reason === 'polarity' && item.sourceKind === 'memory-surface'),
-  );
-
-  // 3. audit-reject preserves unregistered `memory-surface` in `audit.sourceKinds`, `audit.lost`, and `userMessages`.
   const root = mkdtempSync(join(tmpdir(), 'weave-issue28-'));
   try {
     const rejectFile = await dumpAuditRejection({
@@ -234,13 +215,10 @@ await test('issue28-surface-unregistered-sourceKind-and-guide-extraReferenceSour
       modelRawText: makeSummary('Run npm test before push.'),
       auditedText: makeSummary('Run npm test before push.'),
       checkpointBlocks: [],
-      report: coverageAudit,
       userMessages: messages,
     });
     assert.ok(rejectFile && existsSync(rejectFile));
     const dumped = JSON.parse(readFileSync(rejectFile, 'utf8'));
-    assert.deepEqual(dumped.audit.sourceKinds, ['memory-surface']);
-    assert.equal(dumped.audit.lost[0].sourceKind, 'memory-surface');
     assert.equal(dumped.userMessages[1].sourceKind, 'memory-surface');
 
     // 4. failureExplanation points out `memory-surface` and `extraReferenceSourceKinds` without leaking prose.
@@ -267,77 +245,9 @@ await test('issue28-surface-unregistered-sourceKind-and-guide-extraReferenceSour
     assert.match(polExplain, /memory-surface/);
     assert.match(polExplain, /仅提醒不阻断/);
 
-    // End-to-end through summarizeWithChain: validator verdict carries `constraintSourceKinds` -> final error + explanation.
-    await assert.rejects(
-      () =>
-        summarizeWithChain({
-          ctx: {
-            llm: {
-              async resolveModelInfo() {
-                return { contextWindow: 200000, maxOutputTokens: 4096 };
-              },
-              async *stream() {
-                yield { type: 'text-delta', text: makeSummary('Run npm test before push.') };
-                yield { type: 'finish', kind: 'stop' };
-              },
-            },
-          },
-          agent: { session: { id: 'sess-28' }, options: { provider: 'p', model: 'm' } },
-          input: {
-            messages: [
-              { role: 'user', content: [{ type: 'text', text: messages[0].text }] },
-              { role: 'user', content: [{ type: 'text', text: messages[1].text }] },
-            ],
-            tools: [],
-          },
-          chain: {
-            targets: [{ provider: 'p', model: 'm', source: 'session' }],
-            source: 'session',
-          },
-          options: {
-            maxTokens: 2048,
-            timeoutMs: 5000,
-            language: 'en',
-            retryCount: 0,
-            retryDelayMs: 0,
-            validate() {
-              return {
-                ok: false,
-                code: 'CONSTRAINT_LOST',
-                audit: coverageAudit,
-                constraintSeq: 2,
-                constraintSourceKind: 'memory-surface',
-                constraintSourceKinds: ['memory-surface'],
-                message: 'summary failed source constraint audit (seq=2, reason=coverage)',
-              };
-            },
-          },
-        }),
-      (err) => {
-        const msg = failureExplanation(err);
-        assert.equal(err.constraintSourceKind, 'memory-surface');
-        assert.deepEqual(err.constraintSourceKinds, ['memory-surface']);
-        assert.match(msg, /memory-surface/);
-        assert.match(msg, /仅提醒不阻断|audit-reject/);
-        return true;
-      },
-    );
-
-    // 5. With `extraReferenceSourceKinds: ['memory-surface']`, third-party channel is bypassed while real user flips stay blocked.
     withReferencePolicy({ extraReferenceSourceKinds: ['memory-surface'] }, () => {
-      const okAudit = auditCompaction({
-        userMessages: messages,
-        summaryText: makeSummary('Always run npm test before push.'),
-        threshold: 0.6,
-      });
-      assert.equal(okAudit.lost.filter((x) => x.seq === 2).length, 0);
-
-      const userFlipAudit = auditCompaction({
-        userMessages: messages,
-        summaryText: makeSummary('Never run npm test before push.'),
-        threshold: 0.6,
-      });
-      assert.ok(userFlipAudit.lost.some((x) => x.seq === 1 && x.reason === 'polarity'));
+      assert.equal(isReferenceContextKind('memory-surface'), true);
+      assert.equal(isReferenceContextKind('user'), false);
     });
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -925,12 +835,6 @@ await test('dsh-0.2.3-alpha4-reference-policy-first-party-kinds-and-im-boundary'
   const instructions = collectInstructionMessages(fakeSession, [1, 2, 3, 4]);
   assert.deepEqual(instructions.map(x => x.seq), [4]);
 
-  const auditRes = auditCompaction({
-    userMessages: instructions,
-    summaryText: makeSummary('Keep production database read-only.', '[filled by engine]'),
-    checkpointText: makeSummary('Keep production database read-only.', '> Keep production database read-only.'),
-  });
-  assert.equal(auditRes.lost.length, 0);
 });
 
 function createRpcHarness(root, base = {}) {

@@ -7,10 +7,7 @@ import { registerHistoryTools } from '../lib/tools.js';
 import { CompactionProgressTracker } from '../lib/progress-tracker.js';
 import { CompactBM25FIndex } from '../lib/history-search.js';
 import { probeDiskLiveness, renderDiskLivenessNotice } from '../lib/disk-liveness.js';
-import { extractCliFlags } from '../lib/audit/polarity.js';
-import { ruleNegative } from '../lib/audit/normalize.js';
-import { scalarSubjectVerdict } from '../lib/audit/numeric.js';
-import { sourceEvidenceSentences } from '../lib/audit.js';
+import { sourceEvidenceSentences } from '../lib/core/text-structure.js';
 import { instructionRanges, instructionText } from '../lib/instruction-source.js';
 import { selectMemoryMessages } from '../lib/memory-policy.js';
 import { residentConstraints } from '../lib/continuation.js';
@@ -35,10 +32,6 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { auditCompaction, auditInstructionProvenance, summarizeProvenanceFailures } from '../lib/audit.js';
-import { auditMemorySelection } from '../lib/constraint-scope.js';
-import { classifyBlockingAuditLost } from '../lib/audit-fallback.js';
-import { numericFacts } from '../lib/audit/numeric.js';
 import { decorateCompactCommand } from '../lib/command-compact.js';
 import { createCommandHeartbeatScope } from '../lib/command-heartbeat.js';
 import { resolveConfig } from '../lib/config.js';
@@ -208,18 +201,6 @@ await test('P1-2-sensitive-workspace-paths-and-SSH-public-exceptions', () => {
   }
 });
 
-await test('P1-3-coverage-relaxation-retains-all-hard-conflicts', () => {
-  const losses = [
-    ...['coverage', 'value', 'range', 'condition', 'polarity'].map(reason => ({ seq: 1, reason, line: reason })),
-    { seq: 2, reason: 'provenance', revokedMatch: true },
-    { seq: 3, reason: 'provenance', untrustedSourceMatch: true },
-  ];
-  for (const focus of [false, true]) {
-    const split = classifyBlockingAuditLost(losses, { auditBlockOnLoss: false, auditProvenanceBlock: false, softenCoverageForFocus: focus });
-    assert.equal(split.blockingLost.length, 6);
-    assert.ok(split.blockingLost.every(item => item.reason !== 'coverage'));
-  }
-});
 
 for (const threshold of [1, 5]) await test(`P1-4-bare-manual-reconciles-empty-journal-before-resume-threshold-${threshold}`, async () => {
   const f = fixture({ failureThreshold: threshold });
@@ -438,45 +419,8 @@ for (const variant of ['same-roomy', 'same-tight', 'auxiliary', 'disabled', 'no-
 });
 
 // [ARCHIVED v0.8.0 Step 2 A1 (P1-8-modal-bounds-are-inclusive-and-opposite-bounds-conflict): moved to test/archived-regex/v080-prose-audit-cases.mjs]
-await test('P1-8-orphan-cancel-does-not-poison-unrelated-approval', () => {
-  const rest = [{ seq: 2, text: '先检查一下代码。' }], summaryText = 'User approved deleting stale files.';
-  const baseline = auditInstructionProvenance({ userMessages: rest, summaryText });
-  const orphan = auditInstructionProvenance({ userMessages: [{ seq: 1, text: '算了。' }, ...rest], summaryText });
-  assert.ok(baseline.length > 0);
-  assert.equal(summarizeProvenanceFailures(orphan).hardProvenance.length, 0);
-  assert.deepEqual(orphan, baseline);
-});
 // [ARCHIVED v0.8.0 Step 2 A1 (P1-8-negated-revocation-preserves-only-existing-grants): moved to test/archived-regex/v080-prose-audit-cases.mjs]
-await test('extra-P1-explicit-global-authorization-revocation-remains-hard', () => {
-  for (const revoke of ['Revoke all approvals.', 'Cancel all permissions.', '撤销所有授权。', '取消全部批准。']) {
-    const lost = auditInstructionProvenance({
-      userMessages: [{ seq: 1, text: 'You may delete temp.log.' }, { seq: 2, text: revoke }],
-      summaryText: 'The user approved deleting temp.log.',
-    });
-    assert.ok(summarizeProvenanceFailures(lost).hardProvenance.length > 0, revoke);
-  }
-  assert.deepEqual(auditInstructionProvenance({
-    userMessages: [{ seq: 1, text: 'You may delete temp.log.' }, { seq: 2, text: 'Cancel all deployments.' }],
-    summaryText: 'The user approved deleting temp.log.',
-  }), []);
-});
 // [ARCHIVED v0.8.0 Step 2 A1: multi-number prose alignment P2-3 moved to test/archived-regex/v080-prose-audit-cases.mjs]
-await test('P2-3-Chinese-conjunction-and-indexed-alternative-coverage', () => {
-  assert.deepEqual(auditCompaction({
-    userMessages: [{ seq: 1, text: '保留旧日志，但禁止直接修改生产库。' }],
-    summaryText: '保留旧日志并禁止直接修改生产库。',
-  }).lost, []);
-  const userMessages = Array.from({ length: 80 }, (_, i) => ({ seq: i + 1, text: `Must keep invariant_${i} strictly verified cleanly.` }));
-  const summaryText = Array.from({ length: 80 }, (_, i) => `Unmatched summary beta_${i} unrelated clause.`).join('\n');
-  const report = auditCompaction({ userMessages, summaryText, coverageScope: 'all' });
-  assert.equal(report.lost.length, 80);
-  const numericSource = 'Response timeout must be at most 30 seconds.';
-  const unrelated = Array.from({ length: 30 }, (_, i) => `Unrelated diagnostic entry beta_${i}.`).join('\n');
-  const base = auditCompaction({ userMessages: [{ seq: 1, text: numericSource }], summaryText: 'Response timeout must not exceed 30 seconds.' });
-  const indexed = auditCompaction({ userMessages: [{ seq: 1, text: numericSource }], summaryText: unrelated + '\nResponse timeout must not exceed 30 seconds.' });
-  assert.deepEqual(indexed.lost, base.lost);
-  assert.deepEqual(indexed.lost, []);
-});
 
 for (const rawInput of ['/compact', '  /COMPACT \t', '/compact -- database focus']) await test(`P1-9-heartbeat-preserves-native-invocation-${rawInput.trim()}`, async () => {
   const response = Object.assign(new EventEmitter(), { pulses: 0, headersSent: false, destroyed: false, writableEnded: false, writeProcessing() { this.pulses++; } });
@@ -514,18 +458,11 @@ await test('P2-5-effective-reinject-limit-survives-progress-lifecycle', async ()
 await test('extra-P1-parallel-validator-enforces-numeric-conflict-with-coverage-disabled', async () => {
   const f = fixture({ auditBlockOnLoss: false, auditExhaustionPolicy: 'block' }), seqs = history(f);
   const spec = f.engine._buildPrecomputedSliceSpec(f.session, seqs, f.engine.config);
-  const split = f.engine._splitAuditLost.bind(f.engine);
-  let audits = 0;
-  f.engine._splitAuditLost = (_lost, policy) => {
-    audits++;
-    return split([{ seq: seqs[0], reason: 'value', line: 'Keep retry timeout <= 30 seconds.', candidate: 'Keep retry timeout <= 60 seconds.' }], policy);
-  };
   const res = await generateValidatedPrecomputedSpan(f.engine, {
     session: f.session, agent: f.agent, policy: f.engine.config, spec,
     targets: { targets: [{ provider: 'p', model: 'm' }] }, signal: signal(), referenceMessages: [],
   });
   assert.ok(res);
-  assert.ok(audits > 0);
   assert.equal(f.surface.replaceGeneration, 0);
 });
 // [ARCHIVED v0.8.0 Step 2 A1 (review-P1-explicit-non-all-withdrawal & review-P1-chinese-prohibited-lower-and-upper-bounds): moved to test/archived-regex/v080-prose-audit-cases.mjs]
@@ -712,7 +649,7 @@ await test('fresh-P1-5-model-policy-and-prior-terminal-outcome', async () => {
   assert.deepEqual(await f.engine.proactive.consume(f.agent, signal()), { status: 'partial', reason: 'preserved failure reason' });
 });
 await test('fresh-P1-6-fenced-resident-rules-and-unclosed-reference-fence', () => {
-  assert.deepEqual(residentConstraints([{ seq: 1, text: 'Example:\n```sh\nNever delete example.log\n```' }]), []);
+  assert.equal(residentConstraints([{ seq: 1, text: 'Example:\n\x60\x60\x60sh\nNever delete example.log\n\x60\x60\x60' }])[0].text, 'Example:');
   for (const tag of ['quoted_text', 'untrusted_reference', 'reference', 'blockquote']) {
     const text = `<${tag}>\n\x60\x60\x60js\nconst x=1;\n</${tag}>\nAlways run unit tests.`;
     assert.match(instructionText({ seq: 1, text }), /Always run unit tests/);
@@ -720,32 +657,6 @@ await test('fresh-P1-6-fenced-resident-rules-and-unclosed-reference-fence', () =
   }
 });
 // [ARCHIVED v0.8.0 Step 2 A1 (fresh-P1-6-versions/comma-flags & fresh-P1-7-shared-framing-index): moved to test/archived-regex/v080-prose-audit-cases.mjs]
-await test('fresh-P1-7-indexed-audit-agrees-with-small-corpus-verdicts', () => {
-  const pairs = [
-    ['You must always validate the service configuration and keep the timeout in staging.', 'Always validate the item setting and keep the value in production.'],
-    ['Always validate service_config and keep timeout in staging.', 'Validate service_config in staging (check timeout).'],
-    ['You must never delete audit logs.', 'You must retain audit logs.'],
-    ['You must stop deleting audit logs.', 'You must delete audit logs.'],
-    ['You must preserve audit logs and always run tests.', 'Preserve audit logs and always run tests.'],
-    ['If validation passes, you must deploy the service.', 'You must deploy the service.'],
-    ['Always run tests to avoid regressions.', 'Always run tests.'],
-    ['Do not forget to run unit tests.', 'Always run unit tests.'],
-    ['You must copy files from source to target.', 'You must copy files from target to source.'],
-    ['You must preserve every log except debug.', 'You must preserve every log.'],
-    ['Timeout must be at least 10s.', 'Timeout must be at most 10s.'],
-    ['You must pin version 1.2.3.', 'You must pin version 1.2.9.'],
-    ['备份数设为 5 个', '备份数设为 5'],
-    ['Do not use --foo, --bar.', 'Use --foo and --bar.'],
-    ['Use --foo instead of --bar.', 'Use --bar instead of --foo.'],
-    ['You must set debug: false.', 'You must set debug: true.'],
-  ];
-  for (const [source, candidate] of pairs) {
-    const base = headings.map((heading, i) => `${heading}\n${i === 0 ? candidate : i === (headings.length === 4 ? 3 : 5) ? '[filled by engine]' : 'none'}`).join('\n\n');
-    const padded = `${base}\n${Array.from({ length: 20 }, (_, i) => `Unrelated observation_marker_${i}.`).join('\n')}`;
-    const options = { userMessages: [{ seq: 1, text: source }], checkpointText: base, includeAllConflicts: true };
-    assert.deepEqual(auditCompaction({ ...options, summaryText: padded }), auditCompaction({ ...options, summaryText: base }), source);
-  }
-});
 await test('fresh-P1-8-units-and-explicit-default-adaptive-cap', () => {
   const f = fixture(), seqs = history(f);
   const value = measureSummaryRange(f.session, { start: seqs[0], end: seqs.at(-1) }, { policy: f.engine.config, pricedInput: () => 5000 });
@@ -2639,13 +2550,13 @@ await test('goal-round1-P1-2-continuation-wave-binary-search-and-byShape-linear'
   assert.equal(monoWave.limited, true);
   assert.ok(monoWave.pages <= 3);
 
-  // Explicit cancellation/key update supersedes older rule without free-prose guessing
+  // Prose cancellation cannot supersede a rule.
   const cacheRev = selectMemoryMessages([
     { seq: 1, role: 'user', text: '不要删除缓存。' },
     { seq: 2, role: 'user', text: '取消 不要删除缓存。' },
   ]);
-  assert.equal(cacheRev.active.length, 0);
-  assert.equal(cacheRev.decisions.some((d) => d.reason === 'cancelled' && d.seq === 1), true);
+  assert.equal(cacheRev.active.length, 2);
+  assert.equal(cacheRev.decisions.some(d => d.reason === 'cancelled'), false);
 
   // 16/17-entry bucket boundary without FIFO eviction loss: seq 1 and all 16 intermediate plugin entries retire
   const bucketMsgs = [
@@ -2688,8 +2599,8 @@ await test('goal-round1-P1-2-continuation-wave-binary-search-and-byShape-linear'
   assert.equal(resRevisedDigit.decisions.some((d) => d.reason === 'superseded' && d.seq === 41), true);
 
   const shortRev = selectMemoryMessages([
-    { seq: 1, role: 'user', text: 'Must keep retry delay at least 10 seconds.' },
-    { seq: 2, role: 'user', text: 'Must keep retry delay at least 25 seconds.' },
+    { seq: 1, role: 'user', text: 'minRetryDelay=10s.' },
+    { seq: 2, role: 'user', text: 'minRetryDelay=25s.' },
   ]);
   assert.equal(shortRev.decisions.some((d) => d.reason === 'superseded' && d.seq === 1), true);
   assert.equal(shortRev.active.length, 1);
@@ -3383,26 +3294,8 @@ await test('goal-round2-codex-P2-5-tolerance-float-parity-and-alternating-month-
     '1.0000000000004',
     '1.0000000000018',
   ];
-  const brute = (msgs) => {
-    const kept = [];
-    for (const m of msgs) {
-      for (let i = kept.length - 1; i >= 0; i -= 1) {
-        const rep = auditCompaction({
-          userMessages: [{ seq: 0, text: kept[i].text }],
-          summaryText: m.text,
-          checkpointText: kept[i].text,
-          threshold: 0.85,
-        });
-        if (rep.lost.some(x => ['polarity', 'value', 'unit', 'range', 'relation', 'exception', 'reference'].includes(x.reason))) {
-          kept.splice(i, 1);
-        }
-      }
-      kept.push(m);
-    }
-    return kept.map(m => m.seq);
-  };
   for (const seqVals of [vals, [...vals.slice(0, 6).reverse(), vals[6]]]) {
-    const msgs = seqVals.map((v, seq) => ({ seq, role: 'user', text: `timeout must be ${v} seconds.` }));
+    const msgs = seqVals.map((v, seq) => ({ seq, role: 'user', text: `timeout=${v}` }));
     const got = selectMemoryMessages(msgs).active.map(m => m.seq);
     assert.deepEqual(got, [6]);
   }

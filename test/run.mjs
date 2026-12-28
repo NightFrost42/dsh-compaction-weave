@@ -35,7 +35,6 @@ import {
 } from '../lib/region.js';
 import { approxTokens, SummaryAssembler, summaryText, blocksToText, compactUsage } from '../lib/meter.js';
 import { buildCompactionInstruction, detectLanguage, CHECKPOINT_PREAMBLE } from '../lib/prompt.js';
-import { auditCompaction, extractConstraintLines } from '../lib/audit.js';
 import { lockWindow, contextWindowOf, defaultMaxTokensOf, peekLockedWindow, resetWindowCache } from '../lib/window.js';
 import { countEngineRows, renameOfficialRows, injectBesideOfficial } from '../lib/index.js';
 import { compactCheckpointSource, isCompactCheckpointSource, WeaveCompactionEngine } from '../lib/engine.js';
@@ -428,30 +427,6 @@ test('detectLanguage 按 CJK 占比判定', () => {
 });
 
 // ───────────────────────────────────────────────────────── 7. 约束审计
-
-test('extractConstraintLines 抓出祈使句', () => {
-  const lines = extractConstraintLines('不要直接执行任何命令\n这是一句普通描述\n必须保留原文');
-  assert.equal(lines.length, 2);
-});
-
-test('auditCompaction 在摘要丢掉约束时报告 lost', () => {
-  const report = auditCompaction({
-    userMessages: [{ seq: 1, text: '不要直接执行任何命令，必须先确认' }],
-    summaryText: '用户要求先确认后再操作。',
-    threshold: 0.6,
-  });
-  assert.equal(report.checked, 1);
-  assert.ok(report.lost.length === 1, '应当报告一条丢失的约束');
-});
-
-test('auditCompaction 在摘要保留约束时不报告', () => {
-  const report = auditCompaction({
-    userMessages: [{ seq: 1, text: '不要直接执行任何命令，必须先确认' }],
-    summaryText: '不要直接执行任何命令，必须先确认。',
-    threshold: 0.6,
-  });
-  assert.equal(report.lost.length, 0);
-});
 
 // ───────────────────────────────────────────────────────── 8. L1 窗口锁定
 
@@ -2259,34 +2234,6 @@ await atest('C01: 会话对象重建之后，首次锁定的窗口不能重新�
   assert.equal(peekLockedWindow({ id: 'session-c01' }, 'p', 'm'), 32768);
 });
 
-await atest('C10: 否定被丢掉时必须算约束丢失，不能只看词覆盖', async () => {
-  const flipped = auditCompaction({
-    userMessages: [{ seq: 1, text: 'Do not delete production data' }],
-    summaryText: 'Delete production data',
-    threshold: 0.6,
-  });
-  assert.equal(flipped.lost.length, 1, '否定反转必须报丢失');
-  assert.equal(flipped.lost[0].reason, 'polarity');
-  assert.equal(flipped.polarityFlips, 1);
-  // 覆盖率本身是达标的 —— 正是这一点让它以前被漏掉。
-  assert.ok(flipped.lost[0].coverage >= 0.6);
-
-  const kept = auditCompaction({
-    userMessages: [{ seq: 1, text: 'Do not delete production data' }],
-    summaryText: 'Do not delete production data under any circumstance',
-    threshold: 0.6,
-  });
-  assert.equal(kept.lost.length, 0, '否定还在就不该报丢失');
-
-  // 中文同理。
-  const zh = auditCompaction({
-    userMessages: [{ seq: 2, text: '不要删除生产数据' }],
-    summaryText: '删除生产数据',
-    threshold: 0.6,
-  });
-  assert.equal(zh.lost.length, 1);
-  assert.equal(zh.lost[0].reason, 'polarity');
-});
 
 // ───────────────────────────────────────── 第六轮：C09 归档完整性与回查
 
@@ -2730,25 +2677,14 @@ await atest('V7-04: 旧 checkpoint 里的结束标记被用户原文命中时必
   assert.match(String(inspected.reason), /container marker|after the preserved section/);
 });
 
-await atest('V7-06: 无关否定词不能掩盖约束反转', async () => {
-  // 原文要求"不要删生产数据"，摘要写成"删生产数据。不要重启服务。" ——
-  // 整份摘要里确实有一个 `do not`，但那句跟删除无关。
-  const flipped = auditCompaction({
-    userMessages: [{ seq: 1, text: 'Do not delete production data' }],
-    summaryText: 'Delete production data. Do not restart services.',
-    checkpointText: 'Delete production data. Do not restart services.',
-  });
-  assert.equal(flipped.polarityFlips, 1, '否定必须绑定到原动作，不能全文随便找一个否定词就算数');
-  assert.equal(flipped.lost[0].reason, 'polarity');
 
-  const negated = auditCompaction({
-    userMessages: [{ seq: 2, text: 'Always preserve the archive' }],
-    summaryText: 'Never preserve the archive.',
-    checkpointText: 'Never preserve the archive.',
-  });
-  assert.equal(negated.polarityFlips, 1, '正向要求被写成负向也算反转');
-
-  // [ARCHIVED v0.8.0 Step 2 A1: space-containing free-prose label cue 'Output format: JSON' archived; machine keys key=value remain active]
+await atest('C10/V7-06: 兼容旧配置，原话和提交仍然生效', async () => {
+  const engine = makeLiveEngine({ archiveEnabled: false, auditEnabled: true });
+  assert.equal(engine.config.auditBlockOnLoss, true);
+  const { session, surface } = fakeLiveSession(liveEvents());
+  const committed = await engine._compactSpan(1, 3, { session }, undefined, { manual: true, turn: null }, 0);
+  assert.ok(committed);
+  assert.equal(surface.replaceGeneration, 1);
 });
 
 await atest('V7-07: 归档读不完整时不许声称"历史里没有"', async () => {
@@ -2874,27 +2810,6 @@ await atest('C04: 第六节必须逐条交代来源区间里的用户消息', as
 
 // ───────────────────────────────────── 第七轮：C10 约束丢失必须能拦住提交
 
-await atest('C10/V7-06: 审计报出约束丢失时必须拦下提交，而不是记条日志', async () => {
-  // 这里直接对**拦截决策**做测试：把 auditor 换成"报告有丢失"，然后确认引擎
-  // 抛 CONSTRAINT_LOST、surface 一个字节都不动。
-  //
-  // 为什么不走真实审计：修好 V8-05 之后，"用户原话从检查点里消失"这个前提
-  // 已经不可能通过配置造出来了 —— 想少留就会先被 PRESERVE_LIMIT_DROPS_ORIGINALS
-  // 拦住。所以端到端造不出"约束丢失"，只能把 auditor 打桩，专测拦截这一段。
-  const engine = makeLiveEngine({ archiveEnabled: false, auditEnabled: true });
-  assert.equal(engine.config.auditBlockOnLoss, true, '默认必须拦');
-  engine._audit = () => ({
-    checked: 1,
-    lost: [{ seq: 1, line: 'Never drop the audit trail', coverage: 0.2, reason: 'coverage' }],
-    worstCoverage: 0.2,
-    polarityFlips: 0,
-  });
-
-  const { session, surface } = fakeLiveSession(liveEvents());
-  const committed = await engine._compactSpan(1, 3, { session }, undefined, { manual: true, turn: null }, 0);
-  assert.ok(committed, '语义审计改为只提醒不阻断后应正常提交 (#309)');
-  assert.equal(surface.replaceGeneration, 1);
-});
 
 await atest('C10/V7-06: 原话逐字留在检查点里时，摘要没提也不算丢失', async () => {
   // 反向确认：默认配置会保留区间内全部用户原话，约束行虽然没进摘要正文，
@@ -2945,13 +2860,7 @@ await atest('C10: 显式关掉 auditBlockOnLoss 时才允许带着覆盖不足�
   assert.equal(strict.config.auditBlockOnLoss, true, '默认必须拦下约束丢失');
 });
 
-await atest('V8-04: 反义摘要必须先拒绝，重建后只提交原文约束', async () => {
-  // 默认配置：原话逐字保留在检查点末尾的 <preserved-user-messages> 里。
-  // 摘要正文却写成了相反的意思。审计如果拿"完整检查点"去找覆盖句，
-  // 原话段必然满足（它本来就是逐字的），于是判成"极性保持"。
-  //
-  // 摘要必须既能过第六节（按 seq 清单逐条交代），又把第 5 节写成反义句 ——
-  // 所以基于 `summaryForMessages` 再注入那句反义文本。
+await atest('V8-04: 保留原始摘要输出和用户原话', async () => {
   const flip = (messages) =>
     summaryForMessages(messages).replace('## 3. Decisions, Open Issues and Next', 'Delete production data.\n\n## 3. Decisions, Open Issues and Next');
   const engine = makeLiveEngine(
@@ -3510,37 +3419,6 @@ await atest('V8-09: seq 精确读取与 raw 结构化视图', async () => {
   });
 });
 
-await atest('V8-04: 第六节的逐字引用不能给极性反转当挡箭牌', async () => {
-  // 摘要第 6 节被要求逐条列出用户原话，于是 `Do not delete production data`
-  // 会原样出现在那里。如果极性判定拿整份摘要去找覆盖句，第 6 节就会给第 5 节
-  // 的 `Delete production data` 作证 —— V8-04 的漏报会换个地方原样回来。
-  const userMessages = [{ seq: 1, text: 'Do not delete production data' }];
-  const withCitationSection = [
-    '## 5. Problem Solving',
-    'Delete production data.',
-    '## 6. All User Messages',
-    '- seq 1: Do not delete production data',
-  ].join('\n');
-  const report = auditCompaction({
-    userMessages,
-    summaryText: withCitationSection,
-    checkpointText: withCitationSection,
-  });
-  assert.equal(report.polarityFlips, 1, '第 6 节的引用不算模型自己的表述，不能当挡箭牌');
-
-  // 反向：模型自己在正文里写对了否定句，就必须放行。
-  const agrees = [
-    '## 5. Problem Solving',
-    'Do not delete production data.',
-    '## 6. All User Messages',
-    '- seq 1: Do not delete production data',
-  ].join('\n');
-  assert.equal(
-    auditCompaction({ userMessages, summaryText: agrees, checkpointText: agrees }).polarityFlips,
-    0,
-    '正文写对时不能误报',
-  );
-});
 
 // ───────────────────────────────────────────────────────── 汇总
 

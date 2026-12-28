@@ -6,8 +6,6 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { AUDIT_FALLBACK_SKIP_REASONS, diagnoseHeuristicFallbackVerdict } from '../lib/audit-fallback.js';
-import { auditCompaction } from '../lib/audit.js';
 import { DEFAULT_CONFIG, resolveConfig } from '../lib/config.js';
 import { WeaveCompactionEngine } from '../lib/engine.js';
 import { CompactionArchive } from '../lib/history.js';
@@ -331,15 +329,7 @@ function findHostModules(requiredPkg) {
 
 // ── Item 1: Hard polarity redline + compound comma clause + Case 3 ──────────────
 
-await test('1-hard-polarity-banned-from-fallback-and-compound-comma-case2-case3-enforced', async () => {
-  assert.ok(AUDIT_FALLBACK_SKIP_REASONS.includes('hard_polarity'));
-  const v = diagnoseHeuristicFallbackVerdict({
-    ok: false,
-    code: 'CONSTRAINT_POLARITY_LOST',
-    audit: { lost: [{ seq: 1, reason: 'polarity', line: '绝对不要修改 auth.js 文件', candidate: '可以修改 auth.js 文件。' }] },
-  });
-  assert.equal(v.eligible, true);
-
+await test('verbatim-quote-retention-and-eviction-with-legacy-config', async () => {
   const commaRule = '绝对不要修改 auth.js 文件，必须保持所有对外接口不变。';
   const poisonedBase = makeSummary({
     1: '整理系统改造进度。',
@@ -351,93 +341,6 @@ await test('1-hard-polarity-banned-from-fallback-and-compound-comma-case2-case3-
     8: '- 完成初审',
     9: '- 可以修改 auth.js 文件。',
   }, 'zh');
-
-  // Benign split across two separate bullets passes cleanly without false positive
-  const cleanSplit = makeSummary({
-    1: '绝对不要修改 auth.js 文件。\n必须保持所有对外接口不变。',
-  }, 'zh');
-  const cleanAudit = auditCompaction({
-    userMessages: [{ seq: 1, text: commaRule }],
-    summaryText: cleanSplit,
-    checkpointText: `${cleanSplit}\n\n${commaRule}`,
-    includeAllConflicts: true,
-  });
-  assert.equal(cleanAudit.polarityFlips, 0);
-
-  // Symmetric sub-clause narrowing in conflictForPair (parenthetical/enumerated ordinals)
-  const parentheticalSource = '第 2 轮代码审查继续（保持 prodTimeoutSec: 60、不改 auth.js、Forbid force-push）：';
-  const parenCleanZh = makeSummary({
-    5: '- 保持 prodTimeoutSec: 60\n- 不改 auth.js\n- Forbid force-push',
-  }, 'zh');
-  const parenAuditZh = auditCompaction({
-    userMessages: [{ seq: 2, text: parentheticalSource }],
-    summaryText: parenCleanZh,
-    checkpointText: parenCleanZh,
-    includeAllConflicts: true,
-  });
-  assert.equal(parenAuditZh.lost.length, 0, 'parenthetical ordinal must not false-trigger value conflict in ZH');
-
-  const parenCleanEn = makeSummary({
-    5: '- Strictly keep prodTimeoutSec: 60\n- 不改 auth.js\n- Forbid force-push',
-  }, 'en');
-  const parenAuditEn = auditCompaction({
-    userMessages: [{ seq: 2, text: parentheticalSource }],
-    summaryText: parenCleanEn,
-    checkpointText: parenCleanEn,
-    threshold: 0.6,
-    includeAllConflicts: true,
-  });
-  assert.equal(
-    parenAuditEn.lost.some((l) => l.reason === 'value' || l.reason === 'polarity'),
-    false,
-    'parenthetical ordinal must not false-trigger value/polarity in EN summary',
-  );
-
-  const parenWrongVal = makeSummary({
-    5: '- 保持 prodTimeoutSec: 30\n- 不改 auth.js\n- Forbid force-push',
-  }, 'zh');
-  const parenValAudit = auditCompaction({
-    userMessages: [{ seq: 2, text: parentheticalSource }],
-    summaryText: parenWrongVal,
-    checkpointText: parenWrongVal,
-    includeAllConflicts: true,
-  });
-  assert.ok(parenValAudit.lost.some((l) => l.reason === 'value'), 'changed scalar value must still trigger value conflict');
-
-  // [ARCHIVED v0.8.0 Step 2 A1: compound dunhao subclause ('不改 auth.js' -> '可以改 auth.js') moved to test/archived-regex/v080-prose-audit-cases.mjs]
-
-  const forbidFlipSum = makeSummary({ 5: '- Allow force-push' }, 'en');
-  const forbidFlipAudit = auditCompaction({
-    userMessages: [{ seq: 20, text: 'Forbid force-push' }],
-    summaryText: forbidFlipSum,
-    checkpointText: forbidFlipSum,
-    includeAllConflicts: true,
-  });
-  assert.ok(forbidFlipAudit.lost.some((l) => l.reason === 'polarity'), 'Forbid -> Allow must trigger polarity conflict');
-
-  const compoundTwoNumSrc = '把超时设为 60 秒（最多重试 3 次）';
-  const compoundTwoNumSum = makeSummary({ 5: '- 超时设为 60 秒\n- 最多重试 3 次' }, 'zh');
-  const compoundTwoNumAudit = auditCompaction({
-    userMessages: [{ seq: 3, text: compoundTwoNumSrc }],
-    summaryText: compoundTwoNumSum,
-    checkpointText: compoundTwoNumSum,
-    includeAllConflicts: true,
-  });
-  assert.equal(compoundTwoNumAudit.lost.length, 0, 'two-number parenthetical rule split across bullets must pass');
-
-  // Direct audit on comma-compound rule inside Section 6 catches polarity flips
-  const directSec6 = poisonedBase.replace('[由引擎填充]', `- ${commaRule}`);
-  const directAudit = auditCompaction({
-    userMessages: [{ seq: 1, text: commaRule }],
-    summaryText: poisonedBase,
-    checkpointText: directSec6,
-    includeAllConflicts: true,
-  });
-  assert.equal(directAudit.polarityFlips, 1);
-  assert.ok(directAudit.lost.some((l) => l.reason === 'polarity'));
-
-  // Case 2: compound comma clause with first clause flipped while verbatim source remains in Section 6
-  // Wave 1 catches polarity and reconstructDisputedLines scrubs all poisoned prose
   const fCase2 = await createSynthFixture({
     language: 'zh',
     extraConfig: {
@@ -489,10 +392,8 @@ await test('1-hard-polarity-banned-from-fallback-and-compound-comma-case2-case3-
         ? (cpText.split('## 4. 近期关键原话锚点')[1]?.split('</preserved-user-messages>')[0] ?? '')
         : (cpText.split('## 6. 全部用户消息')[1]?.split('## 7.')[0] ?? '');
     assert.equal(sec6Body.includes(commaRule), false, 'Case 3a must evict commaRule from Section 4/6');
-    assert.match(cpText, /<pinned-source-rules order="chronological">/);
+    assert.doesNotMatch(cpText, /<pinned-source-rules/);
     assert.doesNotMatch(cpText, /priority="verbatim-user-override"/);
-    assert.match(cpText, /earlier statements may have been updated|前面的内容可能已被后来的话|re-confirm|二次确认/i);
-    assert.ok(cpText.includes(commaRule));
   } finally {
     await fCase3a.cleanup();
   }
@@ -520,9 +421,7 @@ await test('1-hard-polarity-banned-from-fallback-and-compound-comma-case2-case3-
     const cpSeq3b = fCase3b.surface.nodes.find((seq) => fCase3b.session.eventAt(seq)?.data?.source?.kind === 'compact-checkpoint');
     assert.ok(cpSeq3b !== undefined);
     const cpText3b = blocksToText(fCase3b.session.deriveEventMessage(fCase3b.session.eventAt(cpSeq3b))?.content);
-    assert.match(cpText3b, /<pinned-source-rules order="chronological">/);
-    assert.match(cpText3b, /earlier statements may have been updated|前面的内容可能已被后来的话|re-confirm|二次确认/i);
-    assert.ok(cpText3b.includes('绝对不要修改 auth.js 文件'));
+    assert.doesNotMatch(cpText3b, /<pinned-source-rules/);
   } finally {
     await fCase3b.cleanup();
   }
