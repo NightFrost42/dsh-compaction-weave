@@ -128,4 +128,4 @@ Wave 8 停用对摘要正文的语义判定。摘要提示词说明保留要求�
 | `lib/transaction*.js`、`journal.js`、`state.js`、`session-backup.js`、`bili-conflict.js` | 事务提交、并发锁、会话完整备份与 `billion-context` 兼容迁移 |
 | `lib/failure-diagnostics.js`, `lib/audit-reject.js`, `lib/reconstruct.js` | 脱敏失败记录、结构拒绝诊断及原文重建工具 |
 | `lib/settings-schema.js`、`summary-config.js`、`locale.js`、`lib/client/*.js`（含 `model-policies-editor.js`）→ `lib/client.js` | 设置元数据、热配置存储、双语文本、模型策略编辑区与对话进度卡 |
-| `test/` | 离线回归（150 套）与 DSH 宿主集成测试（12 套；旧散文正则测试已归档至 `test/archived-regex/`） |
+| `test/` | 离线回归（151 套）与 DSH 宿主集成测试（12 套；旧散文正则测试已归档至 `test/archived-regex/`） |

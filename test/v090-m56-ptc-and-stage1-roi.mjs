@@ -336,13 +336,13 @@ for (const [reason, options] of [
   });
 }
 
-await test('inclusive 65536 suffix cap, 200K scaled floor, strict 2x ratio and insufficient sweep', () => {
-  const largeThreshold = { total: 258000, thresholdTokens: 262144, saved: 10000 };
-  assert.equal(estimatePressure({ ...largeThreshold, suffix: 65535 }).skippedForLowCacheRoi, false);
-  assert.equal(estimatePressure({ ...largeThreshold, suffix: 65536 }).skippedForLowCacheRoi, true);
-  const mediumThreshold = { total: 165000, thresholdTokens: 160000, messageBudgetTokens: 192000, saved: 15000 };
-  assert.equal(estimatePressure({ ...mediumThreshold, suffix: 39999 }).skippedForLowCacheRoi, false);
-  assert.equal(estimatePressure({ ...mediumThreshold, suffix: 40000 }).skippedForLowCacheRoi, true);
+await test('inclusive 32768 suffix cap, 200K scaled floor, strict 2x ratio and insufficient sweep', () => {
+  const largeThreshold = { total: 386000, thresholdTokens: 400000, saved: 10000 };
+  assert.equal(estimatePressure({ ...largeThreshold, suffix: 32767 }).skippedForLowCacheRoi, false);
+  assert.equal(estimatePressure({ ...largeThreshold, suffix: 32768 }).skippedForLowCacheRoi, true);
+  const mediumThreshold = { total: 159000, thresholdTokens: 160000, messageBudgetTokens: 192000, saved: 7500 };
+  assert.equal(estimatePressure({ ...mediumThreshold, suffix: 15999 }).skippedForLowCacheRoi, false);
+  assert.equal(estimatePressure({ ...mediumThreshold, suffix: 16000 }).skippedForLowCacheRoi, true);
   assert.equal(estimatePressure({ suffix: 100001 }).skippedForLowCacheRoi, true);
   const insufficient = estimatePressure({ saved: 10000, parallel: true });
   assert.equal(insufficient.skippedForLowCacheRoi, false);

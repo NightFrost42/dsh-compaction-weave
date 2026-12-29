@@ -103,6 +103,22 @@ Settings are stored in:
 
 When `DSH_HOME` is unset, DSH uses `.dsh` in the user's home directory.
 
+### Advanced raw config overrides (JSON)
+
+Expand **Advanced raw config overrides (JSON)** below archive storage at the bottom of Settings. This section starts closed. Its quick reference lists all 58 allowed keys with types, ranges and defaults. Enter a JSON object of at most 16,384 serialized UTF-8 bytes. This example requires Stage 1 to save at least 10% of the current input under pressure and lowers the allowed cache rewrite multiple to 1.5.
+
+```json
+{
+  "stage1MinReductionRatio": 0.1,
+  "stage1MaxCacheRewriteRatio": 1.5
+}
+```
+
+- **Save and reset**. Saving an edited object replaces the entire `advancedOverrides` field in `summary-config.json`. It never writes to `cordis.patch.yml`. Remove a key to inherit its value again. Save an empty field or `{}`, or click **Clear advanced overrides** to restore all inherited values. Clearing only the summary model preserves untouched overrides.
+- **Precedence**. Weave applies plugin defaults, `cordis.patch.yml`, advanced overrides and the controls above the drawer in that order. Use the upper controls for their keys, including `summaryCjkTokensPerChar` and `modelPolicies`. Configure `hooks`, `archiveDir` and `strictHostFingerprints` only in the local `cordis.patch.yml`. Matching model policies still take priority over global settings.
+- **Retention**. Choose either `retainRatio` or a non-null `retainTokens`. Only one of `manualRetainRatio` and `manualRetainTokens` may be non-null. Either choice replaces the other inherited setting. Advanced JSON accepts `retainRatio` in `[0.01, 1]`. It must also be below the trigger for every engine and model that inherits it. Saving checks the active route's window budget. If the output reserve is unknown, settings that exceed the budget even at zero reserve are rejected.
+- **File recovery**. On read, Weave warns and skips damaged overrides. A conflict with an inherited trigger restores the original retention policy and keeps other valid entries. Both members of a mutually exclusive pair are skipped if they conflict. An invalid root or oversized object disables the whole block.
+
 ### Compact before resuming
 
 Choose **5, 10, 30, 60, 720 or 1440 minutes**, or the longer **7 days (10080 minutes) / 30 days (43200 minutes)** presets. For **Custom**, enter **1–43200 whole minutes**. Here, **1 month is fixed at 30 days, or 43200 minutes**, regardless of calendar month length. The default is off; select **Off** to disable, which saves 0. Custom input starts at 1.
@@ -127,7 +143,7 @@ Official references checked on 2026-11-17:
 
 ## Advanced configuration
 
-Set advanced options under `compaction-weave-gate.config.engine` in your profile patch:
+Set inherited engine options under `compaction-weave-gate.config.engine` in your profile patch.
 
 ```yaml
 - id: compaction-weave-gate
@@ -154,7 +170,7 @@ Values saved by the summary settings page override the corresponding engine fiel
 | `thresholdRatio` | `0.8` | Automatic trigger ratio |
 | `headroomTokens` | `33000` | Headroom reserved for replies and tool outputs; bounded by a monotonically non-decreasing ceiling over `messageBudgetTokens` ($M$): takes `25%` (`floor(M * 0.25)`) for $M \le 66000$, then ramps smoothly (`min(floor(M * 0.5), 16500 + floor((M - 66000) * 0.5))`) up to `50%` so increasing `headroomTokens` or $M$ never drops the trigger threshold abruptly, with at least 1 token of net margin beyond a ratio-based recent tail |
 | `minimumReductionRatio` | `0.2` | Target minimum automatic input reduction |
-| `retainRatio` | `0.16` | Default fraction of `messageBudgetTokens` preserved verbatim at the conversation tail (`floor(M * retainRatio)`) when `retainTokens` is unset |
+| `retainRatio` | `0.16` | Fraction of `messageBudgetTokens` preserved at the conversation tail (`floor(M * retainRatio)`) when `retainTokens` is unset. Global engine ratios below `0.01` still round up to `0.01` |
 | `retainTokens` | `null` | Explicit fixed token budget for the preserved recent tail (overrides `retainRatio` when non-`null`; must stay strictly below `thresholdTokens`) |
 | `manualRetainRatio` | `null` | Optional tail retention ratio for plain manual `/compact` (`null \| [0, 0.99]`; allows `0` for full fold, mutually exclusive with `manualRetainTokens`, no `< thresholdRatio` constraint). When `null`, manual `/compact` follows `min(floor(currentTokens * effectiveRatio), effectiveAutoCap)` without a hardcoded `4096` floor; use `/compact --all` for a one-shot full fold |
 | `manualRetainTokens` | `null` | Optional fixed tail retention token budget for plain manual `/compact` (`null \| integer >= 0`; `0` folds full compactable history, mutually exclusive with `manualRetainRatio`) |
@@ -177,11 +193,17 @@ Values saved by the summary settings page override the corresponding engine fiel
 | `cachePreservePrefix` | `true` | Prefer incremental ranges preserving existing prefixes (from `v0.7.0`, single-span auto compaction uses dynamic checkpoint size estimation from estimated prose + required preserved rules/progress/report, falling back to full-range compaction if actual output exceeds the local reduction budget) |
 | `cacheMaxCheckpoints` | `4` | Checkpoint count at which consolidation is considered |
 | `cacheMinSavingsTokens` | `4096` | Minimum space freed by incremental compaction |
-| `proactiveEnabled` | `true` | Enable the model's `context_compact` tool |
+| `stage1MaxCacheRewriteRatio` | `2` | Finite number in `[0.25, 20]`. Stage 1 skips a low-return rewrite when the invalidated suffix strictly exceeds this multiple of estimated savings and the other cost conditions hold. Raising it allows more rewrites and can avoid summaries |
+| `stage1MinSuffixRewriteTokens` | `null` | `null` or integer in `[0, 1000000]`. Check the multiple only when the rewritten suffix reaches this floor. The default is 10% of the trigger rounded down, capped at 32,768. Zero checks rewrites of any size |
+| `stage1MinReductionRatio` | `null` | `null` or finite number in `[0.05, 0.8]`. Disabled by default. If savings fall below the current input times this ratio rounded to the nearest token, even a cheap rewrite goes directly to Stage 2. This can increase summary calls |
+| `cacheMinPreservedPrefixTokens` | `null` | `null` or integer in `[0, 1000000]`. By default the weak-prefix check is off below a trigger of 96,000. Otherwise the floor is the larger of 32,768 and 25% of input rounded down. Zero disables the check. A positive integer sets the exact floor. Higher floors consolidate more short prefixes at the cost of cache reuse |
+| `proactiveEnabled` | `true` | Registers `context_compact` on first enable without a restart. Disabling it afterward makes the registered tool return `disabled` |
 | `proactiveMinTokens` | `8192` | Minimum context size for proactive compaction |
 | `proactiveMinGrowthTokens` | `4096` | New content required before another proactive request |
 
 `auto` controls pressure-based compaction, `idleCompactionMinutes` controls compaction when resuming after idle time, and `proactiveEnabled` controls model requests. Use `/compact` for manual compaction.
+
+All four settings work globally and in matching `modelPolicies` entries. Under pressure, Stage 1 still needs to bring input down to at most 95% of the trigger. With prefix preservation enabled and either a trigger of at least 96,000 or a working window of at least 512,000, Weave checks rewrite cost if input stays above the low watermark and savings miss the normal reduction target. Triggers of 160,000 and 217,600 give rewrite floors of 16,000 and 21,760. Rewriting 45,000 tokens to save 12,000 costs 3.75 times the savings and can send either case directly to Stage 2. Stage 1 remains available near the hard limit or when Stage 2 has no eligible span.
 
 ### Execution hierarchy & last-resort 0-LLM emergency pruning (Snip)
 
@@ -263,7 +285,7 @@ Older quotes leave the budget first; active requirements remain independently ch
 | `extraReferenceSourceKinds` | `[]` | Additional `source.kind` strings treated as untrusted reference channels instead of user commands (array of up to 64 non-empty strings; strictly rejects `'user'` and `'compact-checkpoint'`). Built-in IM bridge channels (`wechat`, `qq`, `wechat-bridge`, `qq-bridge`, `im-bridge`) are already isolated |
 | `extraReferencePrefixes` | `[]` | Additional plain-text prefixes treated as bare untrusted reference injections (trimmed length 2–200 chars, max 64 entries). Built-in multi-line memory headers (e.g., `===== Long-Term Memory =====`, `===== 长期记忆 =====`, `【记忆导引】` with body text) are already isolated cleanly without polluting Section 4 |
 | `diskLivenessCheck` | `true` | Run a bounded, read-only local workspace check for missing or modified referenced paths at compaction time (uses 0 LLM tokens; auto-skips remote workspaces) |
-| `failureThreshold` | `3` | Consecutive-failure threshold for automatic compaction |
+| `failureThreshold` | `3` | Consecutive-failure threshold for automatic compaction. Saving or clearing an override also updates the threshold used at the next crash recovery |
 | `pressureBreakerAction` | `'confirm'` | Policy when the automatic pressure circuit breaker trips (hot-configurable in Settings): `'confirm'` (default: pause auto-send and offer Retry or 2-step Confirm bypass in the composer dock), `'degrade'` (warn and bypass pressure compaction while under the hard request budget), or `'block'` (strictly block until retried or restored); `RECOVERY_REQUIRED`, pending continuations, and `total >= messageBudgetTokens` never bypass |
 | `strictHostFingerprints` | `false` | When `false`, host minor updates altering private persistence methods gracefully fall back (with a one-time warning) to public `Session.append(replace)` + `sessions.flush` if no unrecovered `.rollback`/`.tail` atomic journal exists; set `true` to enforce reviewed method fingerprints |
 | `language` | `auto` | Summary language: `auto`, `zh`, or `en` |
@@ -285,7 +307,7 @@ Older quotes leave the budget first; active requirements remain independently ch
 >         - "[MemX Retrieved Context]"
 > ```
 >
-> **Upgrading from `0.4.x` to `0.8.x`**: Since `0.5.0`–`0.8.x`, Settings UI fields hot-save into `summary-config.json`, while `cordis.patch.yml` keeps only non-UI engine/channel overrides (such as `extraReferenceSourceKinds` and `windowClampMin`). Legacy `auditSemanticVerifier` (removed in `0.8.0`) is safely ignored as an unknown key, and existing v1 9-section checkpoints are read cleanly alongside v2 4-section checkpoints.
+> **Upgrading from `0.4.x` to `0.8.x`**. Settings hot-save to `summary-config.json`. Keep inherited engine values and fields outside the UI such as `extraReferenceSourceKinds` in `cordis.patch.yml`. Weave ignores the legacy `auditSemanticVerifier` removed in `0.8.0`. Existing v1 nine-section checkpoints remain readable alongside v2 four-section checkpoints.
 
 > **Migration note**: The legacy Stage-B LLM secondary verifier flag `auditSemanticVerifier` (`0.7.x`) was removed in `0.8.0`. Any legacy configuration carrying that key safely ignores it as an unknown field without startup errors.
 

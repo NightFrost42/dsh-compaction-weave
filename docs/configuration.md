@@ -103,6 +103,22 @@
 
 没有设置 `DSH_HOME` 时使用用户目录下的 `.dsh`。
 
+### 高级配置覆盖（JSON）
+
+在设置页底部、归档设置下方展开 **高级配置覆盖（JSON）**。此区默认折叠，供需要调整底层策略的用户使用。展开其中的速查表可查看全部 58 个可用键、类型、范围和默认值。输入一个 JSON 对象，序列化后最多 16,384 个 UTF-8 字节。例如，以下设置要求压力压缩的第一阶段至少释放当前输入的 10%，并将允许的缓存改写倍数降到 1.5。
+
+```json
+{
+  "stage1MinReductionRatio": 0.1,
+  "stage1MaxCacheRewriteRatio": 1.5
+}
+```
+
+- **保存与恢复**。保存只更新 `summary-config.json` 中的 `advancedOverrides`，不会改写 `cordis.patch.yml`。每次编辑后保存会替换整个对象。删除单个键即可恢复该键的继承值。留空或填 `{}` 后保存，或直接点击 **清空高级覆盖**，可恢复全部继承值。仅清除摘要模型会保留未编辑的覆盖。
+- **优先级**。插件默认值、`cordis.patch.yml`、高级覆盖、上方独立控件依次生效。上方已有控件的键（包括 `summaryCjkTokensPerChar` 和 `modelPolicies`）不能写入此处。`hooks`、`archiveDir`、`strictHostFingerprints` 仅允许在本机 `cordis.patch.yml` 配置。匹配的模型策略仍可覆盖全局值。
+- **保留策略**。选用 `retainRatio` 或非空 `retainTokens` 会取代继承的另一项。`manualRetainRatio` 和 `manualRetainTokens` 也只能有一项非空。高级 JSON 中的 `retainRatio` 范围为 `[0.01, 1]`，且必须小于每个继承该比例的引擎和模型的触发比例。保存时还会核对当前路由的窗口预算。缺少输出预留信息时，即使预留为零仍超出预算的设置也会被拒绝。
+- **文件恢复**。读取时会告警并跳过损坏的覆盖项。若保留比例与继承的触发线冲突，只恢复原有保留策略，其他有效项仍然生效。互斥冲突的两项一起跳过。根类型错误或超限会跳过整个覆盖对象。
+
 ### 闲置后先压缩
 
 选择 **5、10、30、60、720 或 1440 分钟**，或较长的 **7 天（10080 分钟）／30 天（43200 分钟）** 预设。也可以选择 **自定义**，填写 **1–43200 整数分钟**。这里 **1 个月固定为 30 天，即 43200 分钟**，不按日历月份计算。默认关闭；停用时选择“关闭”，对应配置值 0，自定义输入从 1 开始。
@@ -127,7 +143,7 @@ Claude 保留 5／60 分钟参考，GPT 保留普通及延长缓存参考，Gemi
 
 ## 高级配置
 
-高级参数通过 profile 的 patch 配置 `compaction-weave-gate` 的 `engine` 字段。以下示例保留默认缓存策略，并调整摘要重试：
+可在 profile 的 patch 中为 `compaction-weave-gate` 的 `engine` 字段配置继承值。以下示例保留默认缓存策略，并调整摘要重试。
 
 ```yaml
 - id: compaction-weave-gate
@@ -154,7 +170,7 @@ Claude 保留 5／60 分钟参考，GPT 保留普通及延长缓存参考，Gemi
 | `thresholdRatio` | `0.8` | 自动触发比例 |
 | `headroomTokens` | `33000` | 为后续回复和工具结果预留的提前量；内部取随 `messageBudgetTokens`（$M$）单调不减的分段上限（$M \le 66000$ 取 $25\%$，超出后按 $\min(\lfloor M \times 0.5 \rfloor,\ 16500 + \lfloor (M - 66000) \times 0.5 \rfloor)$ 平滑过渡至 $50\%$ 上限），确保随 `headroomTokens` 单调不减；按比例保留近期尾部时另留至少 1 token 净压缩裕量 |
 | `minimumReductionRatio` | `0.2` | 自动压缩的最小输入缩减目标 |
-| `retainRatio` | `0.16` | 自动压缩未显式指定 `retainTokens` 时，保留在对话末尾的近期上下文占比（$\lfloor M \times \text{retainRatio} \rfloor$） |
+| `retainRatio` | `0.16` | 未指定 `retainTokens` 时保留的近期上下文占比（$\lfloor M \times \text{retainRatio} \rfloor$）。引擎配置中的全局比例低于 `0.01` 时仍按 `0.01` 计算 |
 | `retainTokens` | `null` | 显式固定保留在末尾的近期上下文 token 数（非 `null` 时优先覆盖 `retainRatio`，且需严格小于 `thresholdTokens`） |
 | `manualRetainRatio` | `null` | 手动 `/compact` 专用尾部保留比例（`null \| [0, 0.99]`，允许设为 `0` 全量折叠，与 `manualRetainTokens` 互斥且不施加 `< thresholdRatio` 约束）。为 `null` 时继承自动比例并按 $\min(\lfloor \text{currentTokens} \times \text{effectiveRatio} \rfloor,\ \text{有效自动上限})$ 计算留尾（无 `4096` 硬下界）；一次性忽略留尾可用 `/compact --all` |
 | `manualRetainTokens` | `null` | 手动 `/compact` 专用固定尾部保留 token 数（`null \| 整数 >= 0`，设为 `0` 时全量折叠，与 `manualRetainRatio` 互斥） |
@@ -177,11 +193,17 @@ Claude 保留 5／60 分钟参考，GPT 保留普通及延长缓存参考，Gemi
 | `cachePreservePrefix` | `true` | 优先选择保留已有前缀的增量区间（`v0.7.0` 起单段自动压缩启用动态 checkpoint 估价，仅按实际散文+必保原话+进度+报告估算新 checkpoint 体积；若实产结果超出局部释放预算则自动回退到全范围压缩） |
 | `cacheMaxCheckpoints` | `4` | 达到此数量后考虑合并摘要 |
 | `cacheMinSavingsTokens` | `4096` | 增量压缩需要释放的最小规模 |
-| `proactiveEnabled` | `true` | 开启模型的 `context_compact` 工具 |
+| `stage1MaxCacheRewriteRatio` | `2` | 有限数 `[0.25, 20]`。后缀改写量严格超过预计释放量的这个倍数时，满足其他低收益条件的第一阶段会跳过。调高可允许更多改写，减少进入第二阶段的机会 |
+| `stage1MinSuffixRewriteTokens` | `null` | `null` 或整数 `[0, 1000000]`。达到此后缀改写量才检查倍数。默认取触发线的 10% 向下取整，上限 32,768。设为 `0` 后任何规模都检查倍数 |
+| `stage1MinReductionRatio` | `null` | `null` 或有限数 `[0.05, 0.8]`。默认不加额外门槛。设定后，即使改写便宜，预计释放量少于当前输入乘以该比例的四舍五入值时，也直接进入第二阶段，可能增加摘要调用 |
+| `cacheMinPreservedPrefixTokens` | `null` | `null` 或整数 `[0, 1000000]`。默认在触发线低于 96,000 时关闭弱前缀检查，否则取 32,768 与当前输入的 25% 向下取整两者中的较大值。设为 `0` 关闭检查，正整数指定确切下限。提高下限会更常合并短前缀，释放更多空间但减少缓存复用 |
+| `proactiveEnabled` | `true` | 首次启用时注册 `context_compact`，无需重启。再次关闭后，已注册的工具返回 `disabled` |
 | `proactiveMinTokens` | `8192` | 主动压缩所需的最小上下文规模 |
 | `proactiveMinGrowthTokens` | `4096` | 再次主动压缩前所需的新内容规模 |
 
 `auto`、`idleCompactionMinutes` 和 `proactiveEnabled` 分别控制自动压力检查、闲置后继续对话时压缩与模型主动申请。手动入口为 `/compact`。
+
+以上四项均可在全局或匹配的 `modelPolicies` 条目中设置。压力压缩仍要求第一阶段完成后不超过触发线的 95%。启用前缀保留、触发线至少为 96,000 或工作窗口至少为 512,000 时，如果未达到常规释放目标且仍高于低水位，第一阶段会检查后缀改写成本。触发线为 160,000 和 217,600 时，默认改写下限分别为 16,000 和 21,760。释放 12,000 却要重写 45,000 相当于 3.75 倍，两种情况下都可能直接进入第二阶段。逼近硬上限或第二阶段没有候选区间时，仍允许第一阶段急救。
 
 ### 上下文压缩执行层级与最后兜底 0-LLM 急救裁剪（Snip）
 
@@ -263,7 +285,7 @@ Weave 按缓存友好与零额外计费优先的顺序分层缩减上下文：
 | `extraReferenceSourceKinds` | `[]` | 额外视为非用户参考通道的 `source.kind` 字符串数组（最多 64 项，严禁包含 `'user'` 或 `'compact-checkpoint'`）；内置已自动隔离 `wechat`、`qq`、`wechat-bridge`、`qq-bridge`、`im-bridge` 等桥接通道 |
 | `extraReferencePrefixes` | `[]` | 额外视为非用户注入块的裸文本前缀数组（修剪后 2–200 字符、最多 64 项）；内置已自动隔离多行记忆注入头（如 `===== 长期记忆 =====`、`【记忆导引】` 后带正文），不污染第 4 节原话或要求审计 |
 | `diskLivenessCheck` | `true` | 压缩时在工作区目录内只读检查历史提及文件路径是否缺失或于近期改动（不调模型，非本地路径自动跳过） |
-| `failureThreshold` | `3` | 连续失败后的自动压缩熔断阈值 |
+| `failureThreshold` | `3` | 连续失败后的自动压缩熔断阈值。保存或清除覆盖后，下次崩溃恢复也使用更新后的阈值 |
 | `pressureBreakerAction` | `'confirm'` | 自动压缩熔断后的处理策略（可在设置页热生效修改）：`'confirm'`（默认：阻断自动发送并在输入框卡片提供重试压缩与两步确认放行）、`'degrade'`（在请求硬预算内发出告警并暂跳过自动压缩）、`'block'`（严格阻断，仅允许重试压缩或还原备份）；`RECOVERY_REQUIRED`、待续传与超出 `messageBudgetTokens` 永不放行 |
 | `strictHostFingerprints` | `false` | 宿主持久化私有方法随 DSH 小版本改动时，确认无未恢复 `.rollback`/`.tail` 日志后发出一次提示并降级使用公开 `Session.append(replace)` + `sessions.flush`；设为 `true` 时严格拦截未审核指纹 |
 | `language` | `auto` | 摘要语言：`auto`、`zh` 或 `en` |
@@ -285,7 +307,7 @@ Weave 按缓存友好与零额外计费优先的顺序分层缩减上下文：
 >         - "【MemX 检索上下文】"
 > ```
 >
-> **从 `0.4.x` 升级至 `0.8.x` 的配置迁移提示**：`0.5.0`–`0.8.x` 起插件已将设置页项全部转为 `summary-config.json` 热保存，profile 的 `cordis.patch.yml` 仅保留不进 UI 的底层/通道字段（如 `extraReferenceSourceKinds`、`windowClampMin`）；此前旧版的 `auditSemanticVerifier`（Stage-B LLM 二审）已在 `0.8.0` 移除并被自动忽略，历史 v1 9 节检查点可无缝自动共存或按需执行 `/compact migrate`。
+> **从 `0.4.x` 升级至 `0.8.x` 的配置迁移提示**。设置页热保存至 `summary-config.json`。引擎继承值及 `extraReferenceSourceKinds` 等未开放的字段仍放在 `cordis.patch.yml`。`0.8.0` 已移除并自动忽略 `auditSemanticVerifier`。历史 v1 九节检查点可以继续使用，也可执行 `/compact migrate`。
 
 > **迁移说明**：早先 `0.7.x` 曾使用的 Stage-B LLM 二审开关 `auditSemanticVerifier` 已在 `0.8.0` 物理移除；若旧配置文件或预设中仍保留该字段，插件会自动作为未知键安全忽略而不影响启动。
 

@@ -285,7 +285,7 @@ for (const language of ['zh', 'en']) {
     const strings = dictionaries[language];
     const groups = nodes(ui.render()).filter(n => n.props['data-settings-group']);
     assert.deepEqual(groups.map(n => n.props['data-settings-group']),
-      ['window-governance', 'preheat-idle', 'advanced-summary-policy', 'archive-storage']);
+      ['window-governance', 'preheat-idle', 'advanced-summary-policy', 'archive-storage', 'advanced-overrides']);
     assert.ok(groups.every(n => !n.props.open));
     assert.equal(ui.field(mode).props.value, 'default');
     assert.equal(ui.field(custom).props.disabled, true);

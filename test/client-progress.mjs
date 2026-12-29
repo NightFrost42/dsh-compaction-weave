@@ -2771,6 +2771,9 @@ await test('settings-ui-keeps-common-controls-visible-and-four-groups-collapsed-
     'archive-storage': ['archiveStorageSummary', [
       'archive-warn-mb', 'max-visible-attachment-mb', 'max-visible-images',
     ]],
+    'advanced-overrides': ['advancedOverridesSummary', [
+      'advanced-overrides-json', 'advanced-overrides-clear', 'advanced-overrides-reference',
+    ]],
   };
   for (const language of ['zh', 'en']) {
     const h = await mountSettingsSection({ language });
