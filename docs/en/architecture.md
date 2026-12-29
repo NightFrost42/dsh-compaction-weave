@@ -123,4 +123,4 @@ The `55` modules in `scripts/core-candidates.json` include all `15` modules unde
 | `transaction*.js`, `journal.js`, `state.js`, `session-backup.js`, `bili-conflict.js` | Transactions, worker-safe locks, full backups, and `billion-context` migration |
 | `lib/failure-diagnostics.js`, `lib/audit-reject.js`, `lib/reconstruct.js` | Redacted failure records, structural rejection dumps and source reconstruction helpers |
 | `settings-schema.js`, `summary-config.js`, `locale.js`, `lib/client/*.js` (incl. `model-policies-editor.js`) → `lib/client.js` | Settings metadata, hot storage, localization, model-policy editor, and composer progress card |
-| `test/` | Offline regression suites (`149`; legacy prose regex specs archived in `test/archived-regex/`) and DSH host integration suites (`12`) |
+| `test/` | Offline regression suites (`150`; legacy prose regex specs archived in `test/archived-regex/`) and DSH host integration suites (`12`) |
