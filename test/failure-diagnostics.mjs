@@ -273,6 +273,12 @@ await test('sanitizeWindowLookupFailure-allowlists-codes-and-blocks-secret-prefi
  assert.equal(lower?.code,'TIMEOUT');
  assert.equal(lower?.name,'Error');
 
+ for(const errName of ['CordisError','FiberError']){
+  const cordisErr=sanitizeWindowLookupFailure({reason:'lookup-error',code:'CORDIS_CONTEXT_ERROR',name:errName});
+  assert.equal(cordisErr?.code,'CORDIS_CONTEXT_ERROR');
+  assert.equal(cordisErr?.name,errName);
+ }
+
  const custom=sanitizeWindowLookupFailure({reason:'lookup-error',code:'VENDOR_INTERNAL_CODE_99',name:'ThirdPartySecretError'});
  assert.equal(custom?.code,'OTHER');
  assert.equal(custom?.name,null);

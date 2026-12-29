@@ -5,6 +5,10 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { StockTransactionAdapter } from '../../lib/transaction.js';
+import { createWeaveRuntime } from '../../lib/index-runtime.js';
+import { runPreCompactHooks, PRE_COMPACT_EVENT } from '../../lib/hooks.js';
+import { hasNonOfficialCompactionEngine, renameOfficialRows } from '../../lib/index-config-patch.js';
+import { apply as applyCompactCommand } from '../../lib/command-compact.js';
 
 const modules = process.env.DSH_TEST_NODE_MODULES;
 const load = (file) => import(pathToFileURL(path.join(modules, file)));
@@ -412,6 +416,146 @@ if (!supports040) {
       fs.rmSync(workDir, { recursive: true, force: true });
     }
   });
+
+  const hasCordisUse = (() => {
+    try { return typeof new Context().use === 'function'; } catch { return false; }
+  })();
+
+  if (!hasCordisUse) {
+    await test('dsh041-cordis431-compat-skipped-on-pre-041-host', async () => {
+      assert.equal(hasCordisUse, false);
+    });
+  } else {
+    await test('dsh041-cordis431-ctx-use-hooks-command-and-patch-compat', async () => {
+      const baseTmp = process.env.WEAVE_TEST_ROOT ?? os.tmpdir();
+      const workDir = fs.mkdtempSync(path.join(baseTmp, 'weave-dsh041-'));
+      const prevHome = process.env.DSH_HOME;
+      process.env.DSH_HOME = workDir;
+      let ctx = null;
+      let hookCtx = null;
+      let cmdCtx = null;
+      let rt = null;
+      try {
+        // (a) Mount gate + engine via Cordis 4.3.1+ ctx.use and verify fiber lifecycle without FiberError.
+        ctx = new Context();
+        await ctx.use(SessionStore).await();
+        await ctx.use(PersistedSessionDataService).await();
+        await ctx.use(jsonlP, { root: path.join(workDir, 'sessions'), compression: 'none' }).await();
+        await ctx.use(SessionProjectionRegistry).await();
+        await ctx.use(TokenMeter).await();
+        await ctx.use(SystemPrompt).await();
+        await ctx.use(ToolsService).await();
+        await ctx.use(AgentRegistry).await();
+        await ctx.use(LlmRuntime).await();
+        const gateFiber = await ctx.use(gatePlugin, {
+          mode: 'replace',
+          engine: {},
+          storageDir: path.join(workDir, 'weave-state'),
+        });
+        const engineFiber = await ctx.use(enginePlugin, {
+          storageDir: path.join(workDir, 'weave-state'),
+          auto: true,
+        });
+        assert.equal(gateFiber.isLive, true);
+        assert.equal(gateFiber.isReady, true);
+        assert.equal(gateFiber.isDisposed, false);
+        assert.equal(engineFiber.isLive, true);
+        assert.equal(engineFiber.isReady, true);
+        assert.equal(engineFiber.isDisposed, false);
+        await engineFiber.dispose();
+        assert.equal(engineFiber.isDisposed, true);
+        assert.equal(engineFiber.isLive, false);
+        await gateFiber.dispose();
+        assert.equal(gateFiber.isDisposed, true);
+        assert.equal(gateFiber.isLive, false);
+
+        // (b) Cordis 4.3.1+ ctx.serial bails on false; Weave's events.dispatch hook bus must still run later listeners.
+        hookCtx = new Context();
+        hookCtx.on(PRE_COMPACT_EVENT, () => false);
+        hookCtx.on(PRE_COMPACT_EVENT, () => ({ additionalContext: 'keep-second-listener' }));
+        assert.equal(await hookCtx.serial(PRE_COMPACT_EVENT, {}), false);
+        rt = createWeaveRuntime(hookCtx, {
+          progressTracker: {},
+          backupStore: null,
+          getSessions: () => null,
+          getLlm: () => null,
+          services: {},
+          summaryConfigPath: path.join(workDir, 'summary-config.json'),
+        });
+        const hookOutcome = await runPreCompactHooks(hookCtx, {}, { bus: rt.runtime.hookBus });
+        assert.equal(hookOutcome.cancelled, false);
+        assert.equal(hookOutcome.additionalContext, 'keep-second-listener');
+
+        // (c) Real Cordis 4.3.1+ fiber disposed while dsh-command-compact import is pending must not throw FiberError.
+        cmdCtx = new Context();
+        const hostCmdMod = await load('@deepseek-ai/dsh-command-compact/lib/index.js');
+        let resolveImport;
+        let effectCalls = 0;
+        let applyPromise;
+        const cmdFiber = cmdCtx.use({
+          name: 'weave-cmd-dispose-test',
+          apply(inner) {
+            const proxy = {
+              fiber: inner.fiber,
+              loader: {
+                import: () => new Promise((resolve) => {
+                  resolveImport = () => resolve(hostCmdMod);
+                }),
+              },
+              commands: { register() { throw new Error('must not register after dispose'); } },
+              effect() { effectCalls += 1; },
+            };
+            applyPromise = applyCompactCommand(proxy);
+          },
+        });
+        await cmdFiber;
+        assert.equal(cmdFiber.isDisposed, false);
+        await cmdFiber.dispose();
+        assert.equal(cmdFiber.isDisposed, true);
+        assert.equal(cmdFiber.isLive, false);
+        resolveImport();
+        assert.equal(await applyPromise, undefined);
+        assert.equal(effectCalls, 0);
+
+        // (d) Manifest compatibility + cordis.patch.yml against 0.4.1-alpha.1 preset list (no preset-cordis) + @cordisjs/group.
+        const includeModPath = path.join(modules, '@deepseek-ai/cordis-plugin-include/lib/index.js');
+        const bootModPath = path.join(modules, '@deepseek-ai/dsh-app-boot/lib/index.js');
+        if (fs.existsSync(includeModPath) && fs.existsSync(bootModPath)) {
+          const { applyEntryPatches, parseEntryYaml } = await load('@deepseek-ai/cordis-plugin-include/lib/index.js');
+          const { evaluatePluginCompatibility } = await load('@deepseek-ai/dsh-app-boot/lib/index.js');
+          const weavePkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+          assert.equal(evaluatePluginCompatibility(weavePkg, {}, hostVersion), undefined);
+          const weavePatches = parseEntryYaml(fs.readFileSync(path.join(repoRoot, 'cordis.patch.yml'), 'utf8'));
+          const baseEntries = [
+            { id: 'preset-ptc', name: '@deepseek-ai/dsh-agent-preset', config: { id: 'ptc', plugins: [] } },
+            { id: 'preset-standard', name: '@deepseek-ai/dsh-agent-preset', config: { id: 'standard', availability: 'legacy', plugins: [] } },
+            { id: 'preset-chat', name: '@deepseek-ai/dsh-agent-preset', config: { id: 'chat', plugins: [] } },
+            { id: 'preset-minimal', name: '@deepseek-ai/dsh-agent-preset', config: { id: 'minimal', availability: 'hidden', plugins: [] } },
+          ];
+          const patched = applyEntryPatches(baseEntries, weavePatches).data;
+          assert.ok(patched.some((r) => r.id === 'compaction-weave-gate'));
+          assert.ok(!patched.some((r) => r.id === 'preset-cordis'));
+          assert.deepEqual(patched.find((r) => r.id === 'preset-ptc')?.inject, ['compactionWeaveGate']);
+        }
+        const aliasedGroup = {
+          id: 'compaction',
+          name: '@cordisjs/group',
+          config: [{ id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic' }],
+        };
+        assert.equal(hasNonOfficialCompactionEngine([aliasedGroup]), false);
+        const rewritten = renameOfficialRows([aliasedGroup], { auto: true });
+        assert.equal(rewritten?.plugins[0].config[0].name, 'dsh-compaction-weave/engine');
+      } finally {
+        rt?.dispose();
+        if (cmdCtx) await cmdCtx.fiber.dispose();
+        if (hookCtx) await hookCtx.fiber.dispose();
+        if (ctx) await ctx.fiber.dispose();
+        if (prevHome === undefined) delete process.env.DSH_HOME;
+        else process.env.DSH_HOME = prevHome;
+        fs.rmSync(workDir, { recursive: true, force: true });
+      }
+    });
+  }
 }
 
 console.log(JSON.stringify(results, null, 2));

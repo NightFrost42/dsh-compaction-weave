@@ -10,6 +10,7 @@ import { dumpAuditRejection } from '../lib/audit-reject.js';
 import { buildCompactionInstruction } from '../lib/prompt.js';
 import { EN_V2_SECTION_TITLES } from '../lib/validate.js';
 import {
+  apply as applyCompactCommand,
   decorateCompactCommand,
   parseCompactSubcommand,
 } from '../lib/command-compact.js';
@@ -1369,6 +1370,56 @@ await test('issue58-preset-owned-engine-detection-and-engineInactiveReason', asy
     if (priorHome === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = priorHome;
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+await test('dsh041-group-row-aliases-and-disposed-command-compact-apply', async () => {
+  const officialGroupVariants = [
+    { id: 'compaction', name: '@deepseek-ai/cordis-plugin-group', config: [{ id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic' }] },
+    { id: 'compaction', name: '@cordisjs/group', config: [{ id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic' }] },
+    { id: 'compaction', name: 'custom-group-wrapper', group: true, config: [{ id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic' }] },
+    { id: 'compaction', name: '@cordisjs/group', config: [] },
+    { id: 'compaction', name: '@deepseek-ai/cordis-plugin-group', config: [] },
+    { id: 'compaction', name: 'custom-group-wrapper', group: true, config: [] },
+  ];
+  for (const groupRow of officialGroupVariants) {
+    assert.equal(hasNonOfficialCompactionEngine([groupRow]), false, `official/empty group must not look custom: ${groupRow.name}`);
+    if (groupRow.config.length > 0) {
+      assert.equal(countEngineRows([groupRow]), 1);
+      const rewritten = renameOfficialRows([groupRow], { auto: true });
+      assert.equal(rewritten?.rewritten, 1);
+      assert.equal(rewritten?.plugins[0].config[0].name, 'dsh-compaction-weave/engine');
+    }
+  }
+  const customGroupVariants = [
+    { id: 'compaction', name: '@deepseek-ai/cordis-plugin-group', config: [{ id: 'custom-engine', name: 'dsh-custom-preset/compaction' }] },
+    { id: 'compaction', name: '@cordisjs/group', config: [{ id: 'custom-engine', name: 'dsh-custom-preset/compaction' }] },
+    { id: 'compaction', name: 'custom-group-wrapper', group: true, config: [{ id: 'custom-engine', name: 'dsh-custom-preset/compaction' }] },
+  ];
+  for (const groupRow of customGroupVariants) {
+    assert.equal(hasNonOfficialCompactionEngine([groupRow]), true, `custom engine inside group must be detected: ${groupRow.name}`);
+  }
+
+  for (const disposedFiber of [{ isDisposed: true, isLive: false }, { uid: null }]) {
+    let resolveImport;
+    let effectCalled = false;
+    let hostApplyCalled = false;
+    const ctxObj = {
+      fiber: { isDisposed: false, isLive: true, uid: 1 },
+      loader: {
+        import: () => new Promise((resolve) => {
+          resolveImport = () => resolve({ apply() { hostApplyCalled = true; } });
+        }),
+      },
+      commands: { register() { throw new Error('must not register after dispose'); } },
+      effect() { effectCalled = true; },
+    };
+    const pending = applyCompactCommand(ctxObj);
+    ctxObj.fiber = disposedFiber;
+    resolveImport();
+    assert.equal(await pending, undefined);
+    assert.equal(effectCalled, false);
+    assert.equal(hostApplyCalled, false);
   }
 });
 
