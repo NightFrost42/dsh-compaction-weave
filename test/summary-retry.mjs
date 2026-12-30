@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import {isNonSnippableCompactionError} from '../lib/bili-conflict.js';
 import {failureExplanation} from '../lib/failure-diagnostics.js';
-import {isOutputTokenTruncationError,isUnavailableIndependentTarget,summarizeWithChain} from '../lib/summary.js';
+import {getReasoningRouteHint,isOutputTokenTruncationError,isUnavailableIndependentTarget,summarizeWithChain} from '../lib/summary.js';
 import {resolveSummaryCapacity} from '../lib/summary-budget.js';
 import {SummaryAssembler} from '../lib/meter.js';
-import {isExplicitHttp4xxError,retryableSummaryError,waitForSummaryRetry} from '../lib/summary-retry.js';
+import {isExplicitHttp4xxError,isZeroOutputOpaquePiAiError,retryableSummaryError,waitForSummaryRetry} from '../lib/summary-retry.js';
 import {WeaveCompactionEngine} from '../lib/engine.js';
 const results=[];async function test(name,fn){try{await fn();results.push({name,pass:true});}catch(error){results.push({name,pass:false,error:error.message,stack:error.stack});}}
 const err=(code,extras={})=>Object.assign(new Error(code),{code,...extras});
@@ -38,6 +38,516 @@ for (const [code, message] of [
 function fixture(respond,options={}){
  const calls=[];const args={ctx:{llm:{async *stream(o){calls.push(o);const r=respond(calls.length,o);if(r instanceof Error)throw r;if(r==='partial-reset'){yield {type:'text-delta',text:'REJECTED_PARTIAL'};throw err('ECONNRESET');}yield {type:'text-delta',text:r};yield {type:'usage',usage:{inputTokens:12,outputTokens:3}};yield {type:'finish',kind:'stop'};}}},agent:{session:{id:'retry-fixture'}},input:{messages:[{role:'user',content:[{type:'text',text:'Stable source. Never change production data.'}]}]},chain:{targets:[{provider:'fixture',model:'test'}]},options:{maxTokens:1024,timeoutMs:5000,language:'en',retryDelayMs:0,...options},signal:new AbortController().signal};return {args,calls};
 }
+const opaqueMessage = 'The request could not be processed. Please check the request parameters.';
+const opaqueError = (fields = {}) => err('PI_AI_ERROR', { message: opaqueMessage, ...fields });
+const zeroOutput = { textChars: 0, reasoningChars: 0 };
+const autoEffort = {
+  summaryReasoningEffort: 'auto',
+  primary: { provider: 'fixture', model: 'test', reasoningEffort: 'high' },
+  retryCount: 2,
+};
+const sentEfforts = (calls) => calls.map((opts) => 'reasoningEffort' in opts ? opts.reasoningEffort : 'omitted');
+
+function opaqueStreamFixture(failureCount, options = {}, partial = undefined) {
+  const steps = [], delays = [], times = [];
+  const f = fixture(() => 'accepted', {
+    ...autoEffort,
+    afterRequest: (meta) => steps.push(meta),
+    beforeRetryDelay: ({ attempt }) => delays.push(attempt),
+    ...options,
+  });
+  f.args.ctx.llm.stream = async function* (opts) {
+    f.calls.push(opts);
+    times.push(performance.now());
+    if (f.calls.length <= failureCount) {
+      if (partial) yield partial;
+      yield { type: 'finish', reason: { kind: 'error', failure: { code: 'PI_AI_ERROR', message: opaqueMessage } } };
+      return;
+    }
+    yield { type: 'text-delta', text: 'accepted' };
+    yield { type: 'finish', kind: 'stop' };
+  };
+  return { ...f, steps, delays, times };
+}
+
+await test('opaque-rescue-bypasses-higher-default-once-without-caching', async () => {
+  const f = opaqueStreamFixture(1, { retryCount: 0 });
+  f.args.ctx.llm.resolveModelInfo = async () => ({
+    reasoning: { efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+  });
+  const result = await summarizeWithChain(f.args);
+  assert.equal(result.rawText, 'accepted');
+  assert.equal(result.streamDispatches, 2);
+  assert.deepEqual(sentEfforts(f.calls), ['low', 'omitted']);
+  assert.deepEqual(f.delays, []);
+  assert.deepEqual(f.steps.map((s) => [s.streamStep, s.appliedEffort, s.effortReason, s.errorCode]), [
+    [1, 'low', 'policy', 'PI_AI_ERROR'],
+    [2, 'omitted', 'opaque-error-omit-rescue', null],
+  ]);
+  assert.deepEqual(f.calls[0].messages, f.calls[1].messages);
+  await summarizeWithChain(f.args);
+  assert.deepEqual(sentEfforts(f.calls), ['low', 'omitted', 'low']);
+  assert.equal(f.steps[2].effortReason, 'policy');
+});
+
+await test('opaque-rescue-skips-minimal-and-none', async () => {
+  const f = opaqueStreamFixture(1);
+  f.args.ctx.llm.resolveModelInfo = async () => ({ reasoning: { efforts: ['low', 'minimal', 'none'] } });
+  assert.equal((await summarizeWithChain(f.args)).rawText, 'accepted');
+  assert.deepEqual(sentEfforts(f.calls), ['low', 'omitted']);
+  assert.deepEqual(f.delays, []);
+});
+
+for (const failures of [2, 3]) await test('opaque-omit-carries-across-' + (failures - 1) + '-backoffs-only', async () => {
+  const f = opaqueStreamFixture(failures, { retryDelayMs: 40 });
+  const result = await summarizeWithChain(f.args);
+  assert.equal(result.rawText, 'accepted');
+  assert.equal(result.retryDiagnostics.transportRetries, failures - 1);
+  const expected = ['low', ...Array(failures).fill('omitted')];
+  assert.deepEqual(sentEfforts(f.calls), expected);
+  assert.deepEqual(f.delays, failures === 2 ? [2] : [2, 3]);
+  assert.ok(f.times[2] - f.times[1] >= 30);
+  assert.deepEqual(f.steps.slice(1).map((s) => s.effortReason), Array(failures).fill('opaque-error-omit-rescue'));
+  await summarizeWithChain(f.args);
+  assert.deepEqual(sentEfforts(f.calls), [...expected, 'low']);
+});
+
+await test('opaque-initial-omission-retries-only-with-backoff', async () => {
+  const f = opaqueStreamFixture(1, { primary: undefined, retryDelayMs: 40 });
+  assert.equal((await summarizeWithChain(f.args)).rawText, 'accepted');
+  assert.deepEqual(sentEfforts(f.calls), ['omitted', 'omitted']);
+  assert.deepEqual(f.delays, [2]);
+  assert.ok(f.times[1] - f.times[0] >= 30);
+  assert.deepEqual(f.steps.map((s) => s.streamStep), [1, 1]);
+});
+
+await test('opaque-persistent-failure-allows-only-one-extra-dispatch', async () => {
+  const f = opaqueStreamFixture(Infinity);
+  await assert.rejects(summarizeWithChain(f.args), {
+    summaryAttempts: 3, summaryAttemptLimit: 3, summaryRetryExhausted: true, recoverable: false,
+  });
+  assert.deepEqual(sentEfforts(f.calls), ['low', 'omitted', 'omitted', 'omitted']);
+  assert.deepEqual(f.steps.map((s) => s.streamStep), [1, 2, 1, 1]);
+  assert.deepEqual(f.delays, [2, 3]);
+});
+
+for (const retryCount of [0, 2]) await test('opaque-initial-omission-exhausts-budget-' + retryCount, async () => {
+  const f = opaqueStreamFixture(Infinity, { primary: undefined, retryCount });
+  await assert.rejects(summarizeWithChain(f.args), {
+    summaryAttempts: retryCount + 1, summaryAttemptLimit: retryCount + 1,
+    summaryRetryExhausted: true, recoverable: false,
+  });
+  assert.deepEqual(sentEfforts(f.calls), Array(retryCount + 1).fill('omitted'));
+  assert.equal(f.delays.length, retryCount);
+});
+
+await test('opaque-frozen-synchronous-stream-error-is-cloned-for-rescue', async () => {
+  const f = fixture(() => 'accepted', autoEffort);
+  const stream = f.args.ctx.llm.stream;
+  let frozen;
+  f.args.ctx.llm.stream = (opts) => {
+    if (f.calls.length) return stream(opts);
+    f.calls.push(opts);
+    frozen = Object.freeze(opaqueError());
+    throw frozen;
+  };
+  assert.equal((await summarizeWithChain(f.args)).rawText, 'accepted');
+  assert.deepEqual(sentEfforts(f.calls), ['low', 'omitted']);
+  assert.equal('textChars' in frozen, false);
+});
+
+await test('explicit-unsupported-effort-still-uses-and-caches-the-ladder-before-opaque-rescue', async () => {
+  const steps = [];
+  const f = fixture((n) => {
+    if (n === 1) return opaqueError({ message: 'Unsupported reasoning effort' });
+    if (n === 2) return opaqueError();
+    return 'accepted';
+  }, { ...autoEffort, afterRequest: (meta) => steps.push(meta.effortReason) });
+  await summarizeWithChain(f.args);
+  assert.deepEqual(sentEfforts(f.calls), ['low', 'minimal', 'omitted']);
+  assert.deepEqual(steps, ['policy', 'unsupported-fallback', 'opaque-error-omit-rescue']);
+  await summarizeWithChain(f.args);
+  assert.equal(f.calls[3].reasoningEffort, 'minimal');
+});
+
+await test('opaque-predicate-requires-exact-code-and-numeric-zero-telemetry', () => {
+  for (const error of [
+    opaqueError({ ...zeroOutput, message: 'req-400-abc', status: 200 }),
+    opaqueError({ diagnostics: { ...zeroOutput, reasoningTokens: 0 } }),
+    opaqueError({ textChars: 0, diagnostics: { reasoningChars: 0 } }),
+    { ...zeroOutput, failure: { code: 'PI_AI_ERROR' }, reasoningTokens: 0 },
+    { ...zeroOutput, code: '', cause: { cause: opaqueError() }, status: '', httpStatus: null },
+  ]) {
+    assert.equal(isZeroOutputOpaquePiAiError(error), true);
+    assert.equal(retryableSummaryError(error), true);
+  }
+  for (const error of [
+    null, 'PI_AI_ERROR', opaqueError(), opaqueError({ textChars: 0 }), opaqueError({ reasoningChars: 0 }),
+    opaqueError({ textChars: '0', reasoningChars: 0 }), opaqueError({ textChars: 0, reasoningChars: null }),
+    opaqueError({ diagnostics: zeroOutput, reasoningTokens: 1 }),
+    opaqueError({ diagnostics: { ...zeroOutput, reasoningTokens: null } }),
+    opaqueError({ diagnostics: { ...zeroOutput, reasoningTokens: NaN } }),
+    { ...zeroOutput, failureCode: 'PI_AI_ERROR' }, { ...zeroOutput, cause: { failure: opaqueError() } },
+    { ...zeroOutput, failures: [opaqueError()] }, { ...zeroOutput, failure: { cause: opaqueError() } },
+    err('INVALID_REQUEST', { ...zeroOutput, cause: opaqueError(), failure: opaqueError() }),
+    ...['0', -1, 1, NaN].map((reasoningTokens) => opaqueError({ ...zeroOutput, reasoningTokens })),
+    ...['observedReasoning', 'zeroTextReasoning', 'sawToolCall'].map((key) => opaqueError({ ...zeroOutput, [key]: true })),
+  ]) {
+    assert.equal(isZeroOutputOpaquePiAiError(error), false);
+    assert.equal(retryableSummaryError(error), false);
+  }
+});
+
+await test('opaque-predicate-bounds-cycles-and-inspects-shared-failure-and-cause', () => {
+  const wrapper = { ...zeroOutput };
+  let node = wrapper;
+  for (let depth = 1; depth <= 6; depth++) {
+    node.cause = {};
+    node.failure = node.cause;
+    node = node.cause;
+  }
+  node.cause = opaqueError();
+  assert.equal(isZeroOutputOpaquePiAiError(wrapper), true);
+  node.cause.failureCode = 'QUOTA';
+  assert.equal(isZeroOutputOpaquePiAiError(wrapper), false);
+  node.code = 'PI_AI_ERROR';
+  node.cause = wrapper;
+  node.failure = node;
+  assert.equal(isZeroOutputOpaquePiAiError(wrapper), true);
+  node.failure = { failureCodes: ['ACCOUNT_QUOTA'] };
+  assert.equal(isZeroOutputOpaquePiAiError(wrapper), false);
+  node.failure = { httpStatus: '503' };
+  assert.equal(isZeroOutputOpaquePiAiError(wrapper), false);
+  const bounded = opaqueError({ ...zeroOutput, failures: Array.from({ length: 31 }, () => ({})) });
+  bounded.failures[0].cause = bounded;
+  assert.equal(isZeroOutputOpaquePiAiError(bounded), true);
+  bounded.failures[0].failure = {};
+  assert.equal(isZeroOutputOpaquePiAiError(bounded), false);
+});
+
+await test('opaque-contradictory-diagnostics-and-frozen-output-block-rescue', async () => {
+  for (const key of ['textChars', 'reasoningChars', 'reasoningTokens']) {
+    for (const value of [35, '0', NaN, null, undefined]) {
+      const error = opaqueError({ ...zeroOutput, reasoningTokens: 0, diagnostics: { [key]: value } });
+      assert.equal(isZeroOutputOpaquePiAiError(error), false);
+      assert.equal(retryableSummaryError(error), false);
+    }
+  }
+  for (const fields of [
+    { textChars: 1 }, { reasoningChars: 1 }, { reasoningTokens: 35 },
+    { observedReasoning: true }, { zeroTextReasoning: true }, { sawToolCall: true },
+    { ...zeroOutput, diagnostics: { reasoningTokens: 35 } },
+  ]) {
+    const f = fixture(() => Object.freeze(opaqueError(fields)), autoEffort);
+    await assert.rejects(summarizeWithChain(f.args), (error) => {
+      for (const [key, value] of Object.entries(fields)) assert.deepEqual(error.cause[key], value);
+      assert.equal(isZeroOutputOpaquePiAiError(error.cause), false);
+      return true;
+    });
+    assert.deepEqual(sentEfforts(f.calls), ['low']);
+  }
+});
+
+await test('opaque-predicate-excludes-aborts-and-timeouts-without-changing-transport-rules', () => {
+  for (const name of ['AbortError', 'TimeoutError', 'APIConnectionTimeoutError']) {
+    assert.equal(isZeroOutputOpaquePiAiError(opaqueError({ ...zeroOutput, cause: { name } })), false);
+  }
+  for (const code of ['ABORTED', 'CANCELLED', 'CANCELED', 'SUMMARY_TIMEOUT', 'TIMEOUT', 'ETIMEDOUT',
+    'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UNSUPPORTED_REASONING_EFFORT']) {
+    assert.equal(isZeroOutputOpaquePiAiError(opaqueError({ ...zeroOutput, failure: { code } })), false);
+  }
+  for (const message of ['aborted', 'cancelled', 'canceled', 'timed out', 'timeout']) {
+    assert.equal(isZeroOutputOpaquePiAiError(opaqueError({ ...zeroOutput, cause: { failure: { message } } })), false);
+  }
+  assert.equal(retryableSummaryError(opaqueError({ ...zeroOutput, cause: err('ETIMEDOUT') })), true);
+});
+
+async function assertFastFailure(makeError) {
+  const error = Object.assign(makeError(), zeroOutput);
+  assert.equal(isZeroOutputOpaquePiAiError(error), false);
+  assert.equal(retryableSummaryError(error), false);
+  const f = fixture(() => makeError(), autoEffort);
+  await assert.rejects(summarizeWithChain(f.args));
+  assert.deepEqual(sentEfforts(f.calls), ['low']);
+}
+
+for (const status of [400, 401, 402, 403, 404, 405, 413, 422]) await test('opaque-http-fast-fail-' + status, async () => {
+  for (const makeFields of [
+    () => ({ status }), () => ({ httpStatus: status }), () => ({ statusCode: String(status) }),
+    () => ({ response: { status } }), () => ({ failure: { status } }), () => ({ cause: { status } }),
+    () => ({ status: 200, failure: { statusCode: String(status) } }),
+    () => ({ cause: { status: '', failure: { httpStatus: status } } }),
+    () => ({ message: 'HTTP ' + status }), () => ({ failure: { message: 'status_code=' + status } }),
+  ]) await assertFastFailure(() => opaqueError(makeFields()));
+});
+
+for (const code of [
+  'invalid_api_key', 'AUTHENTICATION', 'PERMISSION_DENIED', 'FORBIDDEN', 'CREDENTIALS',
+  'QUOTA', 'INSUFFICIENT_QUOTA', 'PAYMENT_REQUIRED', 'model_not_found', 'CONTENT_POLICY', 'SAFETY',
+  'context_length_exceeded', 'UNSUPPORTED_CONTENT', 'IMAGE_OFFLOAD_REQUIRED', 'BILI_COEXISTENCE_CONFLICT',
+  'INVALID_REQUEST', 'INVALID_REQUEST_ERROR',
+]) await test('opaque-excluded-code-' + code, async () => {
+  await assertFastFailure(() => opaqueError({ cause: { code } }));
+  await assertFastFailure(() => opaqueError({ failure: { code } }));
+  await assertFastFailure(() => opaqueError({ failureCode: code }));
+  await assertFastFailure(() => opaqueError({ cause: { failure: { code } } }));
+  await assertFastFailure(() => opaqueError({ cause: { failureCodes: ['OTHER', code] } }));
+});
+
+for (const message of [
+  'invalid_api_key', 'authentication', 'unauthorized', 'permission_denied', 'forbidden',
+  'insufficient_quota', 'billing', 'payment required', 'model_not_found', 'model does not exist',
+  'content_policy', 'safety', 'context_length_exceeded', 'context window exceeded', 'does not support image', '400 Bad Request',
+  'HTTP 400: image exceeds maximum width of 2000 pixels', 'preflight_compress_failed',
+  'deferred response for this model is not supported',
+  '400 {"error":{"type":"invalid_request_error","message":"Unsupported parameter"}}',
+  '401 Incorrect API key provided', '403 Access not configured', 'HTTP 409 Conflict', 'HTTP 415 Unsupported Media Type',
+  'HTTP/1.1 401 Invalid credentials', 'Error code: 400 - {"error":{"type":"invalid_request_error"}}',
+  ' 401 Incorrect API key provided',
+  'status code: 451', 'upstream: 409: Conflict', 'upstream\n415 ["unsupported"]', '501 Not Implemented',
+  'content_policy_violation', 'blocked_content_policy_error', 'blocked_policy_violation_error',
+  'blocked_content_filter_error', 'blocked_safety_error', 'blocked_moderation_error',
+]) await test('opaque-excluded-message-' + message, async () => {
+  await assertFastFailure(() => opaqueError({ message }));
+  await assertFastFailure(() => opaqueError({ cause: { failure: { message } } }));
+});
+
+await test('opaque-hyphenated-request-id-is-not-an-http-status', async () => {
+  const message = 'The request could not be processed (req-400-abc).';
+  assert.equal(isZeroOutputOpaquePiAiError(opaqueError({ ...zeroOutput, message })), true);
+  const f = fixture((n) => n === 1 ? opaqueError({ message }) : 'accepted', { ...autoEffort, retryCount: 0 });
+  assert.equal((await summarizeWithChain(f.args)).rawText, 'accepted');
+  assert.deepEqual(sentEfforts(f.calls), ['low', 'omitted']);
+});
+
+await test('opaque-inspects-deep-causes-and-failure-branches', async () => {
+  for (const code of ['AUTH', 'QUOTA', 'ABORTED']) {
+    await assertFastFailure(() => opaqueError({ failures: [{ code }] }));
+    await assertFastFailure(() => opaqueError({ failure: { cause: { code } } }));
+  }
+  await assertFastFailure(() => opaqueError({ cause: { failures: [{ failure: { cause: { status: 401 } } }] } }));
+  await assertFastFailure(() => {
+    let cause = { code: 'INVALID_REQUEST' };
+    for (let i = 0; i < 6; i++) cause = { cause };
+    return opaqueError({ cause });
+  });
+});
+
+for (const code of ['MAX_TOKENS', 'INCOMPLETE']) await test('opaque-wrapped-truncation-escalation-' + code, async () => {
+  const wrapped = () => opaqueError({ cause: code === 'MAX_TOKENS' ? err(code) : err(code, { message: 'max_output_tokens' }) });
+  const error = Object.assign(wrapped(), zeroOutput);
+  if (code === 'MAX_TOKENS') {
+    assert.equal(isZeroOutputOpaquePiAiError(error), false);
+    assert.equal(retryableSummaryError(error), false);
+  }
+  assert.equal(isOutputTokenTruncationError(error), true);
+  const f = fixture((n) => n === 1 ? wrapped() : 'accepted', { ...autoEffort, maxTokens: 8192 });
+  const result = await summarizeWithChain(f.args);
+  assert.equal(result.rawText, 'accepted');
+  assert.deepEqual(sentEfforts(f.calls), ['low', 'none']);
+  assert.deepEqual(f.calls.map((o) => o.maxTokens), [8192, 16384]);
+  assert.equal(result.retryDiagnostics.transportRetries, 0);
+});
+
+await test('invalid-request-never-gains-opaque-retries', async () => {
+  for (const status of [undefined, 400]) {
+    await assertFastFailure(() => err('INVALID_REQUEST', { message: opaqueMessage, status, cause: opaqueError() }));
+  }
+});
+
+for (const [field, partial] of [
+  ['textChars', { type: 'text-delta', text: 'x' }],
+  ['reasoningChars', { type: 'reasoning-delta', text: 'x' }],
+  ['reasoningTokens', { type: 'usage', usage: { reasoningTokens: 1 } }],
+  ['sawToolCall', { type: 'tool-call', name: 'example' }],
+]) await test('opaque-partial-output-fast-fail-' + field, async () => {
+  const f = opaqueStreamFixture(Infinity, {}, partial);
+  await assert.rejects(summarizeWithChain(f.args), (error) => {
+    assert.equal(error.cause.code, 'PI_AI_ERROR');
+    assert.equal(error.cause[field], field === 'sawToolCall' ? true : 1);
+    assert.equal(isZeroOutputOpaquePiAiError(error.cause), false);
+    assert.equal(retryableSummaryError(error.cause), false);
+    return true;
+  });
+  assert.deepEqual(sentEfforts(f.calls), ['low']);
+  assert.deepEqual(f.delays, []);
+});
+
+await test('opaque-finish-failure-telemetry-blocks-rescue', async () => {
+  for (const fields of [
+    { textChars: 5 }, { reasoningChars: 5 }, { reasoningTokens: 5 },
+    { observedReasoning: true }, { zeroTextReasoning: true }, { sawToolCall: true },
+  ]) {
+    const failure = { code: 'PI_AI_ERROR', message: opaqueMessage, ...fields };
+    assert.equal(isZeroOutputOpaquePiAiError(opaqueError({ ...zeroOutput, failure })), false);
+    const f = fixture(() => 'accepted', autoEffort);
+    f.args.ctx.llm.stream = async function* (opts) {
+      f.calls.push(opts);
+      yield { type: 'finish', reason: { kind: 'error', failure: { ...failure } } };
+    };
+    await assert.rejects(summarizeWithChain(f.args), { summaryAttempts: 1 });
+    assert.deepEqual(sentEfforts(f.calls), ['low']);
+  }
+});
+
+await test('opaque-reused-zero-output-error-after-live-partial-stops-once', async () => {
+  const shared = opaqueError();
+  const f = fixture((n) => n === 1 ? shared : 'accepted', autoEffort);
+  assert.equal((await summarizeWithChain(f.args)).rawText, 'accepted');
+  assert.deepEqual(sentEfforts(f.calls), ['low', 'omitted']);
+  assert.equal(shared.textChars, 0);
+  f.args.ctx.llm.stream = async function* (opts) {
+    f.calls.push(opts);
+    yield { type: 'text-delta', text: 'partial' };
+    throw shared;
+  };
+  await assert.rejects(summarizeWithChain(f.args), { summaryAttempts: 1, textChars: 7 });
+  assert.deepEqual(sentEfforts(f.calls.slice(2)), ['low']);
+});
+
+for (const [label, makeFields] of [
+  ...['Rate limit exceeded. Please try again later.', 'Too Many Requests', 'Exceeded RPM quota for model', 'TPM limit hit']
+    .map((message) => [message, () => ({ message })]),
+  ['cause-message', () => ({ cause: { message: 'provider rate limit reached' } })],
+  ['cause-code', () => ({ cause: { code: 'rate_limit_exceeded' } })],
+  ['type', () => ({ type: 'rate_limit_error' })],
+  ['failureCode', () => ({ failureCode: 'too_many_requests' })],
+  ['failureCodes', () => ({ failureCodes: ['OTHER', 'rate-limit-exceeded'] })],
+]) await test('opaque-statusless-rate-limit-' + label, async () => {
+  const error = opaqueError({ ...zeroOutput, ...makeFields() });
+  assert.equal(isZeroOutputOpaquePiAiError(error), false);
+  assert.equal(retryableSummaryError(error), false);
+  for (const retryCount of [0, 2]) {
+    const failures = [];
+    const f = fixture(() => opaqueError(makeFields()), {
+      ...autoEffort, retryCount,
+      onAttemptError: (e, { attempt }) => failures.push([attempt, e.code]),
+    });
+    await assert.rejects(summarizeWithChain(f.args), { summaryAttempts: 1, summaryRetryExhausted: false });
+    assert.deepEqual(sentEfforts(f.calls), ['low']);
+    assert.deepEqual(failures, [[1, 'PI_AI_ERROR']]);
+  }
+});
+
+for (const [label, makeFields] of [
+  [429, () => ({ status: 429 })], [503, () => ({ status: 503 })],
+  ...['RATE_LIMIT', 'SERVER', 'ECONNRESET'].map((code) => [code, () => ({ cause: err(code) })]),
+  ...['HTTP 429', 'HTTP 503', '429 Too Many Requests', '503 Service Unavailable', 'fetch failed']
+    .map((message) => [message, () => ({ message })]),
+]) await test('opaque-transport-keeps-effort-' + label, async () => {
+  const error = opaqueError({ ...zeroOutput, ...makeFields() });
+  assert.equal(isZeroOutputOpaquePiAiError(error), false);
+  assert.equal(retryableSummaryError(error), true);
+  for (const retryCount of [0, 1]) {
+    const times = [], failures = [], delays = [];
+    const f = fixture((n) => {
+      times.push(performance.now());
+      return n === 1 ? opaqueError(makeFields()) : 'accepted';
+    }, {
+      ...autoEffort, retryCount, retryDelayMs: 50,
+      onAttemptError: (e, { attempt }) => failures.push([attempt, e.code]),
+      beforeRetryDelay: ({ attempt }) => delays.push(attempt),
+    });
+    if (retryCount === 0) {
+      await assert.rejects(summarizeWithChain(f.args), (e) =>
+        e.summaryAttempts === 1 && e.summaryRetryExhausted && e.retryDiagnostics.transportRetries === 0);
+      assert.deepEqual(sentEfforts(f.calls), ['low']);
+      assert.deepEqual(delays, []);
+    } else {
+      const result = await summarizeWithChain(f.args);
+      assert.equal(result.rawText, 'accepted');
+      assert.equal(result.retryDiagnostics.transportRetries, 1);
+      assert.deepEqual(sentEfforts(f.calls), ['low', 'low']);
+      assert.deepEqual(delays, [2]);
+      assert.ok(times[1] - times[0] >= 40);
+    }
+    assert.deepEqual(failures, [[1, 'PI_AI_ERROR']]);
+  }
+});
+
+await test('opaque-failure-only-server-does-not-add-a-transport-retry', async () => {
+  await assertFastFailure(() => opaqueError({ failure: { code: 'SERVER' } }));
+});
+
+await test('opaque-omit-preference-never-leaks-through-a-shared-provider-error', async () => {
+  const shared = err('RATE_LIMIT');
+  const f = fixture((n) => {
+    if (n === 1) return opaqueError();
+    if (n === 2 || n === 4) return shared;
+    return 'accepted';
+  }, autoEffort);
+  assert.equal((await summarizeWithChain(f.args)).rawText, 'accepted');
+  assert.deepEqual(sentEfforts(f.calls), ['low', 'omitted', 'omitted']);
+  assert.equal('preferOmitReasoningEffortOnRetry' in shared, false);
+  assert.equal((await summarizeWithChain(f.args)).rawText, 'accepted');
+  assert.deepEqual(sentEfforts(f.calls.slice(3)), ['low', 'low']);
+});
+
+await test('opaque-omission-after-reasoning-rescue-does-not-cache-none', async () => {
+  const f = fixture((n) => {
+    if (n === 1) return opaqueError({ textChars: 0, reasoningChars: 4000 });
+    if (n === 2) return opaqueError();
+    return 'accepted';
+  }, autoEffort);
+  assert.equal((await summarizeWithChain(f.args)).rawText, 'accepted');
+  assert.deepEqual(sentEfforts(f.calls), ['low', 'none', 'omitted']);
+  const hint = getReasoningRouteHint(f.args.ctx.llm, 'fixture/test');
+  assert.equal(hint?.preferEffortNone, undefined);
+  assert.equal(hint?.minMaxTokens, 24576);
+  await summarizeWithChain(f.args);
+  assert.equal(f.calls[3].reasoningEffort, 'low');
+});
+
+await test('opaque-omission-survives-same-target-validation-repair', async () => {
+  let validations = 0;
+  const f = opaqueStreamFixture(1, {
+    validate: () => ++validations === 1 ? { ok: false, code: 'SUMMARY_STRUCTURE_INVALID' } : { ok: true },
+  });
+  const result = await summarizeWithChain(f.args);
+  assert.equal(result.rawText, 'accepted');
+  assert.deepEqual(sentEfforts(f.calls), ['low', 'omitted', 'omitted']);
+  assert.deepEqual(f.delays, [2]);
+  assert.equal(f.steps[2].effortReason, 'opaque-error-omit-rescue');
+  assert.equal(result.retryDiagnostics.transportRetries, 0);
+  assert.equal(getReasoningRouteHint(f.args.ctx.llm, 'fixture/test'), null);
+  await summarizeWithChain(f.args);
+  assert.equal(f.calls[3].reasoningEffort, 'low');
+});
+
+await test('opaque-caller-abort-prevents-omit-and-backoff', async () => {
+  const controller = new AbortController();
+  const f = fixture(() => {
+    controller.abort(err('ABORTED'));
+    return opaqueError({ ...zeroOutput });
+  }, autoEffort);
+  f.args.signal = controller.signal;
+  await assert.rejects(summarizeWithChain(f.args));
+  assert.deepEqual(sentEfforts(f.calls), ['low']);
+});
+
+await test('opaque-composed-guard-defers-to-upstream-and-offload-classifiers', async () => {
+  for (const [fields, opaque] of [
+    [{ message: 'single edge of image exceeds 2000 px' }, true],
+    [{ failures: [{ code: 'IMAGE_OFFLOAD_REQUIRED' }] }, false],
+  ]) {
+    assert.equal(isZeroOutputOpaquePiAiError(opaqueError({ ...zeroOutput, ...fields })), opaque);
+    const f = fixture(() => opaqueError(fields), autoEffort);
+    await assert.rejects(summarizeWithChain(f.args), { recoverable: true });
+    assert.deepEqual(sentEfforts(f.calls), ['low']);
+  }
+});
+
+await test('opaque-composed-guard-preserves-image-stripping-when-input-has-images', async () => {
+  const f = fixture((n) => n === 1 ? opaqueError({ failures: [{ code: 'UNSUPPORTED_CONTENT' }] }) : 'accepted', autoEffort);
+  f.args.input.messages[0].content.push({ type: 'image', data: 'AQID', mimeType: 'image/png' });
+  const result = await summarizeWithChain(f.args);
+  assert.equal(result.rawText, 'accepted');
+  assert.equal(result.retryDiagnostics.transportRetries, 0);
+  assert.deepEqual(sentEfforts(f.calls), ['low', 'low']);
+  assert.deepEqual(f.calls.map((call) => call.messages.some((m) =>
+    Array.isArray(m.content) && m.content.some((b) => b.type === 'image'))), [true, false]);
+});
+
 for(const code of ['SUMMARY_TIMEOUT','TIMEOUT','TRANSPORT','UND_ERR_BODY_TIMEOUT','ECONNRESET','EAI_AGAIN','EMPTY_SUMMARY'])await test(code+'-two-failures-then-success',async()=>{
  const f=fixture(n=>n<3?err(code,{timeoutMs:5000}):'accepted');const r=await summarizeWithChain(f.args);assert.equal(r.rawText,'accepted');assert.equal(f.calls.length,3);assert.equal(f.calls[0].maxTokens,1024);
 });
