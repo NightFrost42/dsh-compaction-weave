@@ -516,6 +516,77 @@ await test('decompressed-scan-cap-exceeds-64mib-while-physical-zstd-stays-under-
   });
 });
 
+await test('issue-102-zstd-stream-listeners-symmetric-and-multi-chunk-clean', async () => {
+  const source = await readFile(new URL('../lib/checkpoint-source.js', import.meta.url), 'utf8');
+  assert.equal(source.includes('decompressor.once('), false, 'decompressor.once( must not be mixed with decompressor.off(');
+  for (const eventName of ['error', 'end', 'close']) {
+    const onCount = source.split(`decompressor.on('${eventName}',`).length - 1;
+    const offCount = source.split(`decompressor.off('${eventName}',`).length - 1;
+    assert.ok(onCount >= 2, `expected at least 2 decompressor.on('${eventName}') registrations, got ${onCount}`);
+    assert.ok(offCount >= 2, `expected at least 2 decompressor.off('${eventName}') removals, got ${offCount}`);
+  }
+
+  // Exercise multiple 64 KiB compressed chunks and independent zstd frames.
+  const f = fixture();
+  await using root = await mkdtempDisposable(join(resolve(tmpdir()), 'weave-issue102-zstd-'));
+  const sessionId = 'session-issue102-multi-chunk';
+  const cwd = join(root.path, sessionId);
+  const header = { id: sessionId, timestamp: 1, cwd };
+  const noise = randomBytes(160 * 1024).toString('base64');
+  const paddingEvent = event(0, 'assistant/message', {
+    id: 'pad-0',
+    role: 'assistant',
+    content: [{ type: 'text', text: noise }],
+  });
+  const shiftedOrig = { ...f.original, seq: 1 };
+  const shiftedCp = {
+    ...f.checkpoint,
+    seq: 2,
+    data: {
+      ...f.checkpoint.data,
+      source: {
+        ...f.checkpoint.data.source,
+        memorySources: [{ ...f.ref, seq: 1 }],
+      },
+    },
+  };
+  const eventsBySeq = new Map([
+    [0, paddingEvent],
+    [1, { ...shiftedOrig, data: { ...shiftedOrig.data, content: textBlocks('', '') } }],
+    [2, shiftedCp],
+  ]);
+  const session = {
+    id: sessionId,
+    header,
+    cwd,
+    surface: { nodes: [0, 2] },
+    eventAt: (seq) => eventsBySeq.get(seq),
+    deriveEventMessage: (e) => e?.data?.message ?? e?.data,
+  };
+  const rawPart1 = Buffer.from([
+    JSON.stringify({ type: 'session', version: 4, ...header }),
+    JSON.stringify(paddingEvent),
+  ].join('\n') + '\n');
+  const rawPart2 = Buffer.from([
+    JSON.stringify(shiftedOrig),
+    JSON.stringify(shiftedCp),
+  ].join('\n') + '\n');
+  const compressed = Buffer.concat([zstdCompressSync(rawPart1), zstdCompressSync(rawPart2)]);
+  assert.ok(compressed.length > 128 * 1024, `expected >128 KiB compressed stream, got ${compressed.length}`);
+  await mkdir(cwd);
+  const path = join(cwd, 'session.v4.jsonl.zstd');
+  await writeFile(path, compressed, { flag: 'wx' });
+  const persistence = {
+    async stat() {
+      return { header: { ...header }, formatStatus: 'current', location: { kind: 'jsonl', path } };
+    },
+  };
+  await withVerifiedCheckpointSources({ session, persistence, signal: new AbortController().signal }, async () => {
+    const messages = collectInstructionMessages(session, session.surface.nodes);
+    assert.deepEqual(messages.map(({ seq, text }) => ({ seq, text })), [{ seq: 1, text: f.projection.text }]);
+  });
+});
+
 const passed = results.filter(result => result.pass).length;
 const failed = results.length - passed;
 console.log(JSON.stringify({ passed, failed, results }, null, 2));

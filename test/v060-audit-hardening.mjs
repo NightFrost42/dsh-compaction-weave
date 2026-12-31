@@ -56,7 +56,8 @@ import {
 } from '../lib/state.js';
 import { resolveSummaryTargets, summarizeWithChain, summarizeWithTarget } from '../lib/summary.js';
 import { capacityTokenLimit, resolveSummaryCapacity } from '../lib/summary-budget.js';
-import { handleSummaryConfigRpc, mergeSummaryConfig, readSummaryConfig } from '../lib/summary-config.js';
+import { serveSummaryConfigRpc } from '../lib/index-http-rpc.js';
+import { handleSummaryConfigRpc, MAX_BODY_BYTES, mergeSummaryConfig, readSummaryConfig } from '../lib/summary-config.js';
 import { retryableSummaryError } from '../lib/summary-retry.js';
 import { buildToolPreview, extractSalientProse } from '../lib/tool-preview.js';
 import { StockTransactionAdapter } from '../lib/transaction.js';
@@ -3843,6 +3844,114 @@ await test('577e0de-P2-5-settings-reload-aborts-prior-and-current-controller-on-
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(client.stateWrites, writes);
   } finally { client.unmount(); }
+});
+
+await test('issue-102-readBody-listener-cleanup-close-abort-and-oversized-drain', async () => {
+  const events = ['data', 'end', 'error', 'close'];
+  const assertZeroListeners = (req, label) => {
+    for (const ev of events) {
+      assert.equal(req.listenerCount(ev), 0, `${label}: expected 0 '${ev}' listeners, got ${req.listenerCount(ev)}`);
+    }
+  };
+  const makeReq = (extra = {}) => {
+    const req = new EventEmitter();
+    req.method = 'POST';
+    req.socket = { remoteAddress: '127.0.0.1' };
+    req.headers = {
+      host: '127.0.0.1:3000',
+      origin: 'http://127.0.0.1:3000',
+      'content-type': 'application/json',
+    };
+    req.destroyed = false;
+    req.complete = false;
+    req.resumeCalls = 0;
+    req.resume = () => { req.resumeCalls += 1; };
+    req.destroy = () => { req.destroyed = true; };
+    return Object.assign(req, extra);
+  };
+  const makeRes = (extra = {}) => {
+    const res = {
+      statusCode: 0,
+      headersSent: false,
+      destroyed: false,
+      writableEnded: false,
+      body: '',
+      setHeaderCalls: 0,
+      endCalls: 0,
+      setHeader() { res.setHeaderCalls += 1; },
+      end(chunk = '') {
+        res.endCalls += 1;
+        res.writableEnded = true;
+        res.headersSent = true;
+        res.body = String(chunk);
+      },
+    };
+    return Object.assign(res, extra);
+  };
+  const guardOpts = { hostPeer: { principal: { kind: 'owner' } } };
+
+  // 1) Normal POST resolves 200 and cleans up all listeners.
+  const okReq = makeReq();
+  const okRes = makeRes();
+  const okPromise = serveSummaryConfigRpc(okReq, okRes, async (p) => ({ echo: p }), guardOpts);
+  okReq.emit('data', Buffer.from('{"method":"ping"}'));
+  okReq.complete = true;
+  okReq.emit('end');
+  await okPromise;
+  assert.equal(okRes.statusCode, 200);
+  assert.deepEqual(JSON.parse(okRes.body), { ok: true, value: { echo: { method: 'ping' } } });
+  assertZeroListeners(okReq, 'normal');
+
+  // 2) Oversized POST rejects 413 without destroy(), resumes once, tolerates mid-drain error, and clears on close & end.
+  for (const terminal of ['close', 'end']) {
+    const bigReq = makeReq();
+    const bigRes = makeRes();
+    const bigPromise = serveSummaryConfigRpc(bigReq, bigRes, async () => { throw new Error('must not dispatch'); }, guardOpts);
+    bigReq.emit('data', Buffer.alloc(MAX_BODY_BYTES + 1, 0x61));
+    await bigPromise;
+    assert.equal(bigRes.statusCode, 413);
+    assert.equal(JSON.parse(bigRes.body).error?.code, 'payload-too-large');
+    assert.equal(bigReq.destroyed, false);
+    assert.equal(bigReq.resumeCalls, 1);
+    assert.equal(bigReq.listenerCount('data'), 0);
+    assert.doesNotThrow(() => bigReq.emit('error', new Error('late TCP reset during drain')));
+    bigReq.emit(terminal);
+    assertZeroListeners(bigReq, `oversized-${terminal}`);
+  }
+
+  // 3) Mid-body disconnect (data then close without end) settles cleanly without touching response.
+  const abortReq = makeReq();
+  const abortRes = makeRes({
+    destroyed: true,
+    setHeader() { throw new Error('response already closed'); },
+    end() { throw new Error('response already closed'); },
+  });
+  const abortPromise = serveSummaryConfigRpc(abortReq, abortRes, async () => { throw new Error('must not dispatch'); }, guardOpts);
+  abortReq.emit('data', Buffer.from('{"method":'));
+  abortReq.emit('close');
+  await abortPromise;
+  assert.equal(abortRes.setHeaderCalls, 0);
+  assert.equal(abortRes.endCalls, 0);
+  assertZeroListeners(abortReq, 'mid-body-close');
+
+  // 4) Already-destroyed request settles immediately with 0 listeners attached.
+  const deadReq = makeReq({ destroyed: true, complete: false });
+  const deadRes = makeRes();
+  await serveSummaryConfigRpc(deadReq, deadRes, async () => { throw new Error('must not dispatch'); }, guardOpts);
+  assert.equal(deadRes.setHeaderCalls, 0);
+  assert.equal(deadRes.endCalls, 0);
+  assertZeroListeners(deadReq, 'already-destroyed');
+
+  // 5) removeListener-only request stub (no .off) still cleans up cleanly.
+  const stubReq = makeReq();
+  stubReq.off = undefined;
+  const stubRes = makeRes();
+  const stubPromise = serveSummaryConfigRpc(stubReq, stubRes, async () => ({ ok: 1 }), guardOpts);
+  stubReq.emit('data', Buffer.from('{}'));
+  stubReq.emit('end');
+  await stubPromise;
+  assert.equal(stubRes.statusCode, 200);
+  assertZeroListeners(stubReq, 'removeListener-stub');
 });
 
 console.log(JSON.stringify({

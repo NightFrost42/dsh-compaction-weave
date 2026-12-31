@@ -162,5 +162,38 @@ await test('weave-status-does-not-guess-or-impair-compact-on-registration-confli
   assert.ok(collision.commands.has('compact'));
   assert.equal(collision.commands.has('weave-status'), false);
 });
+await test('issue-102-heartbeat-uses-symmetric-on-off-and-cleans-up', async () => {
+  const scenarios = [
+    async (f) => { await f.run(async () => { await sleep(8); return 'ok'; }); },
+    async (f) => { await f.run(async () => { f.response.destroyed = true; f.response.emit('close'); await sleep(6); }); },
+    async (f) => {
+      await assert.rejects(
+        f.run(async () => {
+          setTimeout(() => f.controller.abort(), 5);
+          await sleep(50, undefined, { signal: f.invocation.signal });
+        }),
+        (err) => err.name === 'AbortError',
+      );
+    },
+  ];
+  for (const runScenario of scenarios) {
+    const f = fixture();
+    let onceCalls = 0;
+    const onCounts = { close: 0, finish: 0 };
+    const offCounts = { close: 0, finish: 0 };
+    const origOn = f.response.on.bind(f.response);
+    const origOnce = f.response.once.bind(f.response);
+    const origOff = f.response.off.bind(f.response);
+    f.response.on = (ev, fn) => { if (ev in onCounts) onCounts[ev] += 1; return origOn(ev, fn); };
+    f.response.once = (ev, fn) => { onceCalls += 1; return origOnce(ev, fn); };
+    f.response.off = (ev, fn) => { if (ev in offCounts) offCounts[ev] += 1; return origOff(ev, fn); };
+    await runScenario(f);
+    assert.equal(onceCalls, 0, 'response.once must not be used with response.off');
+    assert.deepEqual(onCounts, { close: 1, finish: 1 });
+    assert.deepEqual(offCounts, { close: 1, finish: 1 });
+    assert.equal(f.response.listenerCount('close'), 0);
+    assert.equal(f.response.listenerCount('finish'), 0);
+  }
+});
 console.log(JSON.stringify({passed:rows.filter(r=>r.pass).length,failed:rows.filter(r=>!r.pass).length,results:rows},null,2));
 if(rows.some(r=>!r.pass))process.exitCode=1;
