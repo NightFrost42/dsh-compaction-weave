@@ -72,6 +72,8 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 
 浏览器入口由 `lib/client/*.js` 中的 `entry.js` 组装，打包为 `lib/client.js`。DSH 通过 `window.__ModuleLoader__` 加载，启动只请求 React，弹窗按需加载 React DOM。进度卡通过串联的 `setTimeout` 自适应轮询。`scripts/check.mjs` 检查三个产物的入口、版本、源码 SHA-256、相对导入和逐字节新鲜度，并检查浏览器产物无顶层 ESM 语句。计算源码哈希时排除全部生成物。
 
+进度卡的归档提醒只统计文件大小和旧格式段数，不读取或解压归档正文。相同归档目录共享一次后台统计。写入或删除归档后，下次轮询会刷新统计。其他进程或旧引擎的改动会在缓存满五分钟后的下一次轮询中检查。`archiveWarnBytes` 设为 `0` 时跳过提醒统计。设置页和手动清理仍会核验归档归属。
+
 设置页与对话 Dock 都会在 `engineActive` 为 `false` 时提示引擎接管冲突。设置页把模型、三档预设和压缩滑块放在顶层，窗口与容量、预热与闲置、摘要与保留、归档与媒体四组默认折叠。`settings-state.js` 复用 `window.js` 的预算校验，旧锁的信任结论由 `index-status.js` 在隐藏路由前计算。选择均衡预设会清除最小缩减比例覆盖，随后拖动滑块可重新指定比例。大窗软限和非真人闲置唤醒分别热保存，后者默认关闭，只允许 0-LLM 轻压缩，不授予消息任何权限。
 
 `index.js` 通过 `webserver/index-inject` 注入进程级 `x-weave-rpc-token`（`timingSafeEqual`、`hostPeer`、非 `owner` 角色 `403` 拦截与同源校验）。`summary-config.js` 负责读取、校验和保存设置。`command-compact.js` 接入手动命令并兼容无前缀 `rawInput`。
@@ -119,4 +121,4 @@ Weave 在 DSH 的会话维护阶段整理上下文。一次压缩按以下顺序
 | `lib/transaction*.js`、`journal.js`、`state.js`、`session-backup.js`、`bili-conflict.js` | 事务提交、并发锁、会话完整备份与 `billion-context` 兼容迁移 |
 | `lib/failure-diagnostics.js`、`audit-reject.js`、`audit-fallback.js`、`reconstruct.js` | 脱敏诊断、`missing-window` / `sourceKind` 透出、受控瞬时 Pin 兜底与确定性行重建 |
 | `lib/settings-schema.js`、`summary-config.js`、`locale.js`、`lib/client/*.js`（含 `model-policies-editor.js`）→ `lib/client.js` | 设置元数据、热配置存储、双语文本、模型策略编辑区与对话进度卡 |
-| `test/` | 离线回归（148 套）与 DSH 宿主集成测试（12 套；旧散文正则测试已归档至 `test/archived-regex/`） |
+| `test/` | 离线回归（149 套）与 DSH 宿主集成测试（12 套，旧散文正则测试已归档至 `test/archived-regex/`） |
