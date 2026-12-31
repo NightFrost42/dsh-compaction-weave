@@ -821,8 +821,8 @@ await test('w2-7-slot-line-boundary-fallback-fail-closed-and-repair-feedback', a
       `<weave_s1>A (<weave_s2>)</weave_s1>\n<weave_s2>B</weave_s2>\n<weave_s3>C</weave_s3>\n${legacyTail}`,
     ],
     [
-      'missing-close-s2-and-open-s3-double-close-s3',
-      '<weave_s1>\nRule\n</weave_s1>\n<weave_s2>\nState\n</weave_s3>\nNext\n</weave_s3>',
+      'missing-close-s2-double-close-s3-empty-s3',
+      '<weave_s1>\nRule\n</weave_s1>\n<weave_s2>\nState\n</weave_s3>\n\n</weave_s3>',
     ],
     [
       'wrong-close-s1-for-s2',
@@ -940,7 +940,7 @@ await test('w2-7-slot-line-boundary-fallback-fail-closed-and-repair-feedback', a
           if (attemptCount === 1) {
             yield {
               type: 'text-delta',
-              text: '<weave_s1>\nKeep port=8443.\n</weave_s1>\n<weave_s2>\nChecked ok.\n</weave_s3>\nNext.\n</weave_s3>',
+              text: '<weave_s1>\nKeep port=8443.\n</weave_s1>\n<weave_s2>\nChecked ok.\n</weave_s3>\n\n</weave_s3>',
             };
           } else {
             yield {

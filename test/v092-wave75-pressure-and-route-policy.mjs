@@ -10,18 +10,18 @@ import { join } from 'node:path';
 import { planPrefixOrDeepClearRange, selectCachePreservingRange } from '../lib/cache-policy.js';
 import { decodeModelPoliciesRows, parseAndValidateModelPolicyRows } from '../lib/client/model-policies-editor.js';
 import { computeAutomaticTargetTokens, normalizeModelPolicies, resolveConfig, resolveTargetPolicy } from '../lib/config.js';
-import { freezeContinuation } from '../lib/continuation-pending.js';
+import { readPendingContinuation, freezeContinuation } from '../lib/continuation-pending.js';
 import { isOfficialDeepSeekPriorReasoningStrippedRoute, resolveEffectiveCapacityMeasurement } from '../lib/engine/routing-budget.js';
 import { canDeferBelowThresholdRound2Failure, isUserCancelledError } from '../lib/engine/shared.js';
 import { resolveProtectedParallelBoundary } from '../lib/microcompact.js';
 import { computeSessionMemoryPolicyFingerprint } from '../lib/session-memory.js';
 import { withStageTraceContext } from '../lib/stage-trace.js';
-import { readResumableCompaction, writeResumableCompaction } from '../lib/state.js';
+import { publicResumableSummary, readResumableCompaction, writeResumableCompaction } from '../lib/state.js';
 import { readPrivateExports } from './m0-bench/private-exports.mjs';
 import { applyEvents, buildDraft, buildMessage, buildToolBatch, createHarness, createSession, resolveBudget } from './m0-bench/session.mjs';
 
-const { handleAutoBatchFailure, measureAutoBatch, finishAutoBatch, tryRunConcurrentAutoChunks, resolveAutoStopTargetTokens } = await readPrivateExports(
-  'engine/auto-pressure.js', ['handleAutoBatchFailure', 'measureAutoBatch', 'finishAutoBatch', 'tryRunConcurrentAutoChunks', 'resolveAutoStopTargetTokens'],
+const { handleAutoBatchFailure, measureAutoBatch, finishAutoBatch, tryRunConcurrentAutoChunks, resolveAutoStopTargetTokens, tryAutoContinuationRegion } = await readPrivateExports(
+  'engine/auto-pressure.js', ['handleAutoBatchFailure', 'measureAutoBatch', 'finishAutoBatch', 'tryRunConcurrentAutoChunks', 'resolveAutoStopTargetTokens', 'tryAutoContinuationRegion'],
 );
 const results = [];
 async function test(name, verify) {
@@ -108,7 +108,7 @@ await test('P1-1 fatal bounded failures override the initial summary cause even 
     { code: 'STATE_UNAVAILABLE' }, { status: 401 },
     { code: 'CONTINUATION_TOO_LARGE', cause: { statusCode: 401 } },
     { code: 'CONTINUATION_NOT_SMALLER', failures: [{ failureCode: 'RECOVERY_REQUIRED' }] },
-    { cause: { code: 'SUMMARY_STRUCTURE_INVALID' } }, { failures: [{ surfaceMutated: true }] },
+    { cause: { code: 'SUMMARY_INVALID' } }, { failures: [{ surfaceMutated: true }] },
   ].entries()) {
     const { engine, context } = pressureContext(join(root, String(index)), { committed: false, costs: [2000, 12000, 118000, 40000] });
     try {
@@ -659,6 +659,358 @@ await test('route overrides and official defaults agree for capacity deduction a
       assert.ok(view.breakdown.priorTurnUnsignedReasoningTokens > 0);
       assert.equal(view.deductedReasoningTokens > 0, strips);
       assert.equal(view.effectiveMeasurement.totalTokens, priced.totalTokens - view.deductedReasoningTokens);
+    } finally {
+      engine.dispose();
+    }
+  }
+});
+
+await test('v092-astra-p1-1-replacement-receipt-preserves-owner-job-and-budget-pause', async root => {
+  for (const [label, withPausedJob, acceptedPages] of [
+    ['paused-job-0-pages', true, 0],
+    ['paused-job-1-page', true, 1],
+    ['no-job-0-pages', false, 0],
+  ]) {
+    const { engine, context } = pressureContext(join(root, label), { committed: false, costs: [2000, 12000, 118000, 40000] });
+    try {
+      const replacement = freezeContinuation(engine.sessionState, context.session, [2, 3], 12000);
+      if (withPausedJob) {
+        writeResumableCompaction(engine.sessionState, context.session.id, {
+          jobId: 'new-owner-job',
+          trigger: 'pressure',
+          status: 'paused_budget',
+          interruptReason: 'budget_exhausted',
+          remainingSeqs: [2, 3],
+          remainingSourceSha256: engine._sourceHashForSeqs(context.session, [2, 3]),
+          consecutiveFailures: 0,
+        });
+      }
+      engine._readPendingContinuationAcceptedPages = () => acceptedPages;
+      const staleError = Object.assign(new Error('stale oversized wave'), {
+        code: 'CONTINUATION_TOO_LARGE',
+        _continuationPendingId: 'old-owner',
+        _continuationPendingSourceSha256: '0'.repeat(64),
+        _continuationPendingSeqs: [2, 3],
+      });
+      await assert.rejects(
+        handleAutoBatchFailure(engine, { ...context, error: staleError, hadPendingContinuationAtEntry: false }),
+        err => err === staleError,
+      );
+      assert.equal(readPendingContinuation(engine.sessionState, context.session)?.id, replacement.id);
+      const jobAfter = readResumableCompaction(engine.sessionState, context.session.id);
+      if (withPausedJob) {
+        assert.equal(jobAfter?.jobId, 'new-owner-job');
+        assert.equal(jobAfter?.status, 'paused_budget');
+        assert.equal(jobAfter?.interruptReason, 'budget_exhausted');
+        assert.equal(jobAfter?.consecutiveFailures, 0);
+        assert.equal(publicResumableSummary(jobAfter).canAutoResume, false);
+      } else {
+        assert.equal(jobAfter, null);
+      }
+    } finally {
+      engine.dispose();
+    }
+  }
+});
+
+await test('v092-astra-p1-2-protected-parallel-cleanup-respects-accepted-pages', async root => {
+  for (const [label, acceptedPages, continuationCompleted, shouldDelete] of [
+    ['zero-pages', 0, false, true],
+    ['one-page-mid-wave', 1, false, false],
+    ['one-page-completed', 1, true, true],
+    ['unknown-null-mid-wave', null, false, false],
+    ['unknown-null-completed', null, true, false],
+  ]) {
+    const position = { turn: 2, step: 2 };
+    const tools = buildToolBatch(Array(4).fill('p'.repeat(20000)), 2);
+    for (const event of tools) Object.assign(event.data, position);
+    const session = createSession([
+      buildMessage('system', 'Rules.'), { type: 'turn/start', data: { turn: 1 } },
+      checkpoint(), buildMessage('assistant', 'Remaining closed work.'),
+      { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+      { type: 'turn/start', data: { turn: 2 } }, buildMessage('user', 'Run tools.'),
+      { type: 'step/start', data: position }, ...tools, { type: 'step/end', data: position },
+    ]);
+    const costs = [1000, 12000, 78000, 1000, 1000, 19500, 19500, 19500, 19500];
+    const { engine, context } = pressureContext(join(root, label), { session, costs });
+    try {
+      const prefixSeqs = [session.surface.nodes[1], session.surface.nodes[2]];
+      assert.ok(resolveProtectedParallelBoundary(session, context.state.lastMeasurement, context.spec));
+      const pending = freezeContinuation(engine.sessionState, session, prefixSeqs, 12000);
+      writeResumableCompaction(engine.sessionState, session.id, {
+        jobId: `protected-${label}`,
+        trigger: 'pressure',
+        status: 'interrupted',
+        interruptReason: 'error',
+        remainingSeqs: prefixSeqs,
+        remainingSourceSha256: engine._sourceHashForSeqs(session, prefixSeqs),
+        consecutiveFailures: 0,
+      });
+      engine._readPendingContinuationAcceptedPages = () => acceptedPages;
+      const terminalError = Object.assign(new Error('not smaller'), {
+        code: 'CONTINUATION_NOT_SMALLER',
+        ...(continuationCompleted ? { continuationCompleted: true } : {}),
+        _continuationPendingId: pending.id,
+        _continuationPendingSourceSha256: pending.sourceSha256,
+        _continuationPendingSeqs: prefixSeqs,
+      });
+      engine._compactRegionCore = async () => { throw terminalError; };
+      await assert.rejects(
+        tryAutoContinuationRegion(engine, {
+          ...context,
+          pendingContinuation: pending,
+          currentMeasurement: context.state.lastMeasurement,
+          continuationBudget: async () => 12000,
+        }),
+        err => err === terminalError,
+      );
+      const pendingAfter = readPendingContinuation(engine.sessionState, session);
+      const jobAfter = readResumableCompaction(engine.sessionState, session.id);
+      if (shouldDelete) {
+        assert.equal(pendingAfter, null);
+        assert.equal(jobAfter, null);
+      } else {
+        assert.equal(pendingAfter?.id, pending.id);
+        assert.equal(jobAfter?.jobId, `protected-${label}`);
+      }
+    } finally {
+      engine.dispose();
+    }
+  }
+});
+
+await test('v092-astra-p2-nested-recovery-required-does-not-materialize-resumable-job', async root => {
+  const { engine, context } = pressureContext(root, { committed: false, costs: [2000, 12000, 118000, 40000] });
+  try {
+    const pending = freezeContinuation(engine.sessionState, context.session, [2, 3], 12000);
+    const nestedRecovery = Object.assign(new Error('nested recovery'), {
+      code: 'CONTINUATION_NOT_SMALLER',
+      failures: [{ failureCode: 'RECOVERY_REQUIRED' }],
+      _continuationPendingId: pending.id,
+      _continuationPendingSourceSha256: pending.sourceSha256,
+      _continuationPendingSeqs: [2, 3],
+    });
+    await assert.rejects(
+      handleAutoBatchFailure(engine, {
+        ...context,
+        error: nestedRecovery,
+        hadPendingContinuationAtEntry: true,
+        entryPending: pending,
+      }),
+      err => err === nestedRecovery,
+    );
+    assert.equal(readPendingContinuation(engine.sessionState, context.session)?.id, pending.id);
+    assert.equal(readResumableCompaction(engine.sessionState, context.session.id), null);
+  } finally {
+    engine.dispose();
+  }
+});
+
+await test('v092-astra-r2-p1-1-running-job-enforces-pending-ownership-on-replacement', async root => {
+  for (const [label, withOwnerJob] of [
+    ['interrupted-owner-job', true],
+    ['orphaned-replacement-receipt', false],
+  ]) {
+    const { engine, context } = pressureContext(join(root, label), { committed: false, costs: [2000, 12000, 118000, 40000] });
+    try {
+      const replacement = freezeContinuation(engine.sessionState, context.session, [2, 3], 12000);
+      if (withOwnerJob) {
+        writeResumableCompaction(engine.sessionState, context.session.id, {
+          jobId: 'owner-job-b',
+          trigger: 'pressure',
+          status: 'interrupted',
+          interruptReason: 'error',
+          remainingSeqs: [2, 3],
+          remainingSourceSha256: engine._sourceHashForSeqs(context.session, [2, 3]),
+          consecutiveFailures: 1,
+        });
+      }
+      context.state.resumableJob = {
+        jobId: 'stale-running-job-a',
+        trigger: 'pressure',
+        status: 'running',
+        remainingSeqs: [2, 3],
+        initialTotalNodes: 2,
+        completedNodes: 0,
+        initialTotalTokens: 158000,
+        completedTokens: 0,
+        completedChunks: 0,
+        waveCount: 0,
+        batchCheckpointSeqs: [],
+        allowForeignFallback: false,
+        checkpointMeta: null,
+        originalBackupId: null,
+        consecutiveFailures: 0,
+      };
+      engine._readPendingContinuationAcceptedPages = () => 0;
+      const staleError = Object.assign(new Error('stale oversized wave'), {
+        code: 'CONTINUATION_TOO_LARGE',
+        _continuationPendingId: 'old-owner-a',
+        _continuationPendingSourceSha256: '0'.repeat(64),
+        _continuationPendingSeqs: [2, 3],
+      });
+      await assert.rejects(
+        handleAutoBatchFailure(engine, { ...context, error: staleError, hadPendingContinuationAtEntry: false }),
+        err => err === staleError,
+      );
+      assert.equal(readPendingContinuation(engine.sessionState, context.session)?.id, replacement.id);
+      const jobAfter = readResumableCompaction(engine.sessionState, context.session.id);
+      if (withOwnerJob) {
+        assert.equal(jobAfter?.jobId, 'owner-job-b');
+        assert.equal(jobAfter?.status, 'interrupted');
+        assert.equal(jobAfter?.consecutiveFailures, 1);
+      } else {
+        assert.equal(jobAfter, null);
+      }
+    } finally {
+      engine.dispose();
+    }
+  }
+});
+
+await test('v092-astra-r2-p1-2-running-job-with-retained-receipt-persists-interrupted-instead-of-orphaning', async root => {
+  for (const [label, acceptedPages] of [
+    ['accepted-1-page', 1],
+    ['accepted-unknown-null', null],
+  ]) {
+    const { engine, context } = pressureContext(join(root, label), { committed: false, costs: [2000, 12000, 118000, 40000] });
+    try {
+      const pending = freezeContinuation(engine.sessionState, context.session, [2, 3], 12000);
+      const runningJob = writeResumableCompaction(engine.sessionState, context.session.id, {
+        jobId: `running-${label}`,
+        trigger: 'pressure',
+        status: 'running',
+        remainingSeqs: [2, 3],
+        initialTotalNodes: 2,
+        completedNodes: 0,
+        initialTotalTokens: 158000,
+        completedTokens: 0,
+        completedChunks: 0,
+        waveCount: 0,
+        batchCheckpointSeqs: [],
+        allowForeignFallback: false,
+        checkpointMeta: null,
+        originalBackupId: null,
+        consecutiveFailures: 0,
+        remainingSourceSha256: engine._sourceHashForSeqs(context.session, [2, 3]),
+      });
+      context.state.resumableJob = runningJob;
+      engine._readPendingContinuationAcceptedPages = () => acceptedPages;
+      const midWaveError = Object.assign(new Error('mid-wave oversized'), {
+        code: 'CONTINUATION_TOO_LARGE',
+        _continuationPendingId: pending.id,
+        _continuationPendingSourceSha256: pending.sourceSha256,
+        _continuationPendingSeqs: [2, 3],
+      });
+      await assert.rejects(
+        handleAutoBatchFailure(engine, { ...context, error: midWaveError, hadPendingContinuationAtEntry: false }),
+        err => err === midWaveError,
+      );
+      const stateAfter = engine.sessionState.read(context.session.id, { bypassCache: true });
+      assert.equal(stateAfter.continuationPending?.id, pending.id);
+      assert.equal(stateAfter.resumableCompaction?.jobId, `running-${label}`);
+      assert.equal(stateAfter.resumableCompaction?.status, 'interrupted');
+    } finally {
+      engine.dispose();
+    }
+  }
+});
+
+await test('v092-astra-r2-p2-protected-parallel-cleanup-is-single-atomic-update', async root => {
+  for (const [label, replacedByConcurrent] of [
+    ['owned-completed-atomic-delete', false],
+    ['concurrent-replacement-preserved', true],
+  ]) {
+    const position = { turn: 2, step: 2 };
+    const tools = buildToolBatch(Array(4).fill('p'.repeat(20000)), 2);
+    for (const event of tools) Object.assign(event.data, position);
+    const session = createSession([
+      buildMessage('system', 'Rules.'), { type: 'turn/start', data: { turn: 1 } },
+      checkpoint(), buildMessage('assistant', 'Remaining closed work.'),
+      { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+      { type: 'turn/start', data: { turn: 2 } }, buildMessage('user', 'Run tools.'),
+      { type: 'step/start', data: position }, ...tools, { type: 'step/end', data: position },
+    ]);
+    const costs = [1000, 12000, 78000, 1000, 1000, 19500, 19500, 19500, 19500];
+    const { engine, context } = pressureContext(join(root, label), { session, costs });
+    try {
+      const prefixSeqs = [session.surface.nodes[1], session.surface.nodes[2]];
+      assert.ok(resolveProtectedParallelBoundary(session, context.state.lastMeasurement, context.spec));
+      const pendingA = freezeContinuation(engine.sessionState, session, prefixSeqs, 12000);
+      const jobA = writeResumableCompaction(engine.sessionState, session.id, {
+        jobId: 'job-a',
+        trigger: 'pressure',
+        status: 'interrupted',
+        interruptReason: 'error',
+        remainingSeqs: prefixSeqs,
+        remainingSourceSha256: engine._sourceHashForSeqs(session, prefixSeqs),
+        consecutiveFailures: 0,
+      });
+      context.state.resumableJob = jobA;
+      let updateCalls = 0;
+      const origUpdate = engine.sessionState.update.bind(engine.sessionState);
+      let pendingB = null;
+      if (replacedByConcurrent) {
+        engine._compactRegionCore = async () => {
+          pendingB = { ...pendingA, id: 'concurrent-pending-b' };
+          origUpdate(session.id, (current) => ({ ...current, continuationPending: pendingB }));
+          writeResumableCompaction(engine.sessionState, session.id, {
+            jobId: 'job-b-paused-budget',
+            trigger: 'pressure',
+            status: 'paused_budget',
+            interruptReason: 'budget_exhausted',
+            remainingSeqs: prefixSeqs,
+            remainingSourceSha256: engine._sourceHashForSeqs(session, prefixSeqs),
+            consecutiveFailures: 0,
+          });
+          updateCalls = 0;
+          throw Object.assign(new Error('not smaller'), {
+            code: 'CONTINUATION_NOT_SMALLER',
+            continuationCompleted: true,
+            _continuationPendingId: pendingA.id,
+            _continuationPendingSourceSha256: pendingA.sourceSha256,
+            _continuationPendingSeqs: prefixSeqs,
+          });
+        };
+      } else {
+        engine._compactRegionCore = async () => {
+          updateCalls = 0;
+          throw Object.assign(new Error('not smaller'), {
+            code: 'CONTINUATION_NOT_SMALLER',
+            continuationCompleted: true,
+            _continuationPendingId: pendingA.id,
+            _continuationPendingSourceSha256: pendingA.sourceSha256,
+            _continuationPendingSeqs: prefixSeqs,
+          });
+        };
+      }
+      engine._readPendingContinuationAcceptedPages = () => 1;
+      engine.sessionState.update = (...args) => {
+        updateCalls += 1;
+        return origUpdate(...args);
+      };
+      await assert.rejects(
+        tryAutoContinuationRegion(engine, {
+          ...context,
+          pendingContinuation: pendingA,
+          currentMeasurement: context.state.lastMeasurement,
+          continuationBudget: async () => 12000,
+        }),
+        err => err?.code === 'CONTINUATION_NOT_SMALLER',
+      );
+      assert.equal(updateCalls, 1);
+      const pendingAfter = readPendingContinuation(engine.sessionState, session);
+      const jobAfter = readResumableCompaction(engine.sessionState, session.id);
+      if (replacedByConcurrent) {
+        assert.equal(pendingAfter?.id, pendingB.id);
+        assert.equal(jobAfter?.jobId, 'job-b-paused-budget');
+        assert.equal(jobAfter?.status, 'paused_budget');
+        assert.equal(context.state.resumableJob?.jobId, 'job-a');
+      } else {
+        assert.equal(pendingAfter, null);
+        assert.equal(jobAfter, null);
+        assert.equal(context.state.resumableJob, null);
+      }
     } finally {
       engine.dispose();
     }

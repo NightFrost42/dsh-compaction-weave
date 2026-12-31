@@ -1543,5 +1543,86 @@ await test('round3-p2-5-and-p2-6-budget-and-estimator-errors-propagate-through-e
   }
 });
 
+await test('v092-fix2b-summary-structure-invalid-defers-under-soft-pressure-and-blocks-manual-overflow-hard-budget', async (root) => {
+  const seed = (h, tailCost) => {
+    h.session.append('system/message', { role: 'system', content: [{ type: 'text', text: 'System rules.' }], cost: 500 }, { surfaceOp: 'append' });
+    h.session.append('turn/start', { turn: 1 });
+    h.session.append('user/message', { role: 'user', content: [{ type: 'text', text: 'Keep strict audit logs.' }], source: { kind: 'user' }, cost: 1_500 }, { surfaceOp: 'append' });
+    h.session.append('assistant/message', { message: { role: 'assistant', source: { kind: 'model', ...h.agent.options }, content: [{ type: 'text', text: 'Verbose history '.repeat(400) }], cost: 14_000 } }, { surfaceOp: 'append' });
+    h.session.append('assistant/message', { message: { role: 'assistant', source: { kind: 'model', ...h.agent.options }, content: [{ type: 'text', text: 'Tail context.' }], cost: tailCost } }, { surfaceOp: 'append' });
+  };
+  const badSummary = 'Plain malformed summary with no markdown headings or slot tags at all.';
+
+  // 1) Soft pressure well below messageBudgetTokens defers cleanly without blocking or tripping breaker.
+  {
+    const h = createHarness(join(root, 'soft-pressure'), {
+      spec: { thresholdTokens: 18_000, retainTokens: 4_000, messageBudgetTokens: 183_616 },
+      config: { continuationEnabled: false, observationMaskingEnabled: false, microcompactEnabled: false, summaryRetryCount: 1, failureThreshold: 1 },
+      respond: () => badSummary,
+    });
+    seed(h, 4_000);
+    const beforeNodes = [...h.surface.nodes];
+    const outcome = await h.engine.compactIfNeeded(h.agent, 'pressure', signal);
+    assert.equal(outcome?.deferred, true);
+    assert.equal(outcome?.reasonCode, 'SUMMARY_STRUCTURE_INVALID');
+    assert.deepEqual(h.surface.nodes, beforeNodes, 'bad summary must never mutate surface');
+    assert.equal(h.engine._stopped.has(h.engine._keyOf(h.session)), false, 'deferred pressure structure invalid must not trip breaker');
+    assert.equal(h.calls.length, 2, 'retries still run before deferring');
+    h.engine.dispose();
+  }
+
+  // 2) Manual /compact strictly throws and does not commit bad summary.
+  {
+    const h = createHarness(join(root, 'manual'), {
+      spec: { thresholdTokens: 18_000, retainTokens: 4_000, messageBudgetTokens: 183_616 },
+      config: { continuationEnabled: false, observationMaskingEnabled: false, microcompactEnabled: false, summaryRetryCount: 0 },
+      respond: () => badSummary,
+    });
+    seed(h, 4_000);
+    h.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    const beforeNodes = [...h.surface.nodes];
+    await assert.rejects(
+      h.engine.compactNow(h.agent, signal),
+      (err) => err?.code === 'SUMMARY_STRUCTURE_INVALID' || err?.cause?.code === 'SUMMARY_STRUCTURE_INVALID' || /SUMMARY_STRUCTURE_INVALID/.test(`${err?.code}:${err?.message}`),
+    );
+    assert.deepEqual(h.surface.nodes, beforeNodes);
+    h.engine.dispose();
+  }
+
+  // 3) context-overflow trigger strictly throws and does not commit bad summary.
+  {
+    const h = createHarness(join(root, 'overflow'), {
+      spec: { thresholdTokens: 18_000, retainTokens: 4_000, messageBudgetTokens: 183_616 },
+      config: { continuationEnabled: false, observationMaskingEnabled: false, microcompactEnabled: false, summaryRetryCount: 0 },
+      respond: () => badSummary,
+    });
+    seed(h, 4_000);
+    const beforeNodes = [...h.surface.nodes];
+    await assert.rejects(
+      h.engine.compactIfNeeded(h.agent, 'context-overflow', signal),
+      (err) => err?.code === 'SUMMARY_STRUCTURE_INVALID' || err?.cause?.code === 'SUMMARY_STRUCTURE_INVALID' || /SUMMARY_STRUCTURE_INVALID/.test(`${err?.code}:${err?.message}`),
+    );
+    assert.deepEqual(h.surface.nodes, beforeNodes);
+    h.engine.dispose();
+  }
+
+  // 4) Hard budget (hardTotal >= messageBudgetTokens) strictly throws and does not defer.
+  {
+    const h = createHarness(join(root, 'hard-budget'), {
+      spec: { thresholdTokens: 18_000, retainTokens: 4_000, messageBudgetTokens: 19_000 },
+      config: { continuationEnabled: false, observationMaskingEnabled: false, microcompactEnabled: false, summaryRetryCount: 0 },
+      respond: () => badSummary,
+    });
+    seed(h, 4_000);
+    const beforeNodes = [...h.surface.nodes];
+    await assert.rejects(
+      h.engine.compactIfNeeded(h.agent, 'pressure', signal),
+      (err) => err?.code === 'SUMMARY_STRUCTURE_INVALID' || err?.cause?.code === 'SUMMARY_STRUCTURE_INVALID' || /SUMMARY_STRUCTURE_INVALID/.test(`${err?.code}:${err?.message}`),
+    );
+    assert.deepEqual(h.surface.nodes, beforeNodes);
+    h.engine.dispose();
+  }
+});
+
 console.log(JSON.stringify({ passed: results.filter((r) => r.pass).length, failed: results.filter((r) => !r.pass).length, results }, null, 2));
 if (results.some((r) => !r.pass)) process.exitCode = 1;

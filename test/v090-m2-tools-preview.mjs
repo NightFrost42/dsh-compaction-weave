@@ -11,7 +11,7 @@ import { blocksToText } from '../lib/meter.js';
 import { formatMissingFilesStubSuffix, formatShortMissingFilesStubSuffix } from '../lib/attachments.js';
 import { buildToolPreview, codePointLength } from '../lib/tool-preview.js';
 import { CompactionArchive } from '../lib/history.js';
-import { writeResumableCompaction } from '../lib/state.js';
+import { clearResumableCompaction, writeResumableCompaction } from '../lib/state.js';
 import { commitVisibleImageOffload, planVisibleImageOffload } from '../lib/image-budget.js';
 import { __test as tools } from '../lib/tools.js';
 import { MAX_MASK_STUB_BYTES, MAX_MASK_STUB_TEXT_BYTES, planObservationMask, commitObservationMask } from '../lib/observation-mask.js';
@@ -873,10 +873,22 @@ for (const [providerError, reasonCode] of [
         assert.equal(state.failures, 1);
         assert.ok(frozen?.progressKey);
         assert.equal(state.continuationPending?.progressKey, frozen.progressKey);
-        assert.equal(state.stopped, false);
+        assert.equal(state.resumableCompaction?.status, 'paused_failure');
+        assert.equal(state.stopped, true);
         assert.deepEqual(frozen.seqs, prefix);
         assert.deepEqual(session.surface.nodes, before);
         assert.equal(calls.length, 1);
+        await assert.rejects(
+          run(),
+          error => error?.code === 'COMPACTION_AUTOMATIC_BLOCKED' && error?.failureCode === 'COMPACTION_STOPPED',
+        );
+        assert.equal(calls.length, 1);
+        assert.deepEqual(engine.sessionState.read(session.id).continuationPending, frozen);
+        // Simulate a true crash orphan (no resumableCompaction, breaker reset with failure count retained).
+        clearResumableCompaction(engine.sessionState, session.id);
+        engine.sessionState.update(session.id, current => ({ ...current, stopped: false }));
+        engine._stopped.delete(engine._keyOf(session));
+        engine._stopped.delete(session.id);
         assert.equal(await run(), null, 'a bare frozen prefix requires confirmation');
         assert.equal(calls.length, 1);
         assert.deepEqual(engine.sessionState.read(session.id).continuationPending, frozen);

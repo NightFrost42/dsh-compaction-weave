@@ -21,6 +21,7 @@ import { safeErrorText } from '../lib/redact.js';
 import { asManualError } from '../lib/manual-error.js';
 import { summarizeWithChain } from '../lib/summary.js';
 import {
+  analyzeCheckpointSlots,
   compileCheckpointSlots,
   EN_V2_SECTION_TITLES,
   unwrapJsonSectionMap,
@@ -1502,6 +1503,66 @@ await test('issue68-continuation-budget-excludes-conversation-usage-delta-and-pr
     assert.equal(retainedEst, 400, 'zero-weight anchored seqs must retain 100 sys + round(900 * 1/3) = 400');
   } finally {
     fs.rmSync(zwRoot, { recursive: true, force: true });
+  }
+});
+
+await test('v092-recoverable-exclusive-line-slot-typos-and-fail-closed-guards', () => {
+  const recoverable = [
+    ['double-close-s3', '<weave_s1>\n- Keep port=8443\n</weave_s1>\n\n<weave_s2>\n- Verified tests\n</weave_s3>\n- Run build\n</weave_s3>'],
+    ['missing-open-s3', '<weave_s1>\n- Keep port=8443\n</weave_s1>\n<weave_s2>\n- Verified tests\n</weave_s2>\n- Run build\n</weave_s3>'],
+    ['close-s3-before-open-s3', '<weave_s1>\n- Keep port=8443\n</weave_s1>\n<weave_s2>\n- Verified tests\n</weave_s3>\n\n<weave_s3>\n- Run build\n</weave_s3>'],
+    ['missing-open-s2', '<weave_s1>\n- Keep port=8443\n</weave_s1>\n- Verified tests\n</weave_s2>\n<weave_s3>\n- Run build\n</weave_s3>'],
+    ['missing-open-s2-and-s3', '<weave_s1>\n- Keep port=8443\n</weave_s1>\n- Verified tests\n</weave_s2>\n- Run build\n</weave_s3>'],
+    ['missing-close-s1-and-s3', '<weave_s1>\n- Keep port=8443\n<weave_s2>\n- Verified tests\n</weave_s2>\n- Run build\n</weave_s3>'],
+    ['six-open-tags-missing-slash', '<weave_s1>\n- Keep port=8443\n<weave_s1>\n<weave_s2>\n- Verified tests\n<weave_s2>\n<weave_s3>\n- Run build\n<weave_s3>'],
+    ['zero-width-around-markers', '\u200B<weave_s1>\u200B\n- Keep port=8443\n\u200B</weave_s1>\n<weave_s2>\u200B\n- Verified tests\n</weave_s3>\n- Run build\n\u200B</weave_s3>\u200B'],
+  ];
+  for (const [label, sample] of recoverable) {
+    const compiled = compileCheckpointSlots(sample, { language: 'en' });
+    assert.notEqual(compiled, sample, `${label}: expected compilation to canonical v2`);
+    const v = validateSummaryStructure(compiled, { language: 'en', format: 'v2' });
+    assert.equal(v.ok, true, `${label}: compiled summary must pass validateSummaryStructure (${v.code})`);
+    assert.ok(compiled.includes(`## 1. ${EN_V2_SECTION_TITLES[0]}\n- Keep port=8443`), `${label}: slot 1 body mismatch`);
+    assert.ok(compiled.includes(`## 2. ${EN_V2_SECTION_TITLES[1]}\n- Verified tests`), `${label}: slot 2 body mismatch`);
+    assert.ok(compiled.includes(`## 3. ${EN_V2_SECTION_TITLES[2]}\n- Run build`), `${label}: slot 3 body mismatch`);
+  }
+
+  const mustReject = [
+    ['empty-s3-double-close-s3', '<weave_s1>\nRule\n</weave_s1>\n<weave_s2>\nState\n</weave_s3>\n  \n</weave_s3>'],
+    ['empty-s2-missing-open-s3', '<weave_s1>\nRule\n</weave_s1>\n<weave_s2>\n\n</weave_s2>\nNext\n</weave_s3>'],
+    ['empty-s1-six-opens', '<weave_s1>\n<weave_s1>\n<weave_s2>\nState\n<weave_s2>\n<weave_s3>\nNext\n<weave_s3>'],
+    ['unclosed-code-fence', '<weave_s1>\nRule\n</weave_s1>\n<weave_s2>\n```js\nconst x = 1;\n</weave_s3>\nNext\n</weave_s3>'],
+    ['preamble-prose', 'Intro text\n<weave_s1>\nRule\n</weave_s1>\n<weave_s2>\nState\n</weave_s3>\nNext\n</weave_s3>'],
+    ['inter-slot-prose', '<weave_s1>\nRule\n</weave_s1>\nStray line\n<weave_s2>\nState\n</weave_s3>\nNext\n</weave_s3>'],
+    ['trailing-prose', '<weave_s1>\nRule\n</weave_s1>\n<weave_s2>\nState\n</weave_s3>\nNext\n</weave_s3>\nTrailing'],
+    ['partial-slots', '<weave_s1>\nRule\n</weave_s1>\n<weave_s2>\nState\n</weave_s3>'],
+    ['reordered-s1-s3-s2', '<weave_s1>\nRule\n</weave_s1>\n<weave_s3>\nNext\n</weave_s3>\n<weave_s2>\nState\n</weave_s2>'],
+    ['reordered-s2-s1-s3', '<weave_s2>\nState\n</weave_s2>\n<weave_s1>\nRule\n</weave_s1>\n<weave_s3>\nNext\n</weave_s3>'],
+    ['wrong-close-s1-for-s2', '<weave_s1>\nRule\n</weave_s1>\n<weave_s2>\nState\n</weave_s1>\n<weave_s3>\nNext\n</weave_s3>'],
+    ['inline-text-after-tag', '<weave_s1>Rule</weave_s1> inline fix\n<weave_s2>\nState\n</weave_s3>\nNext\n</weave_s3>'],
+    ['four-space-indented-tag', '<weave_s1>\nRule\n</weave_s1>\n    <weave_s2>\nState\n</weave_s3>\nNext\n</weave_s3>'],
+    ['foreign-bili-format', '<bili-snapshot>\n<weave_s1>\nRule\n</weave_s1>\n<weave_s2>\nState\n</weave_s3>\nNext\n</weave_s3>'],
+  ];
+  for (const [label, sample] of mustReject) {
+    assert.equal(
+      compileCheckpointSlots(sample, { language: 'en' }),
+      sample,
+      `${label}: malformed slot input must remain unchanged`,
+    );
+    if (label !== 'foreign-bili-format') {
+      assert.equal(
+        analyzeCheckpointSlots(sample, { language: 'en' }).kind,
+        'malformed',
+        `${label}: analyzeCheckpointSlots must report malformed`,
+      );
+    }
+    const check = validateSummaryStructure(sample, { language: 'en', format: 'v2' });
+    assert.equal(check.ok, false, `${label}: must fail closed`);
+    assert.equal(
+      check.code,
+      label === 'foreign-bili-format' ? 'SUMMARY_FOREIGN_BILI_FORMAT' : 'SUMMARY_STRUCTURE_INVALID',
+      `${label}: unexpected error code ${check.code}`,
+    );
   }
 });
 

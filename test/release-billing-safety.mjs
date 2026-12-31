@@ -489,13 +489,14 @@ await test('circuit-breaker-caps-retries-and-blocks-free-waterfall-reentry', asy
     extraConfig: {
       headroomTokens: 4000,
       retainTokens: 200,
-      summaryRetryCount: 2,
+      summaryRetryCount: 1,
+      summaryRetryDelayMs: 0,
       failureThreshold: 3,
       reactiveStep: 2,
       continuationEnabled: false,
     },
-    // Persistent invalid output -> stops at 1 + 2 = 3 calls per compaction attempt.
-    streamHandler: () => 'Done.',
+    // Persistent non-deferrable failure -> stops at 1 + 1 = 2 calls per cycle.
+    streamHandler: () => ({ error: Object.assign(new Error('upstream unavailable'), { status: 503, code: 'HTTP_ERROR' }) }),
   });
   try {
     f.addSystem('Stable system.');

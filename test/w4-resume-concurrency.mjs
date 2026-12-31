@@ -2117,6 +2117,225 @@ await test('issue72-existing-resumable-preserved-and-precompact-hook-focus-reuse
   }
 });
 
+await test('v092-fix1-auto-continuation-transient-failure-persists-interrupted-and-auto-resumes-cleanly', async () => {
+  async function createAutoContHarness(mode, { failureThreshold = 3 } = {}) {
+    const root = await mkdtemp(join(tmpdir(), 'weave-w4-fix1-'));
+    const session = makeFakeSession(`w4-fix1-${randomUUID().slice(0, 8)}`);
+    addSystem(session, 'Keep port=8443 active.');
+    addUser(session, 'Keep port=8443 active.\n' + 'init '.repeat(25_000));
+    addAssistant(session, 'seed '.repeat(25_000));
+    const listeners = new Map();
+    const calls = [];
+    let failMode = null;
+    let activeAbort = null;
+    const ctx = {
+      on(name, fn) {
+        const list = listeners.get(name) ?? [];
+        list.push(fn);
+        listeners.set(name, list);
+      },
+      provide() {},
+      logger: { info() {}, warn() {}, error() {} },
+      sessions: { get: (id) => (id === session.id ? session : undefined), async flush() {} },
+      tokenMeter: {
+        measure() {
+          const nodes = session.surface.nodes.map((seq) => ({
+            seq,
+            tokens: approxTokens(blocksToText(session.deriveEventMessage(session.eventAt(seq))?.content)),
+          }));
+          return { nodes, totalTokens: nodes.reduce((n, x) => n + x.tokens, 0) };
+        },
+      },
+      llm: {
+        async resolveModelInfo() {
+          return { contextWindow: 400_000, defaultMaxTokens: 4096 };
+        },
+        async *stream(options) {
+          calls.push(options);
+          if (failMode === 'econnreset') {
+            throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+          }
+          if (failMode === 'timeout') {
+            throw Object.assign(new Error('request timed out'), { code: 'SUMMARY_TIMEOUT' });
+          }
+          if (failMode === 'abort') {
+            activeAbort?.abort();
+            throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+          }
+          yield { type: 'text-delta', text: makeValidContinuation('Keep port=8443 active.') };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+        },
+      },
+    };
+    const config = resolveConfig({
+      storageDir: root,
+      archiveDir: join(root, 'archive'),
+      windowFallback: 400_000,
+      thresholdRatio: 0.4,
+      retainRatio: 0.05,
+      preserveRecentMessages: 1,
+      summaryInputMaxBytes: 80_000,
+      maxSummaryChunks: 16,
+      summaryConcurrency: 1,
+      summaryRetryCount: 0,
+      summaryRetryDelayMs: 0,
+      continuationMaxExtraCalls: 4,
+      failureThreshold,
+      sessionMemoryMode: 'off',
+    }).config;
+    const engine = new WeaveCompactionEngine(ctx, config);
+    engine.historyToolsAvailable = true;
+    engine.log = () => {};
+    const agent = {
+      session,
+      options: { provider: 'p', model: 'm' },
+      async runMaintenance(fn) { return fn(new AbortController().signal); },
+    };
+    engine._agentBySession.set(session, agent);
+
+    await engine._compactNowInner(agent, new AbortController().signal, undefined, true);
+    assert.equal(hasContinuation(session), true, `${mode}: initial compaction must create continuation checkpoint`);
+    for (let i = 0; i < 8; i += 1) {
+      if (i % 2 === 0) addUser(session, 'Keep port=8443 active.\n' + `blk${i} `.repeat(20_000));
+      else addAssistant(session, `blk${i} `.repeat(20_000));
+    }
+    addUser(session, 'Keep port=8443 active for final check.');
+    return {
+      root, session, listeners, calls, engine, agent,
+      setFailMode: (next) => { failMode = next; },
+      setActiveAbort: (ctrl) => { activeAbort = ctrl; },
+      dispose: async () => { engine.dispose(); await rm(root, { recursive: true, force: true }); },
+    };
+  }
+
+  // (a) Single transient ECONNRESET -> interrupted resumableCompaction (NOT orphan) -> pre-step auto-resumes & clears.
+  {
+    const h = await createAutoContHarness('econnreset');
+    try {
+      h.setFailMode('econnreset');
+      h.session.append('turn/start', { turn: 10 });
+      await assert.rejects(
+        h.engine.compactIfNeeded(h.agent, 'pressure', new AbortController().signal),
+        (err) => err?.code === 'ECONNRESET' || err?.code === 'SUMMARY_ALL_FAILED',
+      );
+      const pending = readPendingContinuation(h.engine.sessionState, h.session);
+      assert.ok(pending?.seqs?.length > 0, 'continuationPending must remain saved');
+      const resumable = readResumableCompaction(h.engine.sessionState, h.session.id);
+      assert.ok(resumable, 'transient failure must materialize resumableCompaction instead of orphan');
+      assert.equal(resumable.status, 'interrupted');
+      assert.equal(resumable.interruptReason, 'error');
+      assert.equal(resumable.consecutiveFailures, 1);
+      assert.equal(publicResumableSummary(resumable, { failureThreshold: 3 }).canAutoResume, true);
+      const harness = createRpcHarness(h.root, h.engine, h.session);
+      const st = await harness.rpc('status', { sessionId: h.session.id });
+      assert.equal(Boolean(st.body.resumable.orphanedPending), false);
+      assert.equal(st.body.resumable.status, 'interrupted');
+
+      h.setFailMode(null);
+      let nextCalled = false;
+      await h.listeners.get('agent/pre-step')[0](
+        { agent: h.agent, signal: new AbortController().signal, messages: [] },
+        () => { nextCalled = true; },
+      );
+      assert.equal(nextCalled, true);
+      assert.equal(readResumableCompaction(h.engine.sessionState, h.session.id), null, 'auto-resume must clear resumableCompaction');
+      assert.equal(readPendingContinuation(h.engine.sessionState, h.session), null, 'auto-resume must clear continuationPending');
+      h.session.append('turn/end', { turn: 10, reason: { kind: 'completed' } });
+    } finally {
+      await h.dispose();
+    }
+  }
+
+  // (b) Repeated SUMMARY_TIMEOUT preserves jobId, increments consecutiveFailures, and trips paused_failure.
+  {
+    const h = await createAutoContHarness('timeout', { failureThreshold: 2 });
+    try {
+      h.setFailMode('timeout');
+      h.session.append('turn/start', { turn: 10 });
+      await assert.rejects(h.engine.compactIfNeeded(h.agent, 'pressure', new AbortController().signal));
+      const first = readResumableCompaction(h.engine.sessionState, h.session.id);
+      assert.ok(first);
+      assert.equal(first.status, 'interrupted');
+      assert.equal(first.interruptReason, 'timeout');
+      assert.equal(first.consecutiveFailures, 1);
+
+      await assert.rejects(h.engine.compactIfNeeded(h.agent, 'pressure', new AbortController().signal));
+      const second = readResumableCompaction(h.engine.sessionState, h.session.id);
+      assert.ok(second);
+      assert.equal(second.jobId, first.jobId, 'repeated failures must preserve original jobId');
+      assert.equal(second.consecutiveFailures, 2);
+      assert.equal(second.status, 'paused_failure');
+      assert.equal(publicResumableSummary(second, { failureThreshold: 2 }).canAutoResume, false);
+      h.session.append('turn/end', { turn: 10, reason: { kind: 'completed' } });
+    } finally {
+      await h.dispose();
+    }
+  }
+
+  // (c) Mid-continuation user cancellation persists interrupted/cancelled with 0 consecutiveFailures.
+  {
+    const h = await createAutoContHarness('abort');
+    try {
+      const ctrl = new AbortController();
+      h.setActiveAbort(ctrl);
+      h.setFailMode('abort');
+      h.session.append('turn/start', { turn: 10 });
+      await assert.rejects(h.engine.compactIfNeeded(h.agent, 'pressure', ctrl.signal));
+      const resumable = readResumableCompaction(h.engine.sessionState, h.session.id);
+      assert.ok(resumable);
+      assert.equal(resumable.status, 'interrupted');
+      assert.equal(resumable.interruptReason, 'cancelled');
+      assert.equal(resumable.consecutiveFailures, 0);
+      h.session.append('turn/end', { turn: 10, reason: { kind: 'completed' } });
+    } finally {
+      await h.dispose();
+    }
+  }
+
+  // (d) Direct compactIfNeeded completion clears persisted resumableCompaction even when state.resumableJob is null.
+  {
+    const h = await createAutoContHarness('direct-clear');
+    try {
+      h.setFailMode('econnreset');
+      h.session.append('turn/start', { turn: 10 });
+      await assert.rejects(h.engine.compactIfNeeded(h.agent, 'pressure', new AbortController().signal));
+      assert.equal(readResumableCompaction(h.engine.sessionState, h.session.id)?.status, 'interrupted');
+
+      h.setFailMode(null);
+      const done = await h.engine.compactIfNeeded(h.agent, 'pressure', new AbortController().signal);
+      assert.ok(done?.compactionId);
+      assert.equal(readResumableCompaction(h.engine.sessionState, h.session.id), null);
+      h.session.append('turn/end', { turn: 10, reason: { kind: 'completed' } });
+    } finally {
+      await h.dispose();
+    }
+  }
+
+  // (e) Source-drifted continuationPending stays on orphanedPending path without forging a resumableCompaction.
+  {
+    const h = await createAutoContHarness('drifted');
+    try {
+      const targetSeqs = h.session.surface.nodes.slice(1, -1);
+      const frozen = freezeContinuation(h.engine.sessionState, h.session, targetSeqs, 12_000);
+      const driftedEv = h.session.eventAt(frozen.seqs[0]);
+      driftedEv.data.content[0].text += ' (drifted)';
+      h.session.append('turn/start', { turn: 10 });
+      const callsBefore = h.calls.length;
+      const outcome = await h.engine.compactIfNeeded(h.agent, 'pressure', new AbortController().signal);
+      assert.equal(outcome, null, 'source-drifted orphan pending must bail out before automatic compaction');
+      assert.equal(h.calls.length, callsBefore, 'source-drifted orphan pending must not invoke the model');
+      assert.equal(readResumableCompaction(h.engine.sessionState, h.session.id), null);
+      const harness = createRpcHarness(h.root, h.engine, h.session);
+      const st = await harness.rpc('status', { sessionId: h.session.id });
+      assert.equal(st.body.resumable.orphanedPending, true);
+      assert.equal(st.body.resumable.sourceChanged, true);
+      h.session.append('turn/end', { turn: 10, reason: { kind: 'completed' } });
+    } finally {
+      await h.dispose();
+    }
+  }
+});
+
 const passed = results.filter((r) => r.pass).length;
 const failed = results.filter((r) => !r.pass).length;
 console.log(JSON.stringify({ passed, failed, results }, null, 2));

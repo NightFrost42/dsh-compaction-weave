@@ -500,9 +500,15 @@ await test('group6-fix1-continuation-enabled-unwraps-nested-deferral-and-cooldow
   });
   assert.equal(resolveDeferralReasonCode(aggWrap), 'SUMMARY_NOT_SMALLER');
 
-  const fatalStruct = Object.assign(new Error('invalid structure'), {
+  const structWrap = Object.assign(new Error('invalid structure'), {
     code: 'COMPACTION_CAPACITY_BLOCKED',
     cause: Object.assign(new Error('bad headings'), { code: 'SUMMARY_STRUCTURE_INVALID' }),
+  });
+  assert.equal(resolveDeferralReasonCode(structWrap), 'SUMMARY_STRUCTURE_INVALID');
+
+  const fatalStruct = Object.assign(new Error('invalid summary'), {
+    code: 'COMPACTION_CAPACITY_BLOCKED',
+    cause: Object.assign(new Error('invalid summary payload'), { code: 'SUMMARY_INVALID' }),
   });
   assert.equal(resolveDeferralReasonCode(fatalStruct), null);
 
