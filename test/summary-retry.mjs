@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
+import { mkdtempDisposable } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {isNonSnippableCompactionError} from '../lib/bili-conflict.js';
 import {failureExplanation} from '../lib/failure-diagnostics.js';
 import {getReasoningRouteHint,isOutputTokenTruncationError,isUnavailableIndependentTarget,summarizeWithChain} from '../lib/summary.js';
 import {resolveSummaryCapacity} from '../lib/summary-budget.js';
 import {SummaryAssembler} from '../lib/meter.js';
-import {isExplicitHttp4xxError,isZeroOutputOpaquePiAiError,retryableSummaryError,waitForSummaryRetry} from '../lib/summary-retry.js';
+import {isExplicitHttp4xxError,isZeroOutputOpaquePiAiError,isZeroOutputOpaqueVerbatimError,retryableSummaryError,waitForSummaryRetry} from '../lib/summary-retry.js';
 import {WeaveCompactionEngine} from '../lib/engine.js';
+import {buildPrecomputedSliceSpec,generateValidatedPrecomputedSpan} from '../lib/engine/parallel-fold.js';
+import {memoryPolicyInstruction} from '../lib/memory-policy.js';
+import {buildDraft,buildMessage,createHarness,createSession,resolveBudget} from './m0-bench/session.mjs';
 const results=[];async function test(name,fn){try{await fn();results.push({name,pass:true});}catch(error){results.push({name,pass:false,error:error.message,stack:error.stack});}}
 const err=(code,extras={})=>Object.assign(new Error(code),{code,...extras});
 const timeout=()=>err('SUMMARY_TIMEOUT',{timeoutMs:5000});
@@ -1032,6 +1038,366 @@ await test('async-validate-rejection-abort-preserves-signal-reason-and-budget', 
   assert.equal(res.error?.code, 'ABORTED');
   assert.equal(calls, 1, 'must not retry after async validate abort');
   assert.equal(extraGenerationBudget.used, 0, 'abort during async validate must not consume extraGenerationBudget');
+});
+
+await test('verbatim-opaque-predicate-scopes-invalid-request-and-excludes-structured-param', () => {
+  for (const error of [
+    opaqueError({ ...zeroOutput }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput }),
+    err('INVALID_REQUEST_ERROR', { message: opaqueMessage, ...zeroOutput }),
+    { ...zeroOutput, failure: { code: 'INVALID_REQUEST', message: opaqueMessage } },
+    err('PI_AI_ERROR', { message: opaqueMessage, ...zeroOutput, cause: { code: 'INVALID_REQUEST' } }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, type: 'invalid_request_error' }),
+  ]) {
+    assert.equal(isZeroOutputOpaqueVerbatimError(error), true);
+  }
+  for (const code of ['INVALID_REQUEST', 'INVALID_REQUEST_ERROR']) {
+    const inv = err(code, { message: opaqueMessage, ...zeroOutput });
+    assert.equal(isZeroOutputOpaquePiAiError(inv), false, `${code} must stay excluded from global PI_AI predicate`);
+    assert.equal(retryableSummaryError(inv), false, `${code} must stay fail-fast globally`);
+  }
+  for (const bad of [
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, param: 'input' }),
+    err('PI_AI_ERROR', { message: opaqueMessage, ...zeroOutput, parameter: 'reasoning' }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, error: { param: 'messages[0]' } }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, details: { parameter: 'max_tokens' } }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, body: { param: 'temperature' } }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, body: { error: { param: 'input' } } }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, details: { errors: [{ parameter: 'reasoning' }] } }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, errors: [{ param: 'tools' }] }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, response: { body: { error: { param: 'model' } } } }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, response: { body: { error: { code: 'content_policy_violation', message: 'rejected' } } } }),
+    opaqueError({ ...zeroOutput, failures: ['HTTP 403 Forbidden'] }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, details: { errors: ['content policy violation'] } }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, type: 'authentication_error' }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, error: { type: 'content_policy_violation' } }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, error: { type: 'insufficient_quota' } }),
+    err('INVALID_REQUEST', { message: opaqueMessage, textChars: 3, reasoningChars: 0 }),
+    err('INVALID_REQUEST', { message: opaqueMessage, textChars: 0, reasoningChars: 5 }),
+    err('INVALID_REQUEST', { message: opaqueMessage, textChars: 0, reasoningChars: 0, reasoningTokens: 2 }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, sawToolCall: true }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, status: 400 }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, status: 401 }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, status: 403 }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, message: 'unauthorized api key' }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, message: 'insufficient_quota' }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, message: 'context length exceeded' }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, message: 'image input not supported' }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, message: 'content_policy violation' }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, code: 'ABORTED' }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, code: 'TIMEOUT' }),
+  ]) {
+    assert.equal(isZeroOutputOpaqueVerbatimError(bad), false);
+    assert.equal(isZeroOutputOpaquePiAiError(bad), false);
+  }
+  // Global PI_AI predicate must also reject nested body.error.code = INVALID_REQUEST.
+  assert.equal(
+    isZeroOutputOpaquePiAiError(err('PI_AI_ERROR', { message: opaqueMessage, ...zeroOutput, body: { error: { code: 'INVALID_REQUEST' } } })),
+    false,
+  );
+  assert.equal(
+    isZeroOutputOpaquePiAiError(err('PI_AI_ERROR', { message: opaqueMessage, ...zeroOutput, response: { body: { error: { code: 'content_policy_violation' } } } })),
+    false,
+  );
+});
+
+function verbatimChainFixture(streamFailures, options = {}) {
+  const calls = [];
+  const modes = [];
+  const rebuildCalls = [];
+  const verbatimMsg = { role: 'user', content: [{ type: 'text', text: 'VERBATIM_SOURCE_MESSAGE' }] };
+  const compactMsg = { role: 'user', content: [{ type: 'text', text: 'COMPACT_REBUILT_MESSAGE' }] };
+  const llm = {
+    async resolveModelInfo() {
+      return { reasoning: { efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' } };
+    },
+    async *stream(opts) {
+      calls.push(structuredClone(opts));
+      const text = opts.messages.map((m) => m.content?.[0]?.text ?? '').join('\n');
+      modes.push(text.includes('COMPACT_REBUILT_MESSAGE') ? 'compact' : 'verbatim');
+      const failure = streamFailures[calls.length - 1];
+      if (failure instanceof Error) throw failure;
+      if (failure && typeof failure === 'object') {
+        yield { type: 'finish', reason: { kind: 'error', failure } };
+        return;
+      }
+      yield { type: 'text-delta', text: 'accepted-summary' };
+      yield { type: 'finish', kind: 'stop' };
+    },
+  };
+  const makeArgs = () => ({
+    ctx: { llm },
+    agent: { session: { id: 'verbatim-downgrade-fixture' } },
+    input: { messages: [verbatimMsg], tools: [] },
+    chain: { targets: [{ provider: 'fixture', model: 'verbatim-model' }] },
+    options: {
+      maxTokens: 1024,
+      timeoutMs: 5000,
+      language: 'en',
+      retryCount: 0,
+      retryDelayMs: 0,
+      preservePrefixCache: true,
+      summaryReasoningEffort: 'auto',
+      primary: { provider: 'fixture', model: 'verbatim-model', reasoningEffort: 'high' },
+      rebuildIsolatedInput: () => {
+        rebuildCalls.push(calls.length);
+        return { messages: [compactMsg], tools: [] };
+      },
+      ...options,
+    },
+    signal: new AbortController().signal,
+  });
+  return { calls, modes, rebuildCalls, llm, makeArgs };
+}
+
+await test('verbatim-pi-ai-error-skips-verbatim-omit-keeps-effort-on-compact-then-omits', async () => {
+  const f = verbatimChainFixture([
+    { code: 'PI_AI_ERROR', message: opaqueMessage },
+    { code: 'PI_AI_ERROR', message: opaqueMessage },
+  ]);
+  const res = await summarizeWithChain(f.makeArgs());
+  assert.equal(res.rawText, 'accepted-summary');
+  assert.equal(res.isolatedTranscript, true);
+  assert.deepEqual(f.modes, ['verbatim', 'compact', 'compact']);
+  assert.deepEqual(sentEfforts(f.calls), ['low', 'low', 'omitted']);
+  assert.equal(f.rebuildCalls.length, 1);
+
+  // Next compaction on the same session/route must still start in verbatim mode.
+  const next = await summarizeWithChain(f.makeArgs());
+  assert.equal(next.rawText, 'accepted-summary');
+  assert.equal(next.isolatedTranscript, false);
+  assert.equal(f.modes[3], 'verbatim');
+  assert.equal(sentEfforts(f.calls)[3], 'low');
+});
+
+await test('verbatim-invalid-request-downgrades-once-keeps-effort-and-second-fails-fast', async () => {
+  const ok = verbatimChainFixture([{ code: 'INVALID_REQUEST', message: opaqueMessage }]);
+  const res = await summarizeWithChain(ok.makeArgs());
+  assert.equal(res.rawText, 'accepted-summary');
+  assert.deepEqual(ok.modes, ['verbatim', 'compact']);
+  assert.deepEqual(sentEfforts(ok.calls), ['low', 'low']);
+
+  const failTwice = verbatimChainFixture([
+    { code: 'INVALID_REQUEST', message: opaqueMessage },
+    { code: 'INVALID_REQUEST', message: opaqueMessage },
+  ], { retryCount: 2 });
+  await assert.rejects(summarizeWithChain(failTwice.makeArgs()));
+  assert.deepEqual(failTwice.modes, ['verbatim', 'compact']);
+  assert.deepEqual(sentEfforts(failTwice.calls), ['low', 'low']);
+
+  const failMixedTransport = verbatimChainFixture([
+    { code: 'INVALID_REQUEST', message: opaqueMessage },
+    err('INVALID_REQUEST', { message: opaqueMessage, cause: err('ETIMEDOUT') }),
+  ], { retryCount: 2 });
+  await assert.rejects(summarizeWithChain(failMixedTransport.makeArgs()));
+  assert.deepEqual(failMixedTransport.modes, ['verbatim', 'compact'], 'downgraded INVALID_REQUEST with ETIMEDOUT cause must fail fast');
+
+  const failWrappedMixedTransport = verbatimChainFixture([
+    { code: 'INVALID_REQUEST', message: opaqueMessage },
+    err('PI_AI_ERROR', { message: opaqueMessage, cause: err('INVALID_REQUEST', { message: opaqueMessage, cause: err('ETIMEDOUT') }) }),
+  ], { retryCount: 2 });
+  await assert.rejects(summarizeWithChain(failWrappedMixedTransport.makeArgs()));
+  assert.deepEqual(failWrappedMixedTransport.modes, ['verbatim', 'compact'], 'wrapped PI_AI_ERROR -> INVALID_REQUEST -> ETIMEDOUT must fail fast');
+
+  // Shared downgrade state prevents a second downgrade across image-strip retries.
+  const sharedState = { used: false };
+  const f1 = verbatimChainFixture([{ code: 'INVALID_REQUEST', message: opaqueMessage }], { verbatimCompactDowngradeState: sharedState });
+  const r1 = await summarizeWithChain(f1.makeArgs());
+  assert.equal(r1.rawText, 'accepted-summary');
+  assert.equal(sharedState.used, true);
+  const f2 = verbatimChainFixture([{ code: 'INVALID_REQUEST', message: opaqueMessage }], { verbatimCompactDowngradeState: sharedState });
+  await assert.rejects(summarizeWithChain(f2.makeArgs()));
+  assert.deepEqual(f2.modes, ['verbatim']);
+
+  // Single downgrade cap even when a second target is present in the chain.
+  const multi = verbatimChainFixture([
+    { code: 'INVALID_REQUEST', message: opaqueMessage },
+    { code: 'INVALID_REQUEST', message: opaqueMessage },
+  ], { retryCount: 0 });
+  const multiArgs = multi.makeArgs();
+  multiArgs.chain.targets.push({ provider: 'fixture', model: 'second-model' });
+  await assert.rejects(summarizeWithChain(multiArgs));
+  assert.deepEqual(multi.modes, ['verbatim', 'compact']);
+});
+
+await test('verbatim-explicit-4xx-auth-quota-overflow-image-policy-and-frozen-param-fail-fast', async () => {
+  for (const failure of [
+    err('INVALID_REQUEST', { message: opaqueMessage, status: 400 }),
+    err('INVALID_REQUEST', { message: opaqueMessage, status: 401 }),
+    err('INVALID_REQUEST', { message: opaqueMessage, status: 403 }),
+    err('INVALID_REQUEST', { message: 'invalid_api_key' }),
+    err('INVALID_REQUEST', { message: 'insufficient_quota' }),
+    err('INVALID_REQUEST', { message: 'context length exceeded' }),
+    err('INVALID_REQUEST', { message: 'does not support image input' }),
+    err('INVALID_REQUEST', { message: 'content_policy violation' }),
+    Object.freeze(err('INVALID_REQUEST', { message: opaqueMessage, param: 'input' })),
+    Object.freeze(err('INVALID_REQUEST', { message: opaqueMessage, cause: new Error('upstream'), param: 'input' })),
+    Object.freeze(err('PI_AI_ERROR', { message: opaqueMessage, cause: new Error('upstream'), error: Object.freeze({ param: 'reasoning.effort' }) })),
+    Object.freeze(err('INVALID_REQUEST', { message: opaqueMessage, cause: new Error('upstream'), response: Object.freeze({ body: Object.freeze({ error: Object.freeze({ code: 'content_policy_violation' }) }) }) })),
+  ]) {
+    const f = verbatimChainFixture([failure], { retryCount: 2 });
+    await assert.rejects(summarizeWithChain(f.makeArgs()));
+    assert.equal(f.calls.length, 1, `expected strict 0-retry for ${failure.message} param=${failure.param ?? failure.error?.param ?? ''}`);
+    assert.deepEqual(f.modes, ['verbatim']);
+  }
+});
+
+await test('verbatim-downgrade-skipped-during-background-warmup', async () => {
+  const f = verbatimChainFixture([{ code: 'PI_AI_ERROR', message: opaqueMessage }], { retryCount: 0 });
+  const warmupArgs = { ...f.makeArgs(), warmup: true };
+  const res = await summarizeWithChain(warmupArgs);
+  assert.equal(res.rawText, 'accepted-summary');
+  assert.deepEqual(f.modes, ['verbatim', 'verbatim']);
+  assert.deepEqual(sentEfforts(f.calls), ['low', 'omitted']);
+});
+
+function createPureChatEngineFixture(root) {
+  const turns = [
+    buildMessage('user', 'PREFIX_CONTEXT_USER: Keep baseline architecture stable. ' + 'Prefix '.repeat(40)),
+    buildMessage('assistant', 'PREFIX_CONTEXT_ASSISTANT: Baseline recorded. ' + 'Prefix '.repeat(40)),
+  ];
+  for (let i = 1; i <= 4; i++) {
+    turns.push(buildMessage('user', `PURE_CHAT_USER_TURN_${i}: Keep port ${8000 + i} and retry budget ${i}. ` + 'Detail '.repeat(90)));
+    turns.push(i === 1
+      ? {
+          type: 'assistant/message',
+          surfaceOp: 'append',
+          data: {
+            message: {
+              role: 'assistant',
+              source: { kind: 'assistant' },
+              content: [
+                { type: 'reasoning', text: 'UNSIGNED_PURE_CHAT_REASONING_TO_STRIP' },
+                { type: 'text', text: `PURE_CHAT_ASSISTANT_TURN_${i}: Recorded port ${8000 + i}. ` + 'Analysis '.repeat(90) },
+              ],
+            },
+          },
+        }
+      : buildMessage('assistant', `PURE_CHAT_ASSISTANT_TURN_${i}: Recorded port ${8000 + i}. ` + 'Analysis '.repeat(90)));
+  }
+  const session = createSession([buildMessage('system', 'System prompt.'), ...turns], { id: 'pure-chat-verbatim' });
+  const harness = createHarness(root, session, {
+    window: 200000,
+    config: { summaryReasoningEffort: 'auto', summaryRetryCount: 0, summaryRetryDelayMs: 0, language: 'en' },
+    respond: () => buildDraft(['Pure chat summary.']),
+  });
+  const seen = [];
+  const validSummary = buildDraft([
+    'Port 8001, 8002, 8003, 8004 with retry budgets 1, 2, 3, 4.',
+    'All four pure-chat turns recorded cleanly.',
+    'None.',
+    'Continue implementation.',
+  ]);
+  let failNext = true;
+  harness.engine.ctx.llm.resolveModelInfo = async () => ({
+    contextWindow: 200000,
+    defaultMaxTokens: 8192,
+    reasoning: { efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+  });
+  harness.engine.ctx.llm.stream = async function* (opts) {
+    seen.push({
+      effort: 'reasoningEffort' in opts ? opts.reasoningEffort : 'omitted',
+      messages: structuredClone(opts.messages),
+    });
+    if (failNext) {
+      failNext = false;
+      yield { type: 'finish', reason: { kind: 'error', failure: { code: 'INVALID_REQUEST', message: opaqueMessage } } };
+      return;
+    }
+    yield { type: 'text-delta', text: validSummary };
+    yield { type: 'finish', kind: 'stop' };
+  };
+  const armNextFailure = (v) => { failNext = v; };
+  harness.agent.options.reasoningEffort = 'high';
+  harness.session.requestHeader = () => ({ config: { provider: 'p', model: 'm', maxTokens: 8192, reasoningEffort: 'high' }, tools: [] });
+  return { ...harness, session, seen, armNextFailure };
+}
+
+function summarizeMessageShape(messages) {
+  const joined = messages.map((m) => (m.content ?? []).map((b) => b.text ?? '').join('\n')).join('\n');
+  return { count: messages.length, roles: messages.map((m) => m.role), joined };
+}
+
+await test('engine-span-commit-pure-chat-downgrades-verbatim-to-compact-and-restores-verbatim', async () => {
+  await using scratch = await mkdtempDisposable(join(tmpdir(), 'weave-verbatim-span-'));
+  const f = createPureChatEngineFixture(scratch.path);
+  try {
+    const seqs = f.session.surface.nodes.slice(3, 9);
+    const first = await f.engine._compactSpan(seqs[0], seqs.at(-1), f.agent, new AbortController().signal, {
+      preservePrefixCache: true,
+    }, 0);
+    assert.ok(first?.compactionId);
+    assert.equal(f.seen.length, 2);
+    assert.deepEqual(f.seen.map((s) => s.effort), ['low', 'low']);
+    const shape1 = summarizeMessageShape(f.seen[0].messages);
+    const shape2 = summarizeMessageShape(f.seen[1].messages);
+    assert.notDeepEqual(f.seen[1].messages, f.seen[0].messages, 'compact downgrade must rewrite messages on pure-chat input');
+    assert.ok(shape1.joined.includes('PREFIX_CONTEXT_USER'), 'verbatim must include retained prefix context');
+    assert.ok(shape1.joined.includes('UNSIGNED_PURE_CHAT_REASONING_TO_STRIP'), 'verbatim must preserve unsigned reasoning');
+    assert.ok(!shape2.joined.includes('PREFIX_CONTEXT_USER'), 'compact rebuild must drop verbatim prefix context');
+    assert.ok(!shape2.joined.includes('UNSIGNED_PURE_CHAT_REASONING_TO_STRIP'), 'compact rebuild must strip unsigned reasoning');
+    assert.ok(!shape2.joined.includes('Incremental span:'), 'compact rebuild must drop verbatim prefixBoundary note');
+    assert.ok(shape2.count < shape1.count, `expected compact message count (${shape2.count}) < verbatim (${shape1.count})`);
+    assert.ok(shape2.joined.includes('Memory') || shape2.joined.includes('requirement') || shape2.joined.includes('preserve') || shape2.joined.includes('PRESERVE'), 'compact input must keep memoryPolicyInstruction');
+
+    // Subsequent compaction on the same session starts in verbatim mode again.
+    f.armNextFailure(false);
+    f.session.append('user/message', { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Next turn ' + 'x'.repeat(300) }] }, { surfaceOp: 'append' });
+    f.session.append('assistant/message', { message: { role: 'assistant', source: { kind: 'assistant' }, content: [{ type: 'text', text: 'Next reply ' + 'y'.repeat(300) }] } }, { surfaceOp: 'append' });
+    const nextSeqs = f.session.surface.nodes.slice(3);
+    await f.engine._compactSpan(nextSeqs[0], nextSeqs.at(-1), f.agent, new AbortController().signal, {
+      preservePrefixCache: true,
+    }, 0);
+    assert.equal(f.seen.length, 3);
+    const shape3 = summarizeMessageShape(f.seen[2].messages);
+    assert.ok(shape3.joined.includes('PREFIX_CONTEXT_USER'), 'subsequent compaction must still start in verbatim mode');
+    assert.ok(shape3.joined.includes('Incremental span:'), 'subsequent compaction must include verbatim prefixBoundary note');
+  } finally {
+    f.engine.dispose();
+  }
+});
+
+await test('engine-parallel-fold-pure-chat-downgrades-verbatim-to-compact-with-memory-instruction', async () => {
+  await using scratch = await mkdtempDisposable(join(tmpdir(), 'weave-verbatim-fold-'));
+  const f = createPureChatEngineFixture(scratch.path);
+  try {
+    const seqs = f.session.surface.nodes.slice(3, 9);
+    const { spec: budgetSpec } = await resolveBudget(f);
+    const policy = f.engine.config;
+    const precomputed = buildPrecomputedSliceSpec(f.engine, f.session, seqs, policy, {
+      preservePrefixCache: true,
+      budgetSpec,
+    });
+    const expectedInstruction = memoryPolicyInstruction(precomputed.memorySelection, { includeRetained: policy?.cachePreservePrefix !== false });
+    const targets = f.engine._resolveSummaryTargets(policy, f.agent);
+    const capacity = await resolveSummaryCapacity(f.engine.ctx, targets, { ...policy, maxTokens: 4096 });
+    const res = await generateValidatedPrecomputedSpan(f.engine, {
+      session: f.session,
+      agent: f.agent,
+      policy,
+      budgetSpec,
+      targets,
+      capacity,
+      maxTokens: 4096,
+      signal: new AbortController().signal,
+      spec: precomputed,
+    });
+    assert.ok(res?.compactionId);
+    assert.equal(f.seen.length, 2);
+    assert.deepEqual(f.seen.map((s) => s.effort), ['low', 'low']);
+    const shape1 = summarizeMessageShape(f.seen[0].messages);
+    const shape2 = summarizeMessageShape(f.seen[1].messages);
+    assert.notDeepEqual(f.seen[1].messages, f.seen[0].messages, 'parallel-fold downgrade must rewrite pure-chat messages to compact');
+    assert.ok(shape1.joined.includes('PREFIX_CONTEXT_USER'), 'parallel-fold verbatim must include retained prefix context');
+    assert.ok(shape1.joined.includes('UNSIGNED_PURE_CHAT_REASONING_TO_STRIP'), 'parallel-fold verbatim must preserve unsigned reasoning');
+    assert.ok(!shape2.joined.includes('PREFIX_CONTEXT_USER'), 'parallel-fold compact rebuild must drop verbatim prefix context');
+    assert.ok(!shape2.joined.includes('UNSIGNED_PURE_CHAT_REASONING_TO_STRIP'), 'parallel-fold compact rebuild must strip unsigned reasoning');
+    assert.ok(!shape2.joined.includes('Incremental span:'), 'parallel-fold compact rebuild must drop verbatim prefixBoundary note');
+    assert.ok(shape2.count < shape1.count, `expected compact message count (${shape2.count}) < verbatim (${shape1.count})`);
+    assert.ok(shape2.joined.includes(expectedInstruction), 'parallel-fold compact rebuild must append memoryPolicyInstruction');
+  } finally {
+    f.engine.dispose();
+  }
 });
 
 console.log(JSON.stringify({passed:results.filter(x=>x.pass).length,failed:results.filter(x=>!x.pass).length,results},null,2));if(results.some(x=>!x.pass))process.exitCode=1;

@@ -162,6 +162,67 @@ await test('B2: root checkpoint 12K on 200K window misses with weak-prefix and t
   assert.ok(plan.range.end < session.surface.nodes[4], 'deep clear must protect the 30K tail');
 });
 
+await test('B2b: 100K (80K threshold) scales weak-prefix floor to 20K, keeps 24K-30K prefixes, and deep-clears 15K', () => {
+  const policy = resolveConfig({}).config;
+  const spec80k = { contextWindow: 100000, workingWindow: 100000, thresholdTokens: 80000, messageBudgetTokens: 96000 };
+  const make80kSession = () => createSession([
+    buildMessage('system', 'System rules.'),
+    makeCheckpoint('Stable root checkpoint.'),
+    buildMessage('assistant', 'Heavy turn 1.'),
+    buildMessage('assistant', 'Heavy turn 2.'),
+    buildMessage('user', 'Recent tail question.'),
+    buildMessage('assistant', 'Recent tail answer.'),
+  ]);
+
+  // total 76000 => max(min(32768, 20000), floor(76000*0.25)=19000) = 20000
+  const s76 = make80kSession();
+  const m76 = makeMeasured(s76, [2000, 14000, 20000, 16000, 12000, 12000]);
+  let o76 = null;
+  assert.equal(selectCachePreservingRange(s76, m76, 16000, policy, 64000, { spec: spec80k, onOutcome: (o) => { o76 = o; } }), null);
+  assert.equal(o76?.reason, 'weak-prefix');
+  assert.equal(o76?.minPreservablePrefixTokens, 20000);
+
+  // total 84000 => max(20000, floor(84000*0.25)=21000) = 21000; healthy 24K and 30K prefixes must survive.
+  for (const cpTokens of [22000, 28000]) {
+    const sHealthy = make80kSession();
+    const tail = 16000;
+    const bulk = 84000 - 2000 - cpTokens - tail;
+    const mHealthy = makeMeasured(sHealthy, [2000, cpTokens, Math.floor(bulk / 2), bulk - Math.floor(bulk / 2), 8000, 8000]);
+    let oHealthy = null;
+    const kept = selectCachePreservingRange(sHealthy, mHealthy, tail, policy, 60000, {
+      spec: spec80k,
+      onOutcome: (o) => { oHealthy = o; },
+    });
+    assert.ok(kept, `expected healthy ${2000 + cpTokens} prefix to be preserved on 80K threshold`);
+    assert.equal(oHealthy?.outcome, 'selected');
+  }
+
+  // Weak 15K prefix at total 84000 misses with weak-prefix and enters broken-head deep clear.
+  const sWeak = make80kSession();
+  const mWeak = makeMeasured(sWeak, [2000, 13000, 28000, 25000, 8000, 8000]);
+  let oWeak = null;
+  assert.equal(selectCachePreservingRange(sWeak, mWeak, 16000, policy, 60000, { spec: spec80k, onOutcome: (o) => { oWeak = o; } }), null);
+  assert.equal(oWeak?.reason, 'weak-prefix');
+  assert.equal(oWeak?.minPreservablePrefixTokens, 21000);
+  const weakPlan = planPrefixOrDeepClearRange({
+    session: sWeak, measurement: mWeak, retainTokens: 16000, policy, spec: spec80k, targetTokens: 60000,
+  });
+  assert.equal(weakPlan.deepClearActive, true);
+  assert.equal(weakPlan.mode, 'broken-head-deep-clear');
+
+  // Tight 40K threshold keeps weak-prefix gate disabled.
+  const spec40k = { contextWindow: 50000, workingWindow: 50000, thresholdTokens: 40000, messageBudgetTokens: 48000 };
+  const sTight = make80kSession();
+  const mTight = makeMeasured(sTight, [1000, 2000, 16000, 14000, 4000, 4000]);
+  let oTight = null;
+  const keptTight = selectCachePreservingRange(sTight, mTight, 8000, policy, 30000, {
+    spec: spec40k,
+    onOutcome: (o) => { oTight = o; },
+  });
+  assert.ok(keptTight);
+  assert.equal(oTight?.outcome, 'selected');
+});
+
 await test('B3: DeepSeek thinking route accounts for reasoning-strip cache break; non-DeepSeek and signed reasoning do not', () => {
   const policy = resolveConfig({}).config;
   const spec = { provider: 'deepseek-account', contextWindow: 200000, workingWindow: 200000, thresholdTokens: 160000, messageBudgetTokens: 192000 };

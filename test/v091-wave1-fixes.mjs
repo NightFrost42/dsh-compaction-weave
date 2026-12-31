@@ -212,34 +212,36 @@ await test('fix1-real-round2-failure-chain-threshold1-0page-and-accepted-page-an
       let timeoutCount = 0;
       let failRound2 = true;
       const isContMode = mode.startsWith('continuation-');
+      // Keep thresholdTokens < 64000 (MIN_THRESHOLD_FOR_WEAK_PREFIX_GATE) so this
+      // fixture exercises the non-deep-clear round-2 pauseAutoResume path.
       const entries = isContMode
         ? [
             { role: 'system', text: 'Sys.' },
             { role: 'user', text: 'Keep rule alpha.' },
-            // Chunk 1 (~84 KB <= 120 KB -> ~21000 tok): commits cleanly in round 1
-            { role: 'assistant', text: 'Chunk0_body '.repeat(7000) },
+            // Chunk 1 (~60 KB <= 100 KB -> ~15000 tok): commits cleanly in round 1
+            { role: 'assistant', text: 'Chunk0_body '.repeat(5000) },
             { role: 'user', text: 'Keep rule beta.' },
-            // Oversize single message (~210 KB > 120 KB -> ~52500 tok): triggers real SUMMARY_GROUP_TOO_LARGE -> continuation (>=2 pages)
-            { role: 'assistant', text: 'Oversize_cont_body '.repeat(11000) },
+            // Oversize single message (~180 KB > 100 KB -> ~45000 tok): triggers real SUMMARY_GROUP_TOO_LARGE -> continuation (>=2 pages)
+            { role: 'assistant', text: 'Oversize_cont_body '.repeat(9500) },
             // Tail >= retainTokens (5000 tok) so Oversize stays inside the compactable prefix
             { role: 'user', text: 'Tail context '.repeat(1700) },
           ]
         : [
             { role: 'system', text: 'Sys.' },
             { role: 'user', text: 'Keep rule alpha.' },
-            // Chunk 1 (~84 KB <= 120 KB -> ~21000 tok): commits cleanly in round 1, dropping total from ~85K -> ~64K (< 70K, > 46K)
-            { role: 'assistant', text: 'Chunk0_body '.repeat(7000) },
+            // Chunk 1 (~66 KB <= 100 KB -> ~16500 tok): commits cleanly in round 1, dropping total from ~68K -> ~51.5K (< 60K, > 37.3K)
+            { role: 'assistant', text: 'Chunk0_body '.repeat(5500) },
             { role: 'user', text: 'Keep rule beta.' },
-            // Chunk 2 (~96 KB <= 120 KB -> ~24000 tok): ordinary round-2 chunk
-            { role: 'assistant', text: 'Chunk1_body '.repeat(8000) },
+            // Chunk 2 (~78 KB <= 100 KB -> ~19500 tok): ordinary round-2 chunk
+            { role: 'assistant', text: 'Chunk1_body '.repeat(6500) },
             { role: 'user', text: 'Keep rule gamma.' },
-            // Chunk 3 (~96 KB -> ~24000 tok) + tail (~15600 tok)
-            { role: 'assistant', text: 'Chunk2_body '.repeat(8000) },
-            { role: 'user', text: 'Tail context '.repeat(4800) },
+            // Chunk 3 (~78 KB -> ~19500 tok) + tail (~12350 tok)
+            { role: 'assistant', text: 'Chunk2_body '.repeat(6500) },
+            { role: 'user', text: 'Tail context '.repeat(3800) },
           ];
       const session = makeSession(entries, `sess-real-${mode}`, { openTurn: true });
       const initialMeasured = measureReal(session).totalTokens;
-      assert.ok(initialMeasured > 70000 && initialMeasured < 100000, `${mode}: initial tokens (${initialMeasured}) must be in (70000, 100000)`);
+      assert.ok(initialMeasured > 60000 && initialMeasured < 85000, `${mode}: initial tokens (${initialMeasured}) must be in (60000, 85000)`);
 
       const ctx = {
         on(ev, fn) { if (ev === 'agent/pre-step') preStepHandler = fn; },
@@ -252,7 +254,7 @@ await test('fix1-real-round2-failure-chain-threshold1-0page-and-accepted-page-an
           measure: () => measureReal(session),
         },
         llm: {
-          async resolveModelInfo() { return { contextWindow: 120000, maxTokens: 4096 }; },
+          async resolveModelInfo() { return { contextWindow: 100000, maxTokens: 4096 }; },
           async *stream(req) {
             llmCalls += 1;
             const isCont = JSON.stringify(req.messages?.[0] ?? '').includes('## Goal');
@@ -292,7 +294,7 @@ await test('fix1-real-round2-failure-chain-threshold1-0page-and-accepted-page-an
         failureThreshold: 1,
         summaryRetryCount: 0,
         summaryConcurrency: 1,
-        summaryInputMaxBytes: 120000,
+        summaryInputMaxBytes: 100000,
         continuationMemoryBytes: 4096,
         thresholdRatio: 0.7,
         headroomTokens: 10000,
@@ -302,7 +304,7 @@ await test('fix1-real-round2-failure-chain-threshold1-0page-and-accepted-page-an
       const engine = new WeaveCompactionEngine(ctx, cfg);
       engine.historyToolsAvailable = true;
       engine._resolveSpec = async () => ({
-        messageBudgetTokens: 100000, thresholdTokens: 70000, contextWindow: 120000, retainTokens: 5000, policy: cfg, maxTokens: 4096,
+        messageBudgetTokens: 85000, thresholdTokens: 60000, contextWindow: 100000, retainTokens: 5000, policy: cfg, maxTokens: 4096,
       });
 
       const agent = { session, options: { provider: 'p', model: 'm' } };
@@ -327,7 +329,7 @@ await test('fix1-real-round2-failure-chain-threshold1-0page-and-accepted-page-an
       assert.equal(session.surface.replaceGeneration, 1, `${mode}: round 1 must perform real surface replacement`);
       assert.equal(timeoutCount, 1, `${mode}: must hit real SUMMARY_TIMEOUT exactly once`);
       const afterRound1Tokens = measureReal(session).totalTokens;
-      assert.ok(afterRound1Tokens < 70000, `${mode}: live tokens after round 1 (${afterRound1Tokens}) must be below threshold (70000)`);
+      assert.ok(afterRound1Tokens < 60000, `${mode}: live tokens after round 1 (${afterRound1Tokens}) must be below threshold (60000)`);
       if (mode === 'ordinary-chunk2-timeout') {
         assert.equal(llmCalls, 2, `${mode}: must run real chunk 1 + timed-out chunk 2`);
         assert.equal(contCalls, 0, `${mode}: ordinary chunk-2 timeout must not enter continuation`);
@@ -352,7 +354,7 @@ await test('fix1-real-round2-failure-chain-threshold1-0page-and-accepted-page-an
       assert.equal(savedJob.pauseAutoResume, true, `${mode}: saved job must set pauseAutoResume=true`);
       assert.equal(savedJob.status, 'interrupted', `${mode}: saved job status must stay interrupted`);
 
-      // Next turn still below threshold (< 70000) -> passes with 0 extra LLM calls
+      // Next turn still below threshold (< 60000) -> passes with 0 extra LLM calls
       const callsBeforeBelow = llmCalls;
       let nextRan = false;
       await preStepHandler({ agent, turn: 2, step: 0, signal: new AbortController().signal }, async () => { nextRan = true; });
@@ -363,9 +365,9 @@ await test('fix1-real-round2-failure-chain-threshold1-0page-and-accepted-page-an
         assert.equal(engine._readPendingContinuationAcceptedPages(session, stillPending), 1, `${mode}: accepted page must remain intact across below-threshold turn`);
       }
 
-      // Crossing threshold again (>= 70000) with timeout resolved must genuinely recover and succeed
+      // Crossing threshold again (>= 60000) with timeout resolved must genuinely recover and succeed
       failRound2 = false;
-      const growNeeded = Math.max(0, 72500 - measureReal(session).totalTokens);
+      const growNeeded = Math.max(0, 62500 - measureReal(session).totalTokens);
       if (growNeeded > 0) {
         session.append(
           'user/message',
@@ -374,7 +376,7 @@ await test('fix1-real-round2-failure-chain-threshold1-0page-and-accepted-page-an
         );
       }
       const turn3Before = measureReal(session).totalTokens;
-      assert.ok(turn3Before >= 70000 && turn3Before < 100000, `${mode}: turn 3 tokens (${turn3Before}) must cross threshold [70000, 100000)`);
+      assert.ok(turn3Before >= 60000 && turn3Before < 85000, `${mode}: turn 3 tokens (${turn3Before}) must cross threshold [60000, 85000)`);
       const callsBeforeTurn3 = llmCalls;
       const contBeforeTurn3 = contCalls;
       let turn3NextRan = false;

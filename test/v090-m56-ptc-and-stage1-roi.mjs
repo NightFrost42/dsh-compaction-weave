@@ -326,7 +326,6 @@ for (const [reason, options] of [
   ['no Stage 2 candidates', { hasStage2Candidates: false }],
   ['idle', { mode: 'idle' }],
   ['manual', { mode: 'manual' }],
-  ['rounded Stage 2 target reached', { total: 405004, saved: 40500, policy: { minimumReductionRatio: 0.1 } }],
 ]) {
   await test('Stage 1 remains eligible (' + reason + ')', () => {
     const sweep = estimatePressure(options);
@@ -350,13 +349,51 @@ await test('inclusive 32768 suffix cap, 200K scaled floor, strict 2x ratio and i
   assert.equal(insufficient.deferForParallel, true);
 });
 
-await test('Wave 7 extends Stage 1 cache-ROI skip to mid/large windows (>=96K threshold) while exempting tiny windows', () => {
-  // Tiny <=100K window (threshold < 96K) must NEVER skip sufficient free Stage 1 folding for low cache ROI.
+await test('Stage 1 >= 20% saving still above low watermark is blocked when suffix rewrite exceeds 2x', () => {
+  const blocked = estimatePressure({
+    total: 105000, saved: 25000, suffix: 75000, thresholdTokens: 100000, messageBudgetTokens: 120000,
+  });
+  assert.equal(blocked.estimatedTotalSaved, 25000);
+  assert.equal(blocked.skippedForLowCacheRoi, true);
+  assert.equal(blocked.sufficient, false);
+  assert.equal(blocked.shouldEnter, false);
+  const atLow = estimatePressure({
+    total: 101000, saved: 33000, suffix: 68000, thresholdTokens: 100000, messageBudgetTokens: 120000,
+  });
+  assert.equal(atLow.estimatedTotalSaved, 33000);
+  assert.equal(atLow.skippedForLowCacheRoi, false);
+  assert.equal(atLow.sufficient, true);
+});
+
+await test('Change A extends Stage 1 cache-ROI skip to 100K (80K threshold) while exempting tiny <=40K windows', () => {
+  // True tiny <=40K threshold windows stay exempt from Stage 1 cache-ROI skipping.
+  for (const [thresholdTokens, total, suffix, budget] of [
+    [32000, 36000, 22000, 40000],
+    [40000, 45000, 30000, 50000],
+  ]) {
+    const tiny = estimatePressure({
+      total, saved: 10000, suffix, thresholdTokens, messageBudgetTokens: budget,
+      contextWindow: budget, workingWindow: budget,
+    });
+    assert.deepEqual([tiny.sufficient, tiny.skippedForLowCacheRoi], [true, false]);
+  }
+
+  // 100K window (80K threshold): blocks inverted rewrites, including >=20% saving still above lowWatermark (54400).
   const sweep100k = estimatePressure({
     total: 85000, saved: 10000, suffix: 70000, thresholdTokens: 80000, messageBudgetTokens: 96000,
     contextWindow: 100000, workingWindow: 100000,
   });
-  assert.deepEqual([sweep100k.sufficient, sweep100k.skippedForLowCacheRoi], [true, false]);
+  assert.deepEqual([sweep100k.sufficient, sweep100k.skippedForLowCacheRoi], [false, true]);
+  const sweep100kOver20 = estimatePressure({
+    total: 85000, saved: 20000, suffix: 45000, thresholdTokens: 80000, messageBudgetTokens: 96000,
+    contextWindow: 100000, workingWindow: 100000,
+  });
+  assert.deepEqual([sweep100kOver20.sufficient, sweep100kOver20.skippedForLowCacheRoi], [false, true]);
+  const sweep100kProfitable = estimatePressure({
+    total: 85000, saved: 10000, suffix: 15000, thresholdTokens: 80000, messageBudgetTokens: 96000,
+    contextWindow: 100000, workingWindow: 100000,
+  });
+  assert.deepEqual([sweep100kProfitable.sufficient, sweep100kProfitable.skippedForLowCacheRoi], [true, false]);
 
   // 128K, 200K, and 1M with 200K soft cap protect against >2x inverted rewrites.
   const sweep128k = estimatePressure({
@@ -616,25 +653,27 @@ await test('A2-01 step/end then pre-step preserves the JIT budget for a single o
   verifyParallelStepBudget(root, false));
 await test('A2-01 the same parallel tail allows JIT reuse of a closed prefix', root =>
   verifyParallelStepBudget(root, true));
-await test('Wave 7 tiny 100K window runs free Stage 1 while 200K inverted sweep skips for cache ROI', async root => {
+await test('Change A tiny <=40K window runs free Stage 1 while 100K and 200K inverted sweeps skip for cache ROI', async root => {
   const tinyRoot = join(root, 'tiny');
+  const root100k = join(root, '100k');
   const root200k = join(root, '200k');
   await mkdir(tinyRoot, { recursive: true });
+  await mkdir(root100k, { recursive: true });
   await mkdir(root200k, { recursive: true });
   const tinySession = createParallelStepSession(true, 10);
-  tinySession.id = 'wave7-tiny-100k';
+  tinySession.id = 'change-a-tiny-40k';
   const tinyFixture = createHarness(tinyRoot, tinySession, {
-    window: 100000, config: { language: 'en', headroomTokens: 0 },
+    window: 40000, config: { language: 'en', headroomTokens: 0, thresholdRatio: 0.70 },
     respond: () => buildDraft(['Review files.', 'Reviewed.', 'Check the results.']),
   });
   try {
     const tinyNodes = [...tinySession.surface.nodes];
-    const tinyPrices = new Map(tinyNodes.map((seq) => [seq, 400]));
+    const tinyPrices = new Map(tinyNodes.map((seq) => [seq, 100]));
     const batch1Results = tinyNodes.filter((seq) => tinySession.eventAt(seq)?.type === 'tool/result').slice(0, 4);
-    for (const seq of batch1Results) tinyPrices.set(seq, 6000);
-    tinyPrices.set(tinyNodes.at(-1), 51000);
+    for (const seq of batch1Results) tinyPrices.set(seq, 1750);
+    tinyPrices.set(tinyNodes.at(-1), 21000);
     tinyFixture.engine.ctx.tokenMeter.measure = (target) => {
-      const nodes = target.surface.nodes.map((seq) => ({ seq, tokens: tinyPrices.get(seq) ?? 400 }));
+      const nodes = target.surface.nodes.map((seq) => ({ seq, tokens: tinyPrices.get(seq) ?? 100 }));
       return { nodes, totalTokens: nodes.reduce((sum, n) => sum + n.tokens, 0) };
     };
     const { spec, measurement } = await resolveBudget(tinyFixture);
@@ -648,6 +687,32 @@ await test('Wave 7 tiny 100K window runs free Stage 1 while 200K inverted sweep 
     assert.equal(tinyFixture.calls.length, 0);
   } finally {
     tinyFixture.engine.dispose();
+  }
+
+  const session100k = createParallelStepSession(true, 10);
+  session100k.id = 'change-a-100k';
+  const fixture100k = createHarness(root100k, session100k, {
+    window: 100000, config: { language: 'en', headroomTokens: 0 },
+    respond: () => buildDraft(['Review files.', 'Reviewed.', 'Check the results.']),
+  });
+  try {
+    const nodes100k = [...session100k.surface.nodes];
+    const prices100k = new Map(nodes100k.map((seq) => [seq, 400]));
+    const batch1Results = nodes100k.filter((seq) => session100k.eventAt(seq)?.type === 'tool/result').slice(0, 4);
+    for (const seq of batch1Results) prices100k.set(seq, 6000);
+    prices100k.set(nodes100k.at(-1), 51000);
+    fixture100k.engine.ctx.tokenMeter.measure = (target) => {
+      const nodes = target.surface.nodes.map((seq) => ({ seq, tokens: prices100k.get(seq) ?? 400 }));
+      return { nodes, totalTokens: nodes.reduce((sum, n) => sum + n.tokens, 0) };
+    };
+    const { spec, measurement } = await resolveBudget(fixture100k);
+    const preview = estimateStage1Sweep({
+      session: session100k, measurement, policy: spec.policy, spec, retainTokens: spec.retainTokens, previewOnly: true,
+    });
+    assert.equal(preview.skippedForLowCacheRoi, true);
+    assert.equal(preview.sufficient, false);
+  } finally {
+    fixture100k.engine.dispose();
   }
 
   const session200k = createParallelStepSession(true, 10);
