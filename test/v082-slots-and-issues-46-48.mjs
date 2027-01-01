@@ -719,6 +719,8 @@ async function makeLargeTransportFixture({
   reactiveStep = 1,
   failAtOrAboveBytes = 380000,
   failCode = 'TRANSPORT',
+  failMessage = null,
+  failMode = 'throw',
 } = {}) {
   const root = fs.mkdtempSync(join(tmpdir(), 'weave-w009-'));
   const events = [];
@@ -800,7 +802,21 @@ async function makeLargeTransportFixture({
         const willFail = bytes >= failAtOrAboveBytes;
         calls.push({ bytes, willFail });
         if (willFail) {
-          throw Object.assign(new Error(`DeepSeek Messages transport failed: ECONNRESET (${bytes} bytes)`), {
+          const message = failMessage ?? `DeepSeek Messages transport failed: ECONNRESET (${bytes} bytes)`;
+          if (failMode === 'finish-error') {
+            yield {
+              type: 'finish',
+              reason: {
+                kind: 'error',
+                failure: {
+                  code: failCode,
+                  message,
+                },
+              },
+            };
+            return;
+          }
+          throw Object.assign(new Error(message), {
             code: failCode,
           });
         }
@@ -953,6 +969,60 @@ await test('w009-small-payload-transport-never-splits', async () => {
     assert.equal(f.calls.length, 2, 'small payload TRANSPORT must NOT split via reselect (1 initial + 1 retry only)');
   } finally {
     await f.cleanup();
+  }
+});
+
+await test('serial-large-transport-safety-rejection-never-splits-or-retries', async () => {
+  const cases = [
+    {
+      label: 'zh-safety-retry-0',
+      summaryRetryCount: 0,
+      failMessage: 'Upstream SSE stream failed: 上游安全检查拒绝了本次提示',
+    },
+    {
+      label: 'invalid-prompt-retry-2',
+      summaryRetryCount: 2,
+      failMessage: 'Upstream SSE stream failed: invalid_prompt',
+    },
+  ];
+  for (const spec of cases) {
+    const f = await makeLargeTransportFixture({
+      bodyTurnCount: 12,
+      bodyRepeat: 1200,
+      summaryConcurrency: 1,
+      summaryRetryCount: spec.summaryRetryCount,
+      reactiveStep: 1,
+      failAtOrAboveBytes: 1000,
+      failCode: 'TRANSPORT',
+      failMessage: spec.failMessage,
+      failMode: 'finish-error',
+    });
+    try {
+      const nodesBefore = [...f.session.surface.nodes];
+      const replaceGenBefore = f.session.surface.replaceGeneration;
+      await assert.rejects(
+        () => f.engine.compactNow(f.agent, new AbortController().signal, undefined, false, { fullFold: true }),
+        (err) => err?.cause?.code === 'SUMMARY_ALL_FAILED',
+        `${spec.label}: compactNow must fail on safety rejection`,
+      );
+      assert.equal(f.calls.length, 1, `${spec.label}: llm.stream must be called strictly once`);
+      assert.ok(f.calls[0].bytes >= 512 * 1024, `${spec.label}: first request must hit large-transport threshold (${f.calls[0].bytes} bytes)`);
+      assert.deepEqual(f.session.surface.nodes, nodesBefore, `${spec.label}: original surface nodes must stay unchanged`);
+      assert.equal(f.session.surface.replaceGeneration, replaceGenBefore, `${spec.label}: replaceGeneration must stay unchanged`);
+      const events = f.session.snapshotEvents();
+      assert.equal(events.filter((e) => e.type === 'compaction/summary').length, 0, `${spec.label}: must not emit compaction/summary`);
+      const ends = events.filter((e) => e.type === 'compaction/end');
+      assert.equal(ends.length, 1, `${spec.label}: must close compaction lifecycle once`);
+      assert.ok(ends[0].data?.error, `${spec.label}: compaction/end must record failure error`);
+      assert.deepEqual(await f.engine.journal.pending(f.session.id), [], `${spec.label}: journal must be cleared`);
+      const archiveRoot = join(f.root, 'archive');
+      const archiveFiles = fs.existsSync(archiveRoot) ? fs.readdirSync(archiveRoot, { recursive: true }).filter((p) => !fs.statSync(join(archiveRoot, p)).isDirectory()) : [];
+      assert.equal(archiveFiles.length, 0, `${spec.label}: uncommitted archive must be cleaned up`);
+      assert.equal(f.engine.sessionState.read(f.session.id).failures, 1, `${spec.label}: failure must be recorded once`);
+      assert.equal(f.engine._busy.size, 0, `${spec.label}: engine must not stay busy`);
+    } finally {
+      await f.cleanup();
+    }
   }
 });
 
