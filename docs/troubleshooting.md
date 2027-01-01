@@ -19,11 +19,12 @@
 | 压缩中途暂停、崩退或想放弃未完成断点 | 进行中可点进度卡片“暂停”或执行 `/compact cancel`（用户取消保持 `error.code === 'cancelled'`），已提交分片不会回滚（若已有分块提交，同样携带 `partialCommit: true`、`committedChunks`、`compactionIds`、`remainingSeqsCount` 与 `retryable: true`）；进程崩溃重开会话时插件会在加载前自动闭合残留锁并转为可续传断点。普通中断在下一条消息前自动续传，也可点“继续”或执行 `/compact resume`；若中断后摘要或压缩策略发生变化，自动前置续传会主动暂停（`CONTINUATION_PENDING_POLICY_CHANGED`）而不会静默丢弃已付费页面或重置调用预算，等待显式点击“继续”/执行 `/compact` 或 `/compact discard`；若因额度耗尽（`paused_budget`）或连续失败（`paused_failure`）暂停，不会阻塞正常对话，排查后可点“继续”/`/compact` 恢复，或点“放弃进度”/`/compact discard` 清除断点（完整备份不受影响） |
 | 摘要并发触发 429 限流、耗时偏慢或 `UNSUPPORTED_REASONING_EFFORT` | 默认并发 `summaryConcurrency: 2` 且推理力度为 `auto`（非 Anthropic 路由有思考时压到 `low`，Anthropic 同路由跟随主会话以复用缓存，主会话未开思考时不强行开启），遇 HTTP 429 时会自动将并发降至 1 并冷却重试；直接选择 `low` / `minimal` / `medium` / `high` / `xhigh` / `max` 时若模型不支持也会自动沿阶梯向下回退并省略。若仍被拒，请在 **设置 → 上下文压缩（Weave） → 摘要执行与保留保护** 中将 `summaryReasoningEffort` 设为 `none` 或该模型支持的档位 |
 | 摘要结构不完整或输出截断 | 调高摘要输出上限（`maxTokens`），或更换更适合长文本归纳的摘要模型 |
-| 日志或 `audit-reject/` 里出现 `CONSTRAINT_LOST` / `CONSTRAINT_POLARITY_LOST` / `reason=provenance` | 从 `0.9.0` 起这只是提醒，摘要已经照常提交，不需要处理。检查点最前面会附上相关的用户原话。如果提醒反复来自第三方插件注入的内容（如 `source.kind="memory-surface"`），添加 `extraReferenceSourceKinds: ["memory-surface"]`（或 `extraReferencePrefixes`），让它们不再被当成你的要求。不想要这类检查，可把 `auditEnabled` 设为 `false`。`0.8.26` 及更早版本会因此重试或拦下压缩，升级即可 |
+| 摘要报错 `CONTENT_FILTER` / `invalid_prompt` / 安全拒绝 | 上游拒绝了本次摘要请求。Weave 会立即失败返回（0 次重试、0 次 `omit-effort` 重发、0 次 `verbatim → compact` 降级、并发池不重入队），确保被拒绝的提示不会被重复发送 |
+| 日志或 `audit-reject/` 里出现 `CONSTRAINT_LOST` / `CONSTRAINT_POLARITY_LOST` / `reason=provenance` | `0.9.2` 起已停用对摘要正文的语义正则检查（不再因此告警、附加引文或写入 `audit-reject/`）；旧记录中的此类条目仅作参考。结构、近期原话逐字一致、来源通道隔离与预算检查仍继续生效。如果第三方插件注入的内容混入了近期原话，添加 `extraReferenceSourceKinds: ["memory-surface"]`（或 `extraReferencePrefixes`）做来源隔离。 |
 | 自动压缩连续失败触发熔断（`COMPACTION_STOPPED`） | 失败后输入框上方卡片会显示最近根因错误码、诊断 ID 与高成本大上下文计费提示：排查设置或切换模型后点击「手动重试压缩」（成功后清除熔断计数与放行标记）；如需在预算安全线内先继续对话，可通过设置页「自动压缩熔断后策略」（`confirm` / `degrade` / `block`，默认 `confirm`）或在卡片中二次确认放行，也可随时「恢复拦截」或复制脱敏诊断摘要反馈问题；注意 `RECOVERY_REQUIRED`、待续传与超出 `messageBudgetTokens` 红线永远不会放行 |
 | 同时安装 `dsh-world` 后 Weave 静默未挂载 | 若 `dsh-world` 开启了压缩接管（`compactionSwapped` / `dsh-world/compaction`），会覆盖官方 `@deepseek-ai/dsh-compaction-basic` 行导致 Weave 无法挂载。预设模式请在 World Console 点击 **概览 → 会话预设 → 还原 DSH 预设**；非预设模式设置 `replaceCompaction: false`（`dsh-world` 的日记、`memory_find` 与记忆注入均完整保留），也可搭配 `extraReferenceSourceKinds` / `extraReferencePrefixes` 隔离自定义注入，详见 [配置指南](configuration.md) |
 | 闲置低水位或非真人消息唤醒疑虑 | 当上下文低于 `idleCompactionMinTokens`（闲置低水位）时，插件直接放行本次消息而不发起压缩。`idleNonHumanWakeupEnabled` 默认关闭，开启后也仅允许非真人消息触发 0-LLM 轻压缩且不授予指令权限。 |
-| 发消息或执行 `/compact` 报 `COMPACTION_INVALID_BUDGET` 或 `COMPACTION_REQUEST_BUDGET_EXCEEDED` | 先核对插件版本、适配器上报的真实窗口、实际命中的 `windowProviderMap` 和主回答 `maxTokens`（可先运行 `/compact status` 查看工作窗口与触发线，或用 `/compact reset-window` 清锁重探）。从 `0.8.26` 起，宿主上报 1M、封顶 `196608`、预留 `256000` 时，仍有 `147456` 个消息 token。真实窗口未知时先检查宿主模型信息；若适配器偏小且您明确知晓真实容量，仅可在精确 `provider/model` 键下开启 `allowWindowMapAboveAdapter`。参见[窗口设置](configuration.md)。 |
+| 发消息或执行 `/compact` 报 `COMPACTION_INVALID_BUDGET` 或 `COMPACTION_REQUEST_BUDGET_EXCEEDED` | 先核对插件版本、适配器上报的真实窗口、实际命中的 `windowProviderMap` 和主回答 `maxTokens`（可先运行 `/compact status` 查看工作窗口与触发线，或用 `/compact reset-window` 清锁重探）。从 `0.9.2` 起，宿主上报 1M、封顶 `196608`、预留 `256000` 时，按平滑比例缩放后仍有 `148608` 个消息 token。真实窗口未知时先检查宿主模型信息；若适配器偏小且您明确知晓真实容量，仅可在精确 `provider/model` 键下开启 `allowWindowMapAboveAdapter`。参见[窗口设置](configuration.md)。 |
 | `missing-window` 未知窗口回退、1M 大窗口波次分块或单组工具消息过大 | 若适配器返回空对象 `{}` 且未命中映射，引擎按 Fail-Safe 回退到 `windowFallback`（`200000`），仅在**同会话+路由首次回退时**记录去重日志、`/compact` 回执附简短回退提示，并在 `CONTEXT_WINDOW_EXCEEDED` / `SUMMARY_GROUP_TOO_LARGE` 报错与诊断里显式标出 `missing-window` 与配置指引（非主摘要目标仅作诊断隔离，不污染主容量）。自 `v0.8.1`（Issue `#36` Tier 3）起，除了在 `cordis.patch.yml` 中配置外，也可直接在 **设置 → 上下文压缩（Weave） → 上下文窗口与回退** 表单热编辑 `windowFallback` 与 `windowProviderMap` 精准键或显式 `provider/*` 通配（不支持 `*` / `*/*` / 局部 glob）：<br>`windowProviderMap:`<br>`  "anthropic/*": 200000`<br>`  "anthropic/claude-opus-4": 1000000`<br>注：1M 级超大窗口（`thresholdTokens > 160000`）按波次限制每块最多 `160k` tokens 与 `48` 条用户消息属于正常防单块爆炸保护（普通 `≤ 160k` 窗口已取消 `48` 条误切） |
 | 后台分页调用额度耗尽 | 排查提示原因后，输入 `/compact` 为剩余未完成页面续批一轮调用额度 |
 | 从 `billion-context` 切到 Weave 后无法自动压缩，或遇到旧折叠块 | 旧会话不会自动转换，按[从 `billion-context` 迁移](#从-billion-context-迁移)的步骤处理 |
@@ -52,7 +53,7 @@
 
 ## 审计误拒与自然语言边界
 
-从 `0.9.0` 起，本节的检查都只提醒，不会拦下压缩。
+从 `0.9.2` 起，本节不再对摘要正文运行自然语言语义正则检查（`0.9.0–0.9.1` 曾为仅提醒不拦截），结构、近期原话逐字一致、来源通道隔离与预算检查仍继续生效。
 
 `PROGRESS_FACT_CONFLICT` 表示候选摘要中的显式 `key: value` 结构化进度字段（如 `*Count`、`*Completed`、`*Generated`、`*Passed`、`*Failed`、`*Path`、`*State`、`*Status` 与 `nextAction`）与来源消息里同一工作作用域的最新记录相矛盾（例如把已知数量写成 `null`，或把历史 `seq` 数值误写为当前进度）。常规诊断文件仅记录错误码、阶段、尝试状态、有效设置、估算值与 `auditReports` 索引，不保存来源事件序号、用户原话或候选摘要正文；`audit-reject/` 快照则直接记录 `summaryChars`、`trigger`、`audit.coverageThreshold`、`audit.softCoverageCount`、`audit.auditFallbackSkippedReason`、`audit.lostCount` 与 `audit.lost`，对照其中的来源事件序号、源消息片段与候选摘要表述即可快速定位。
 
@@ -120,7 +121,7 @@
 
 **桌面端**
 
-- **从 npm 更新**：在“插件 → 添加插件”里填 `dsh-compaction-weave@0.9.1`，也可以在 `dsh-market` 里搜索安装。
+- **从 npm 更新**：在“插件 → 添加插件”里填 `dsh-compaction-weave@0.9.2`，也可以在 `dsh-market` 里搜索安装。
 - **用离线安装包**：从 [Releases](https://github.com/NightFrost42/dsh-compaction-weave/releases/latest) 下载 `.tgz`，先在“插件”页卸载旧版，再到“添加插件”里填安装包的完整路径。
 
 完成后重启 DSH，在插件详情页核对版本号。历史归档和设置存放在独立目录，卸载旧版不会删除。
@@ -134,8 +135,8 @@
 命令行 profile 停止后可通过 npm 覆盖升级，或指定本地 `.tgz` 路径卸载/升级：
 
 ```bash
-dsh plugin --profile web add dsh-compaction-weave@0.9.1
-dsh plugin --profile web add /absolute/path/dsh-compaction-weave-0.9.1.tgz
+dsh plugin --profile web add dsh-compaction-weave@0.9.2
+dsh plugin --profile web add /absolute/path/dsh-compaction-weave-0.9.2.tgz
 dsh plugin --profile web remove dsh-compaction-weave
 ```
 

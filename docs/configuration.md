@@ -196,14 +196,14 @@ Claude 保留 5／60 分钟参考，GPT 保留普通及延长缓存参考，Gemi
 | `stage1MaxCacheRewriteRatio` | `2` | 有限数 `[0.25, 20]`。后缀改写量严格超过预计释放量的这个倍数时，满足其他低收益条件的第一阶段会跳过。调高可允许更多改写，减少进入第二阶段的机会 |
 | `stage1MinSuffixRewriteTokens` | `null` | `null` 或整数 `[0, 1000000]`。达到此后缀改写量才检查倍数。默认取触发线的 10% 向下取整，上限 32,768。设为 `0` 后任何规模都检查倍数 |
 | `stage1MinReductionRatio` | `null` | `null` 或有限数 `[0.05, 0.8]`。默认不加额外门槛。设定后，即使改写便宜，预计释放量少于当前输入乘以该比例的四舍五入值时，也直接进入第二阶段，可能增加摘要调用 |
-| `cacheMinPreservedPrefixTokens` | `null` | `null` 或整数 `[0, 1000000]`。默认在触发线低于 96,000 时关闭弱前缀检查，否则取 32,768 与当前输入的 25% 向下取整两者中的较大值。设为 `0` 关闭检查，正整数指定确切下限。提高下限会更常合并短前缀，释放更多空间但减少缓存复用 |
+| `cacheMinPreservedPrefixTokens` | `null` | `null` 或整数 `[0, 1000000]`。默认在触发线低于 64,000 时关闭弱前缀检查，否则取 `min(32768, floor(触发线 * 0.25))` 与 `floor(当前输入 * 0.25)` 两者中的较大值。设为 `0` 关闭检查，正整数指定确切下限。提高下限会更常合并短前缀，释放更多空间但减少缓存复用 |
 | `proactiveEnabled` | `true` | 首次启用时注册 `context_compact`，无需重启。再次关闭后，已注册的工具返回 `disabled` |
 | `proactiveMinTokens` | `8192` | 主动压缩所需的最小上下文规模 |
 | `proactiveMinGrowthTokens` | `4096` | 再次主动压缩前所需的新内容规模 |
 
 `auto`、`idleCompactionMinutes` 和 `proactiveEnabled` 分别控制自动压力检查、闲置后继续对话时压缩与模型主动申请。手动入口为 `/compact`。
 
-以上四项均可在全局或匹配的 `modelPolicies` 条目中设置。压力压缩仍要求第一阶段完成后不超过触发线的 95%。启用前缀保留、触发线至少为 96,000 或工作窗口至少为 512,000 时，如果未达到常规释放目标且仍高于低水位，第一阶段会检查后缀改写成本。触发线为 160,000 和 217,600 时，默认改写下限分别为 16,000 和 21,760。释放 12,000 却要重写 45,000 相当于 3.75 倍，两种情况下都可能直接进入第二阶段。逼近硬上限或第二阶段没有候选区间时，仍允许第一阶段急救。
+以上四项均可在全局或匹配的 `modelPolicies` 条目中设置。压力压缩仍要求第一阶段完成后不超过触发线的 95%。启用前缀保留、触发线至少为 64,000 或工作窗口至少为 512,000 时，只要压后仍高于低水位，第一阶段就会检查后缀改写成本（不再受 20% 常规释放目标豁免）。触发线为 80,000、160,000 和 217,600 时，默认改写下限分别为 8,000、16,000 和 21,760。释放 12,000 却要重写 45,000 相当于 3.75 倍，符合条件时会直接进入第二阶段。逼近硬上限或第二阶段没有候选区间时，仍允许第一阶段急救。
 
 ### 上下文压缩执行层级与最后兜底 0-LLM 急救裁剪（Snip）
 
@@ -322,14 +322,14 @@ Weave 按缓存友好与零额外计费优先的顺序分层缩减上下文：
 | `windowProviderMap` | `{}` | 覆写主会话或摘要模型上下文窗口（支持在 `cordis.patch.yml` 或「设置 → 上下文压缩 → 上下文窗口与回退」中热编辑并与继承配置同键浅合并 `{ ...inherited, ...saved }`；设置页上限 128 项、键长 ≤ 160、值 `4096–10000000` 整数），仅支持精确键 `"provider/model"` 与显式前缀通配 `"provider/*"`（含 `"openrouter/us/*"` 等多级前缀），**严格拒绝** `"*"`、`"*/*"`、`/*`、`*/model`、`anthropic/claude-*` 局部 glob 或裸 `"provider"` 键。优先级为精确键 > 适配器声明 > `provider/*` > `windowFallback`，默认对已知映射值与适配器值保守取小（`Math.min`）防止高估安全上界 |
 | `largeWindowSoftCapTokens` | `600000` | 针对 `>= 512000` token 大窗口模型的软工作窗口上限（整数 `65536–4000000`，填 `0` 关闭）；仅用于计算常规压力触发线与保留量，不修改原始硬窗口或主回答输出上限（大窗默认最小释放比例为 `0.25`） |
 | `allowWindowMapAboveAdapter` | `false` | 是否允许精确 `provider/model` 映射高于偏小的适配器上报窗口（默认关闭，通配键 `provider/*` 永远受适配器上限约束） |
-| `modelPolicies` | `[]` | 按精确 `provider/model` 覆盖配置；设置页行编辑器直接可编辑 8 个字段（`provider`、`model`、`thresholdRatio`、`headroomTokens`、`retainRatio`、`retainTokens`、`summarizationProvider`、`summarizationModel`），编辑已有行时无损保留 `largeWindowSoftCapTokens`、`summarizationFallbacks` 等仅配置文件字段（全局大窗软上限在窗口治理区编辑）；未改动时继续继承 `cordis.patch.yml` |
+| `modelPolicies` | `[]` | 按精确 `provider/model` 覆盖配置；设置页行编辑器直接可编辑 8 个字段（`provider`、`model`、`thresholdRatio`、`headroomTokens`、`retainRatio`、`retainTokens`、`summarizationProvider`、`summarizationModel`），编辑已有行时无损保留 `largeWindowSoftCapTokens`、`summarizationFallbacks`、`stripsPriorTurnReasoning` 与 4 个缓存调优键等仅配置文件字段（全局大窗软上限在窗口治理区编辑）；未改动时继续继承 `cordis.patch.yml`。其中可选布尔字段 `stripsPriorTurnReasoning` 专供经由自建反代、企业网关或第三方聚合调用 DeepSeek 思考模型的路由显式声明历史思考链是否会被上游剥离（默认未设置时沿用保守的官方端点识别；`true` 显式启用，`false` 显式关闭，由思考链断缓存前缀扣除与历史思考链 token 扣减同源读取） |
 | `summarizationFallbacks` | `[]` | 最多 4 条备用摘要路由，默认为空。需要先设置 `summarizationProvider` 和 `summarizationModel`，跟随会话时不生效；与当前对话相同的模型会被跳过。摘要模型返回 401、402、403、404 或额度用尽时，按顺序换下一条；限流（429）、服务端错误、断线和超时只会重试，不会切换 |
 | `idleNonHumanWakeupEnabled` | `false` | 是否允许非真人消息在闲置超期后触发零模型调用的轻压缩（默认关闭，且绝不赋予此类消息任何指令权限） |
 | `maxOverflowRetries` | `1` | 单轮对话命中宿主/上游上下文溢出后的最大自动接续重试次数 |
 | `reactiveStep` | `1` | 响应式上下文缩减的步进系数（用于宿主兼容接口契约对齐） |
 | `debug` | `false` | 开启调试模式，输出更细粒度的压缩与窗口决策日志 |
 
-**给大窗口模型设置较小上限。** 当 `windowProviderMap` 设定的上限等于有效窗口，且原始预留超过窗口一半时，插件会核对适配器上报的真实容量。只有真实窗口同时大于封顶和原始预留，才按封顶的四分之一向下取整计算压缩预留。请求的 `maxTokens` 和摘要输出上限都不变。真实窗口未知或仅命中 `windowFallback` 时不缩放。参见[计算示例](principles.md#22-自动触发阈值与-20-缩减目标公式)。
+**给大窗口模型设置较小上限。** 当 `windowProviderMap` 或大窗口软上限设定的上限等于有效窗口，且适配器上报的真实窗口同时大于封顶和原始预留时，插件按平滑比例公式 `O = min(O₀, floor(O₀ × W / A), W - 1)` 缩放压缩预留（`0.9.2` 起移除旧版 `O₀ > W/2 → 25%` 阶跃断崖，部分配置的触发点会略有移动）。请求的 `maxTokens` 和摘要输出上限都不变。真实窗口未知或仅命中 `windowFallback` 时不缩放。参见[计算示例](principles.md#22-自动触发阈值与-20-缩减目标公式)。
 
 ### 工作区文件重注入与插件生命周期事件（Hooks）
 

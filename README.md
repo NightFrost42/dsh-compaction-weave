@@ -41,7 +41,7 @@
 
 **桌面端**
 
-1. 打开 **插件 → 添加插件**，填入 `dsh-compaction-weave@0.9.1`，安装并启用。
+1. 打开 **插件 → 添加插件**，填入 `dsh-compaction-weave@0.9.2`，安装并启用。
 2. 重启 DSH。
 3. 在会话里输入 `/weave-status`，能看到 Weave 的版本就说明已经生效。
 
@@ -50,7 +50,7 @@
 先停止对应的 profile，安装后再启动。`web` 换成你自己的 profile 名称：
 
 ```bash
-dsh plugin --profile web add dsh-compaction-weave@0.9.1
+dsh plugin --profile web add dsh-compaction-weave@0.9.2
 ```
 
 > [!TIP]

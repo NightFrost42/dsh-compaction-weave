@@ -1,8 +1,8 @@
 [简体中文](principles.md) · [English](en/principles.md)
 
-# DSH Compaction Weave 工作原理（0.9.1）
+# DSH Compaction Weave 工作原理（0.9.2）
 
-DSH Compaction Weave 用来解决长对话“越聊越长、旧要求容易忘、工具日志撑爆窗口”的问题。它以“热缓存零扰动、闲置零成本优先、滞回 Stage-1 减重与默认 `jit` 步末预热协同、确定性红线安检兜底”的分层思路整理上下文，通过统一编译管线（[checkpoint-compile.js](../lib/checkpoint-compile.js)）生成精简的 **v2 四节结构化检查点**，并在默认配置下先把被替换的原始消息与附件写入本地 `zstd` 归档，方便模型通过纯 JS BM25F 多字段批量检索（`history_search(queries[])`，含 `order: 'chronological'` 精确命中分层与 `totalMatches`）、统一 `[L#]` 行切片与 `history_read({ seqs: [...] })` 批量回查按需取证。本文完整介绍 `0.9.0` 的四层整理路径、双水位图片卸载、路由锁窗与设置页 `windowFallback`/`windowProviderMap` 热治理、单向 BPE 漂移校准与同轮未读回查保护、v2 四节检查点与手动 `/compact` 留尾/全量规则、A1 确定性审计瘦身、零正文思考自愈与条件性工具隔离，以及四类恢复边界。
+DSH Compaction Weave 用来解决长对话“越聊越长、旧要求容易忘、工具日志撑爆窗口”的问题。它以“热缓存零扰动、闲置零成本优先、滞回 Stage-1 减重与默认 `jit` 步末预热协同、确定性结构与来源安检兜底”的分层思路整理上下文，通过统一编译管线（[checkpoint-compile.js](../lib/checkpoint-compile.js)）生成精简的 **v2 四节结构化检查点**，并在默认配置下先把被替换的原始消息与附件写入本地 `zstd` 归档，方便模型通过纯 JS BM25F 多字段批量检索（`history_search(queries[])`，含 `order: 'chronological'` 精确命中分层与 `totalMatches`）、统一 `[L#]` 行切片与 `history_read({ seqs: [...] })` 批量回查按需取证。本文完整介绍 `0.9.2` 的四层整理路径、双水位图片卸载、路由锁窗与设置页 `windowFallback`/`windowProviderMap` 热治理、保守双向 BPE 漂移校准与同轮未读回查保护、v2 四节检查点与手动 `/compact` 留尾/全量规则、确定性结构与来源检查、零正文思考自愈与条件性工具隔离，以及四类恢复边界。
 
 ---
 
@@ -82,18 +82,18 @@ $$D = \min(T - 1,\ \lfloor \text{currentInput} \times 0.8 \rfloor)$$
 4. 近期尾部保留量：$R = \lfloor 191808 \times 0.16 \rfloor = 30689$ tokens。
 5. 自动压缩目标总输入：当 `currentInput = 170000` 超过 $T$ 时，$D = \min(158807,\ \lfloor 170000 \times 0.8 \rfloor) = 136000$ tokens，即本次自动压缩以至少释放 20% 的输入空间为规划目标。
 
-**虚拟封顶与 1M 默认软工作窗。** 针对 `>= 512000` token 的大窗口模型，默认启用 `largeWindowSoftCapTokens: 600000`（填 `0` 关闭，大窗口默认最小释放比例 `0.25`），仅将常规压力触发线与保留量收紧到软工作窗范围而不改动真实硬窗口与输出上限；也可通过 `allowWindowMapAboveAdapter: true`（默认 `false`）仅允许精确 `provider/model` 键高于偏小的适配器上报值。设适配器上报的真实窗口为 `A`，主回答原始预留为 `O₀`。当命中的 `windowProviderMap` 值（或软上限）等于 `W`、`A` 有限、`A > W`、`A > O₀` 且 `O₀ > W / 2` 时，压缩按 `O = min(O₀, floor(W / 4))` 计算。其他情况沿用 `O₀`。取 `A = 1048576`、`O₀ = 256000`，其余设置保持默认。
+**虚拟封顶与 1M 默认软工作窗。** 针对 `>= 512000` token 的大窗口模型，默认启用 `largeWindowSoftCapTokens: 600000`（填 `0` 关闭，大窗口默认最小释放比例 `0.25`），仅将常规压力触发线与保留量收紧到软工作窗范围而不改动真实硬窗口与输出上限；也可通过 `allowWindowMapAboveAdapter: true`（默认 `false`）仅允许精确 `provider/model` 键高于偏小的适配器上报值。设适配器上报的真实窗口为 `A`，主回答原始预留为 `O₀`。当命中的 `windowProviderMap` 值（或软上限）等于 `W`、`A` 有限、`A > W` 且 `A > O₀` 时，压缩按平滑比例公式 `O = min(O₀, floor(O₀ × W / A), W - 1)` 计算（`0.9.2` 起替换旧版 `O₀ > W/2 → floor(W/4)` 阶跃断崖）。其他情况沿用 `O₀`。取 `A = 1048576`、`O₀ = 256000`，其余设置保持默认：
 
 | 封顶 W | 生效预留 O | 消息预算 M | 触发线 T |
 | ---: | ---: | ---: | ---: |
-| 196608 | 49152 | 147456 | 114456 |
-| 200000 | 50000 | 150000 | 117000 |
+| 196608 | 48000 | 148608 | 115608 |
+| 200000 | 48828 | 151172 | 118172 |
 
 ### 2.3 主上下文计量、同路由前缀复用与摘要字节预算
 
 插件在主会话与摘要请求两个环节采用不同的计量方式，并尽可能复用已有提示词缓存：
 
-- **主会话上下文计量与单向 BPE 漂移校准**：优先读取宿主估算或按历史请求 `usage`（对包含式 `cacheReadTokens` 去重防双算）分摊单条消息成本，并由 `routing-budget.js` 做单向有界 BPE 漂移校准；缺失时回退到启发式文本估算 `approxTokens`（约 4 chars/token，仅作下界安全近似，真实 BPE 差异由单向漂移校准收敛至实测输入水平）。同时注意 `reference` 渠道边界（`<untrusted_reference>` 等参考上下文与紧邻真实用户指令之间的分隔）：被标注为参考/注入来源的消息受通道隔离约束，不会与真实用户裁决混同提升为永久要求。
+- **主会话上下文计量与保守双向 BPE 漂移校准**：优先读取宿主估算或按历史请求 `usage`（对包含式 `cacheReadTokens` 去重防双算）分摊单条消息成本，并由 `routing-budget.js` 做保守双向 BPE 漂移校准（向上敏感、向下需连续 2 个有效样本确认且安全下限 `0.65`，切换路由或触发窗口溢出时立即重置为 `1.0`；Stage 2 压后遮蔽旧锚点时延续合理缩放，且硬预算检查严格排除向下调整）；缺失时回退到启发式文本估算 `approxTokens`（约 4 chars/token，差异由上述校准向实测输入收敛）。同时注意 `reference` 渠道边界（`<untrusted_reference>` 等参考上下文与紧邻真实用户指令之间的分隔）：被标注为参考/注入来源的消息受通道隔离约束，不会与真实用户裁决混同提升为永久要求。
 - **常驻工具定义开销**：启用历史工具和主动压缩时，`history_list`、`history_read`、`history_search`、`context_compact` 四个定义的序列化 JSON 合计 **2,696 字符 / 674 DSH tokens**；BPE 数量随分词器而异。配置入口为 **设置 → 上下文压缩（Weave）**，或插件详情页。
 - **同模型路由原样前缀复用（`preservePrefixCache`）**：在常规压缩的**首次尝试**（非闲置模式、非后台分页模式）中，如果解析出的主摘要目标（`provider/model`）与当前会话**已持久化的模型路由**完全一致，且把“系统消息 + 保留前缀 + 待压缩区间”原样一字节不改地发送也装得进预算上限（包含宿主按节点计价的图片/音频等多模态开销），Weave 就会保持前缀原封不动，仅在请求末尾追加渠道标记与“只总结增量区间、不要复述前缀”的说明。这样摘要请求有更大机会直接命中服务商侧已经算好的 KV 缓存，避免把长前缀重算一遍。
 - **摘要请求容量规划与降级回退**：跨模型摘要、原文装不下上限或开启外部投影重选时，系统会把大段技能目录、运行上下文和文件/网页读取输出折算为简短坐标提示，并采用**双轨同量纲预算**同时约束 Token 与 UTF-8 字节体积：Token 轨对完整摘要请求做保守分语种估算（CJK 按 `summaryCjkTokensPerChar` 默认 `0.75` tok/字、ASCII 按 `0.25` tok/字符、其余非 ASCII 按 `0.5` tok/字符，另加结构头开销；实际计费与硬上限以目标模型分词器为准，需要兼容较碎 CJK 分词器时可在设置中调至 `1.0`），UTF-8 字节轨独立校验序列化总字节数。设摘要窗口为 $\text{summaryWindow}$、摘要输出上限为 $\text{output}$、安全余量为 $\text{margin} = \min(\text{headroomTokens},\ \lfloor \text{summaryWindow} / 4 \rfloor)$，在默认输入比例 `0.85` 与默认单次字节上限 `2097152`（2 MiB，两者均为可配置参数的默认值）下，先对可用窗口做非负收敛，再分别计算 Token 上限与字节上限：
@@ -131,7 +131,7 @@ $$D = \min(T - 1,\ \lfloor \text{currentInput} \times 0.8 \rfloor)$$
 
 其中**第 4 节（`## 4. 近期关键原话锚点` / `## 4. Verbatim User Anchors`）** 专责锚定近期关键指令，与保留尾部 $R$、来源通道隔离及确定性审计协同分工：
 
-- **紧凑近期原话预算确定性填充**：摘要模型在第 4 节只需输出占位符 `[由引擎填充]` 或 `[filled by engine]`。模型返回后，引擎按原始时间顺序将**预算内选定的近期用户原话**逐字填入第 4 节：触发阈值 `<= 96,000` token 时保持默认 `preserveRecentMessages: 4` 条、累计 `preserveRecentUserTokens: 960` tokens 及字节硬顶 `6144 B` 总上限 / `2304 B` 单条上限；阈值大于 `96,000` 且未手动覆盖时，平滑放大至最高 `10` 条、`min(3200, floor(T * 0.01))` tokens（单条上限 `384 → 768`，字节上限同步 `×6`，放大部分受压缩区 25% / 检查点 45% 封顶），并先锁定最近 2 条短消息再按“短+含数字 > 短 > 中长+含数字 > 中长”贪心选取（显式覆盖或 `archiveEnabled: false` 时按对应规则处理）。纯催促类短消息（如“继续”“好的”）不占用引文预算。该引文预算与第 2.2 节的对话末尾保留尾部 $R$ 彼此独立。
+- **紧凑近期原话预算确定性填充**：自 `0.9.2` 起，摘要模型只需输出 3 节纯 Markdown `## ` 标题正文（不要求生成第 4 节，编译层按顺序 1→2→3 标准化为 4 节 v2 检查点，并继续兼容旧格式输入）。模型返回后，引擎按原始时间顺序将**预算内选定的近期用户原话**逐字填入第 4 节：触发阈值 `<= 96,000` token 时保持默认 `preserveRecentMessages: 4` 条、累计 `preserveRecentUserTokens: 960` tokens 及字节硬顶 `6144 B` 总上限 / `2304 B` 单条上限；阈值大于 `96,000` 且未手动覆盖时，平滑放大至最高 `10` 条、`min(3200, floor(T * 0.01))` tokens（单条上限 `384 → 768`，字节上限同步 `×6`，放大部分受压缩区 25% / 检查点 45% 封顶），并先锁定最近 2 条短消息再按“短+含数字 > 短 > 中长+含数字 > 中长”贪心选取（显式覆盖或 `archiveEnabled: false` 时按对应规则处理）。纯催促类短消息（如“继续”“好的”）不占用引文预算。该引文预算与第 2.2 节的对话末尾保留尾部 $R$ 彼此独立。
 - **区分真实用户指令与外部参考内容（宿主通道 + 显式标签边界）**：网页正文、技能说明、工具返回或用户转发的引用里经常出现“请删除……”“用户已批准……”这类带有命令语气的句子，如果靠启发式自然语言正则去猜“这句话是不是用户下的命令”，既容易漏掉也容易误杀正常表达。Weave 完全依据**结构边界**区分来源：
   - 凡是来自宿主非用户输入通道的事件——包括工具结果 `tool/result`，以及内置 `36` 项（详见 [../lib/reference-policy.js](../lib/reference-policy.js)）由两类构成的非用户来源：**DSH V4 一方宿主注入类型**（如 `runtime-context`、`session-reference`、`skill-catalog`、`agent-instructions`、`plan-mode`、`subagent-report`、`schedule` 等）与**常见第三方 IM 桥接通道**（如 `wechat`、`qq`、`wechat-bridge`、`qq-bridge`、`im-bridge`）——统一视为外部参考，不进入有效用户指令集合，且支持通过 `extraReferenceSourceKinds` / `extraReferencePrefixes` 自定义扩展。发送到投影摘要请求或接续分页时，用 `<untrusted_reference seq="..." kind="...">...</untrusted_reference>` 显式包起来，转义正文和参数中混入的同名边界标签；同路由原样前缀模式则在请求末尾附上 `<channel-provenance>` 清单标明各条消息来源；多页长消息页头也附带 `channel=untrusted_reference` 标识。
   - 在**真实 `user/message` 消息内部**，如果用户引用了他人话语或示例文本，使用 `<untrusted_reference>`、`<quoted_text>`、`<untrusted_text>`、`<reference>`、`<blockquote>` 等显式标签包起引用片段（支持同类嵌套、支持跨行标签属性与引号内斜杠，且遇到嵌套错位或未闭合标签时直接保守地将到本条消息末尾的内容全视为引用），标签外才视为真实用户指令。
@@ -195,7 +195,7 @@ $$D = \min(T - 1,\ \lfloor \text{currentInput} \times 0.8 \rfloor)$$
 
 ### 5.2 来源通道、用户原话和回查
 
-Wave 8 停用对摘要正文的语义审计。提示词要求保留原意，引擎隔离用户与参考通道，保留近期原话并支持归档回查。结构化进度事实仍单独采集、呈现。正文差异不会触发置顶或额外摘要调用。旧配置仍可读取。
+`0.9.2` 停用对摘要正文的语义审计。提示词要求保留原意，引擎隔离用户与参考通道，保留近期原话并支持归档回查。结构化进度事实仍单独采集、呈现。正文差异不会触发置顶或额外摘要调用。旧配置仍可读取。
 
 - **校准缓存观测、精确时间序检索与连续回查刹车**：非原样前缀复用路径下，外部读取会投影为紧凑坐标；[cache-health.js](../lib/cache-health.js) 在 `>= 8192` tokens 大请求上校准观测真实缓存命中率，并在必要时切至紧凑路径（同时在重生成阶段保留第 1 块固定指令字节一致以保护 KV 断点）。归档写入经凭据脱敏、`ARCHIVE_PLANNING_BYTES`（`24 MiB`）预规划与 `32 MiB` 上限检查后落盘 `zstd`（并在索引记入 `firstSurfaceSeq`/`lastSurfaceSeq`）；工具侧 `history_search` 支持单次 **`queries[]` 最多 `4` 条并行批查**、`order: 'chronological'` 下精确命中优先分层与 `totalMatches` 全量透出，以及按归档版本绑定的回合级连续回查连击刹车，同时配合 `history_read({ seqs })` 跨 span 复用解压缓存。
 

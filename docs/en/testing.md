@@ -6,6 +6,19 @@ This page has two parts. **Engineering tests** lists what each version's code wa
 
 ## Engineering tests
 
+### `v0.9.2`
+
+Results from 2027-01-02 on Windows with Node.js `v24.19.0`. Everything passed:
+
+| Scope | Result |
+| --- | --- |
+| Static checks | 496 release source files, 127 ESM modules, no circular dependencies, 55-module core-candidates allowlist passed, 0 `tsconfig.core.json` errors, 3 single-file bundles verified |
+| Offline tests | 152 suites, 2,888 checks |
+| Full run on DSH `0.4.0-rc.2` (includes offline tests) | 164 suites, 3,036 checks; see the [machine-readable report](../test-results.json) |
+| Host tests on 8 other DSH versions | `0.2.2-rc.5` (350), `0.2.3-alpha.4` (350), `0.3.0-alpha.1` (351), `0.3.0-rc.1` (351), `0.3.0-rc.2` (351), `0.3.0-rc.4` (352), `0.4.0-rc.1` (355), and `0.4.1-alpha.1` (355): 20 suites each, 0 failures (180 suites / 3,170 checks total across all 9 hosts including `0.4.0-rc.2`) |
+
+Linux and DSH `0.2.2-rc.1` / `0.2.2-rc.3` / `0.3.0-rc.4` / `0.4.0-rc.2` / `0.4.1-alpha.1` are checked by GitHub Actions before publishing; a failure stops the release.
+
 ### `v0.9.1`
 
 Results from 2026-12-27 on Windows with Node.js `v24.19.0`. Everything passed:
@@ -14,7 +27,7 @@ Results from 2026-12-27 on Windows with Node.js `v24.19.0`. Everything passed:
 | --- | --- |
 | Static checks | 477 release source files, 120 ESM modules, no circular dependencies, 44-module core-candidates allowlist passed |
 | Offline tests | 148 suites, 2,657 checks |
-| Full run on DSH `0.4.0-rc.1` (includes offline tests) | 160 suites, 2,813 checks; see the [machine-readable report](../test-results.json) |
+| Full run on DSH `0.4.0-rc.1` (includes offline tests) | 160 suites, 2,813 checks; see the [machine-readable report](https://github.com/NightFrost42/dsh-compaction-weave/blob/v0.9.1/docs/test-results.json) |
 | Host tests on 6 other DSH versions | `0.2.2-rc.5` (355), `0.2.3-alpha.4` (355), `0.3.0-alpha.1` (356), `0.3.0-rc.1` (356), `0.3.0-rc.2` (356), and `0.3.0-rc.4` (357): 20 suites each, 0 failures |
 | Slot-validation fix & targeted live re-check | Replayed 21 historical malformed-slot payloads (5 valid summaries rescued, 16 genuine malformed payloads still rejected) and re-ran `full-B11 / conv-42:q96` (`1/1`, `comp=4`) plus `long-100k-B13 / mrcr-4n-8` (`999/1000`, `comp=3`), both completed with zero errors |
 

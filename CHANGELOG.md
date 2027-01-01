@@ -1,5 +1,37 @@
 # 更新记录
 
+## [0.9.2] - 2027-01-02
+
+### 升级前请看
+
+- **封顶窗口的输出预留改为连续比例缩放**：`windowProviderMap` 或大窗口软上限生效时，预留缩放从旧版 `O₀ > W/2 → 25%` 阶跃改为平滑比例公式 `O = min(O₀, floor(O₀ × W / A), W - 1)`，部分封顶或软上限配置的自动压缩触发点会略有移动。请求本身的 `maxTokens` 与摘要输出上限不变。
+- **停用对摘要正文的自然语言语义正则审核**：不再因表述差异误拒、重试或附加置顶块（减少无效摘要调用与误报）。结构完整性、第 4 节近期原话逐字一致、来源通道隔离与体积/预算检查继续生效；旧版 `audit*` 配置项仍可安全读取。
+- **摘要提示词改为纯 3 节 Markdown 标题**：移除旧的 `<weave_s1..3>` 分段标签，改为标准 3 节 `## ` 标题并按出现顺序编译为规范 4 节 v2 检查点（第 4 节仍由引擎确定性填入近期原话锚点）；历史检查点与归档保持兼容。
+
+### 新增
+
+- **设置页底部新增默认折叠的「高级配置覆盖（JSON）」抽屉**：支持通过原生 JSON 热保存 58 个底层白名单配置键（持久化到 `summary-config.json` 的 `advancedOverrides`，不改写 `cordis.patch.yml`），与上方独立表单控件严格互斥；留空或填 `{}` 即可恢复继承值。
+- **新增 4 个缓存与一级掩码取舍配置键**：`stage1MaxCacheRewriteRatio`、`stage1MinSuffixRewriteTokens`、`stage1MinReductionRatio` 与 `cacheMinPreservedPrefixTokens`，均支持全局与 `modelPolicies` 级联覆盖。
+- **新增 `modelPolicies.*.stripsPriorTurnReasoning` 可选布尔开关**：供经由自建反代、企业网关或第三方聚合调用 DeepSeek 思考模型的用户显式声明历史思考链是否剥离（未设置时沿用保守的官方端点自动识别，避免误伤保留思考链的端点）。
+- **平台无关核心提取奠基**：新增 `lib/core/` 通用契约（`UniversalMessage`、`UniversalSnapshot`、`CompactionPlan`、`HostCapabilities`）、零运行时依赖的 `tsconfig.core.json` 静态类型检查、`lib/dsh-snapshot.js` 翻译层与双档位内存 `FakeHost`，将 19+ 个只读、选区、计量与规划模块（含 `file-reinject.js`）解耦至核心白名单（`scripts/core-candidates.json` 共 55 个模块）。
+
+### 改进
+
+- **中大窗口 Stage 1 缓存 ROI 保护与 Stage 2 破头/弱前缀深清成对上线**：Stage 1 缓存 ROI 保护扩展至 `thresholdTokens >= 64,000`（默认最低失效后缀下限 `min(32768, floor(threshold * 10%))`，默认最大重写/释放比 `2×`，保留逼近硬墙或无 Stage 2 候选时的急救放行，并移除旧 20% 豁免）；Stage 2 新增有效可保前缀门槛（计入 DeepSeek 开放轮次插检查点导致的思考链断缓存扣除）与窄窗（`<= 250K`）叠层收紧，确定破头/折叠时直接深清回 `retainTokens` + 单检查点余量而不在 `0.75×` 半途停手（低于触发线后的深清块为可中断软目标且禁进续压）。
+- **路由级 BPE 漂移保守双向校准与压后缩放延续**：保持向上敏感、向下保守（需连续 2 个有效样本确认、安全下限 `0.65`），切换路由或触发窗口溢出时立即重置为 `1.0`；Stage 2 压后遮蔽旧锚点时延续合理缩放，且硬预算检查严格排除向下调整。
+- **兼容 DSH `0.4.0-rc.2` 与 `0.4.1-alpha.1`**：本地宿主回归扩展至 9 个版本，GitHub Actions CI 与发版兼容矩阵同步更新。
+- **摘要请求容错与安全拒收零重发**：`verbatim` 模式遇到零输出不透明失败时，跳过同模式 `omit-effort` 直接执行至多 1 次 `compact` 隔离降级（覆盖 `span-commit` 与 `parallel-fold`，不拉黑路由）；零输出不透明 `PI_AI_ERROR` 支持至多 1 次 `omit-effort` 救援与有界退避重试（不永久拉黑思考档位）；遇到 `content_filter`、`invalid_prompt`、安全拒绝等结束态或错误（含嵌套字段、流中已吐出部分正文及并发池外层 429 包装）立即失败退出，严格 0 次重试、0 次降级、0 次重入队。
+
+### 修复
+
+- **自动续压分层保尾回退（[#99](https://github.com/NightFrost42/dsh-compaction-weave/issues/99)）**：`pressure` 触发下自动续压保前缀未命中时改为“保前缀 → 带 `retainTokens` 尾界全前缀 → 仅硬预算/溢出才放宽”，并收紧批失败尾界与补齐 `traceOutcome.reason` 可观测性。
+- **修复续压中途断网后自动压缩永久停摆**：中断时若持久态存在合法且源未漂移的 `continuationPending`，无论普通断网、超时、额度耗尽或取消都会正确持久化可恢复的 `resumableCompaction`（复用原有 `jobId` 与失败计数），避免被误判为孤儿断点而永久静默跳过。
+- **修复紧窗（`<= 40K`）续压预算、并发墙与 BPE 突增触发回归**：补齐有界续压 token 预算预检、并行墙约束与突增保护；预算内可安全延后的 `SUMMARY_STRUCTURE_INVALID` 不再直接拉闸失败，并兼容无歧义的旧 `<weave_s*>` 结构标签笔误。
+- **严格 Schema 工具参数容错与回查失败防循环**：`history_read` 与 `history_search` 归一化空值、占位 `0`、空数组与常见默认值（保留单独 `{ seq: 0 }` 合法性），合理合并 `seq`+`seqs` / `query`+`queries` 并允许行范围/`pattern` 与 `charLimit` 共存；不可执行报错附可直接照抄的最简示例，同轮连续参数失败 3 次触发停重试提示且不写入去重缓存。
+- **结构边界零宽字符清洗（[#100](https://github.com/NightFrost42/dsh-compaction-weave/issues/100)）**：仅在围栏外结构标记边界清除 `U+200B` 等零宽格式字符，不伤正文、复合 Emoji、代码块与原话校验和；纯零宽输出仍正确判为 `EMPTY_SUMMARY`。
+- **请求体与 `zstd` 监听器对称清理（[#102](https://github.com/NightFrost42/dsh-compaction-weave/issues/102)）**：修复 HTTP `readBody` 与 `zstd` 解压路径的监听器清理对称性。
+- **其他确定性小修**：挂起 `skip-once` 遇 `block` 熔断时准确返回 `BREAKER_BLOCK_POLICY`；关闭 `allowWindowMapAboveAdapter` 时清理残留 `mappedWindow` 元数据；补齐健康孤立断点的安全续传入口衔接；精简长路由失败首句；备份列表读异常时区分“无法确认”与“无备份”。
+
 ## [0.9.1] - 2026-12-27
 
 ### 修复

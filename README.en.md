@@ -41,7 +41,7 @@ Requires DeepSeek Harness `>=0.2.2-rc.1 <1.0.0-0` and Node.js 24.9 or later.
 
 **Desktop**
 
-1. Open **Plugins → Add plugin**, enter `dsh-compaction-weave@0.9.1`, then install and enable it.
+1. Open **Plugins → Add plugin**, enter `dsh-compaction-weave@0.9.2`, then install and enable it.
 2. Restart DSH.
 3. Type `/weave-status` in a conversation. If it shows the Weave version, the plugin is active.
 
@@ -50,7 +50,7 @@ Requires DeepSeek Harness `>=0.2.2-rc.1 <1.0.0-0` and Node.js 24.9 or later.
 Stop the profile, install, then start it again. Replace `web` with your profile name:
 
 ```bash
-dsh plugin --profile web add dsh-compaction-weave@0.9.1
+dsh plugin --profile web add dsh-compaction-weave@0.9.2
 ```
 
 > [!TIP]

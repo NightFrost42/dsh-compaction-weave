@@ -2,7 +2,7 @@
 
 [简体中文](ai-reference.md) · [English](en/ai-reference.md)
 
-本文档随 `dsh-compaction-weave` npm 包一并分发，专供会话中的排查 AI（用 `read_file` 一次读全）与第三方记忆 / 桥接插件开发者使用，目标是在 `CONSTRAINT_LOST`、`CONSTRAINT_POLARITY_LOST` 与 `provenance` 提示排查中实现**零猜测、零误配**。
+本文档随 `dsh-compaction-weave` npm 包一并分发，专供会话中的排查 AI（用 `read_file` 一次读全）与第三方记忆 / 桥接插件开发者使用。`0.9.2` 已停用对摘要正文的语义正则检查，但 `extraReferenceSourceKinds` 与 `extraReferencePrefixes` 仍负责来源通道隔离与第 4 节近期原话锚点的干净度（历史 `audit-reject/` 现场仍可按以下流程排查，实现**零猜测、零误配**）。
 
 ---
 

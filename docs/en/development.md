@@ -4,7 +4,7 @@
 
 ## Environment
 
-Use Node.js 24.9+ and npm. The plugin declares DSH compatibility as `>=0.2.2-rc.1 <1.0.0-0` (`0.2.x–0.x`). Local integration tests run across 9 DSH host runtimes: `0.2.2-rc.5`, `0.2.3-alpha.4`, `0.3.0-alpha.1`, `0.3.0-rc.1`, `0.3.0-rc.2`, `0.3.0-rc.4`, `0.4.0-rc.1`, `0.4.0-rc.2`, and `0.4.1-alpha.1`. The plugin uses JavaScript ES modules (`493` release source files, `128` files matching `lib/**/*.js` including `127` ESM source modules and generated `lib/client.js`, zero external runtime dependencies), and builds self-contained single-file HMR entry bundles (`lib/bundle-index.mjs`, `lib/bundle-engine.mjs`, `lib/client.js`) via `scripts/build-bundles.mjs` to eliminate in-place Plugin Manager reload races.
+Use Node.js 24.9+ and npm. The plugin declares DSH compatibility as `>=0.2.2-rc.1 <1.0.0-0` (`0.2.x–0.x`). Local integration tests run across 9 DSH host runtimes: `0.2.2-rc.5`, `0.2.3-alpha.4`, `0.3.0-alpha.1`, `0.3.0-rc.1`, `0.3.0-rc.2`, `0.3.0-rc.4`, `0.4.0-rc.1`, `0.4.0-rc.2`, and `0.4.1-alpha.1`. The plugin uses JavaScript ES modules (`496` release source files, `128` files matching `lib/**/*.js` including `127` ESM source modules and generated `lib/client.js`, zero external runtime dependencies), and builds self-contained single-file HMR entry bundles (`lib/bundle-index.mjs`, `lib/bundle-engine.mjs`, `lib/client.js`) via `scripts/build-bundles.mjs` to eliminate in-place Plugin Manager reload races.
 
 ```bash
 git clone https://github.com/NightFrost42/dsh-compaction-weave.git
@@ -24,7 +24,7 @@ npm run pack:release
 
 The `55` modules in `scripts/core-candidates.json` include `lib/file-reinject.js` and all `15` checked modules in `lib/core/`. The core contains `types.js`, `plan.js`, `selection.js`, `meter.js`, `idle.js`, `provenance.js`, `history-source.js`, `reference-input.js`, `text-structure.js`, `memory-policy.js`, `continuation-wave.js`, `disk-liveness.js`, `persisted-output.js`, `microcompact.js` and `context-collapse.js`.
 
-The default runner discovers 149 offline suites. Each supported host runs 12 integration suites. Wave 8 keeps historical prose judgments in `test/archived-regex/`. Use `node scripts/test.mjs` to isolate the test home.
+The default runner discovers 152 offline suites. Each supported host runs 12 integration suites. `0.9.2` keeps historical prose judgments in `test/archived-regex/`. Use `node scripts/test.mjs` to isolate the test home.
 
 Pass a `UniversalSnapshot` to the planners. Supply filesystem operations to `createDiskLiveness` and preview, density and cost functions to the relevant planners. The public wrappers bind these services and accept live sessions. `lib/dsh-snapshot.js` supplies `workspaceRoots` and translates PTC and turn boundaries. `lib/file-reinject.js` accepts `{ snapshot, shadowedSeqs }` or `{ session, shadowedSeqs }` via the workspace bridge. Keep archive and surface writes in `commitPersistedOutput` and `commitMicrocompact` outside the core.
 
@@ -70,7 +70,7 @@ cordis.patch.yml         DSH plugin bundle entry
 
 `.local/`, `dist/`, and `benchmarks/.cache/` (runtime-downloaded upstream datasets) are ignored by Git, and `benchmarks/` is excluded from `npm run pack:release` archives. See the standalone MIT open-source benchmark repository [**https://github.com/NightFrost42/agent-compaction-bench**](https://github.com/NightFrost42/agent-compaction-bench) (spun out from this repo's early `benchmarks/` scaffold and maintained by the same author `NightFrost42`, fetching 13 official HuggingFace/GitHub datasets verbatim + 2 built-in calibrators) and [Testing](testing.md) for full **`v0.8.1` dual-regime (`full` 15-suite 7-arm + `long-100k` 12-suite 8-arm)** results, upstream dataset sources, licenses, and Metrics v2 invariants.
 
-GitHub Actions runs checks, offline tests, packaging and isolated DSH `0.2.2-rc.1` and `0.2.2-rc.3` tests on Windows and Linux under Node.js 24. A push to `main` runs CI. Pushing the matching `v<version>` tag also starts Release, which publishes to npm, creates a GitHub Release and mirrors the package to GitHub Packages after verification.
+GitHub Actions runs checks, offline tests, packaging and isolated DSH `0.2.2-rc.1`, `0.2.2-rc.3`, `0.3.0-rc.4`, `0.4.0-rc.2`, and `0.4.1-alpha.1` tests on Windows and Linux under Node.js 24. A push to `main` runs CI. Pushing the matching `v<version>` tag also starts Release, which publishes to npm, creates a GitHub Release and mirrors the package to GitHub Packages after verification.
 
 ## Artifacts
 
@@ -112,7 +112,7 @@ Final dispositions from the `v0.7.0` observation pool through `v0.8.0` and `v0.8
 5. If publishing to npm manually from a local machine, publish the verified tarball (keep the leading `./` on npm 11+ so relative tarball paths are not parsed as GitHub `owner/repo` shorthand):
 
 ```bash
-npm publish ./dist/dsh-compaction-weave-0.9.1.tgz --tag latest --access public
+npm publish ./dist/dsh-compaction-weave-0.9.2.tgz --tag latest --access public
 ```
 
 Stable releases publish under the `latest` npm tag (prereleases honor `publishConfig.tag` such as `next` or `hotfix`).
@@ -123,8 +123,8 @@ Stable releases publish under the `latest` npm tag (prereleases honor `publishCo
 
 One-time setup: after publishing the initial package manually, open **Settings → Trusted Publisher** on npmjs.com and link GitHub Actions with owner `NightFrost42`, repository `dsh-compaction-weave`, workflow filename `release.yml`, and an empty environment. You can also test the workflow anytime via `workflow_dispatch` with `dry_run=true`.
 
-## Semantic regression cases
+## Regression scope
 
-Structured progress checks validate explicit `key: value` facts, so fixtures should pair valid summaries with genuine conflicts. Keeping `chartGenerated: false` or an explicitly scoped historical `seq=` value should pass, while flipping the active scope to `chartGenerated: true` or `null` must still raise `PROGRESS_FACT_CONFLICT`.
+`0.9.2` retired natural-language semantic regex checks on summary prose (historical specs live in `test/archived-regex/` outside default runs). Active regression suites cover checkpoint structure, verbatim recent-quote fidelity, source-channel isolation, budget and cache boundaries, resumable continuation state machines, and lossless archive recall contracts.
 
-Run the full test suite after changing candidate interpretation, channel boundaries, or audit rules (including `phase1-optimizations.mjs`, `phase2-optimizations.mjs`, `phase3-route-b.mjs`, `astra-review-fixes.mjs`, `release-billing-safety.mjs`, `constraint-scope.mjs`, `wave3-audit-hardening.mjs`, `wave4-audit-hardening.mjs`, `v060-audit-hardening.mjs`, `v060-hardening-regressions.mjs`, `v070-compat-31-28-alpha2.mjs`, `v070-p0-audit-realworld.mjs`, and `v070-r3-prerelease-fixes.mjs`) to verify persisted v1/v2 source compatibility, tiered A/B fallback boundaries, billing guards, and archive guarantees remain intact.
+Run the full test suite after changing candidate interpretation, channel boundaries, or structure validation (including `phase1-optimizations.mjs`, `phase2-optimizations.mjs`, `phase3-route-b.mjs`, `astra-review-fixes.mjs`, `release-billing-safety.mjs`, `constraint-scope.mjs`, `wave3-audit-hardening.mjs`, `wave4-audit-hardening.mjs`, `v060-audit-hardening.mjs`, `v060-hardening-regressions.mjs`, `v070-compat-31-28-alpha2.mjs`, `v070-p0-audit-realworld.mjs`, and `v070-r3-prerelease-fixes.mjs`) to verify persisted v1/v2 source compatibility, tiered fallback boundaries, billing guards, and archive guarantees remain intact.

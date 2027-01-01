@@ -31,7 +31,7 @@ Actual cache reuse is measured from service usage reports. [Testing](testing.md)
 
 In `0.8.0`, `memory-policy.js` restores an $O(1)$ inverted index to track active requirements, revisions, cancellations, and deduplication, and imports real `sourcePartCoordinates` from `source-refs.js` so multi-generation retired sources remain coordinate-aligned. Recent Section 4 verbatim anchors default to `4` messages / `960` tokens (`6144 B` / `2304 B`), while active earlier rules remain tracked independently.
 
-Wave 8 retires semantic judgments on summary prose. The prompt describes what to preserve. Recent user messages are quoted verbatim and the archive supports lossless recall. The engine still checks structure, quotation fidelity, source channels and budgets. Legacy audit settings remain readable. Older pinned blocks are removed on input. The engine never generates new pins or retries a draft for a prose discrepancy.
+`0.9.2` retires semantic judgments on summary prose. The prompt describes what to preserve. Recent user messages are quoted verbatim and the archive supports lossless recall. The engine still checks structure, quotation fidelity, source channels and budgets. Legacy audit settings remain readable. Older pinned blocks are removed on input. The engine never generates new pins or retries a draft for a prose discrepancy.
 
 Credential redaction in `lib/redact.js` and workspace path restrictions in `lib/file-reinject.js` cover recognized formats and paths. A structurally valid summary can still contain factual errors.
 

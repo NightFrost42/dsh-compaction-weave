@@ -2,7 +2,7 @@
 
 [简体中文](../ai-reference.md) · [English](ai-reference.md)
 
-This concise reference ships inside the `dsh-compaction-weave` npm package so session assistants (read with a single `read_file` call) and third-party memory/bridge plugin authors can diagnose `CONSTRAINT_LOST`, `CONSTRAINT_POLARITY_LOST`, and `provenance` warnings with **zero guesswork and zero misconfiguration**.
+This concise reference ships inside the `dsh-compaction-weave` npm package so session assistants (read with a single `read_file` call) and third-party memory/bridge plugin authors can configure source isolation cleanly. `0.9.2` retired semantic regex checks on summary prose, while `extraReferenceSourceKinds` and `extraReferencePrefixes` continue to govern channel isolation and Section 4 verbatim anchor hygiene (legacy `audit-reject/` snapshots still follow the triage steps below with **zero guesswork and zero misconfiguration**).
 
 ---
 
