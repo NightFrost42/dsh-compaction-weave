@@ -402,8 +402,11 @@ await test('task1-history-read-line-and-pattern-slicing-conflicts-and-warnings',
     assert.match(await historyRead.execute({ compactionId: 'cp-slice', seq: 12, lineStart: 1, charOffset: 0, raw: true }, execCtx), /cannot be combined with raw=true/);
     assert.match(await historyRead.execute({ compactionId: 'cp-slice', seq: 12, lineStart: 1, attachmentId: 'att-1' }, execCtx), /cannot be combined with attachmentId/);
     assert.match(await historyRead.execute({ compactionId: 'cp-slice', seq: 12, pattern: 'foo', charOffset: 10 }, execCtx), /cannot be combined with charOffset/);
-    assert.match(await historyRead.execute({ compactionId: 'cp-slice', seq: 12, pattern: 'foo', charOffset: 100, charLimit: 60000, raw: false }, execCtx), /cannot be combined with charOffset or charLimit/);
-    assert.match(await historyRead.execute({ compactionId: 'cp-slice', seq: 12, lineStart: 1, charLimit: 1000 }, execCtx), /cannot be combined with charOffset or charLimit/);
+    assert.match(await historyRead.execute({ compactionId: 'cp-slice', seq: 12, pattern: 'foo', charOffset: 100, charLimit: 60000, raw: false }, execCtx), /cannot be combined with charOffset.*Example: history_read\(/);
+    const cappedSlice = await historyRead.execute({ compactionId: 'cp-slice', seq: 12, lineStart: 1, charLimit: 1000 }, execCtx);
+    assert.match(cappedSlice, /truncated=true/);
+    const cappedSliceBody = cappedSlice.split('\n\n')[2];
+    assert.ok(cappedSliceBody.length <= 1000, `expected sliced body <= 1000 chars, got ${cappedSliceBody.length}`);
     assert.match(await historyRead.execute({ compactionId: 'cp-slice', lineStart: 1 }, execCtx), /require a target seq/);
     assert.match(await historyRead.execute({ compactionId: 'cp-slice', seq: 12, lineStart: 10, lineEnd: 5 }, execCtx), /lineEnd must be greater than or equal/);
     assert.match(await historyRead.execute({ compactionId: 'cp-slice', seq: 12, pattern: 123 }, execCtx), /pattern must be a non-empty string/);
@@ -434,7 +437,8 @@ await test('task1-history-read-line-and-pattern-slicing-conflicts-and-warnings',
     assert.match(strictCombined, /pattern="line 5"/);
     assert.match(strictCombined, /L5\*: line 5 🚀 utf8 café$/m);
 
-    // 2. Pure line slice with pattern: '' + schema defaults
+    // 2. Pure line slice with pattern: '' + schema defaults deduplicates against slice1 (call #1),
+    // and a distinct slice (lines 4-7) with all schema defaults renders cleanly.
     const schemaDefaultSlice = await historyRead.execute(
       {
         compactionId: 'cp-slice',
@@ -455,8 +459,31 @@ await test('task1-history-read-line-and-pattern-slicing-conflicts-and-warnings',
       },
       execCtx,
     );
-    assert.match(schemaDefaultSlice, /lines 4-6 of \d+ \(1-based physical lines\)/);
-    assert.match(schemaDefaultSlice, /L5: line 5 🚀 utf8 café$/m);
+    assert.match(schemaDefaultSlice, /Already retrieved in this turn \(call #1\)/);
+    assert.match(schemaDefaultSlice, /cp-slice#seq=12/);
+
+    const schemaDefaultSliceFresh = await historyRead.execute(
+      {
+        compactionId: 'cp-slice',
+        attachmentId: '',
+        rawBase64: false,
+        byteOffset: 0,
+        byteLimit: 32768,
+        offset: 0,
+        limit: 40,
+        seq: 12,
+        lineStart: 4,
+        lineEnd: 7,
+        pattern: '',
+        raw: false,
+        charOffset: 0,
+        charLimit: 60000,
+        full: false,
+      },
+      execCtx,
+    );
+    assert.match(schemaDefaultSliceFresh, /lines 4-7 of \d+ \(1-based physical lines\)/);
+    assert.match(schemaDefaultSliceFresh, /L5: line 5 🚀 utf8 café$/m);
 
     const schemaDefaultPattern = await historyRead.execute(
       {

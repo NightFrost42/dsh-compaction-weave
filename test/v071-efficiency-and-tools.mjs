@@ -253,26 +253,34 @@ await test('m1-history-read-batch-seqs-and-cross-span-cache', async () => {
     );
     assert.match(emptySeqsSpan, /# cmp-1 \(entries 1-3 of 3\)/);
 
-    // Parameter mutual exclusions and max-8 cap
-    assert.match(
-      await runTool('history_read', archive, { compactionId: 'cmp-1', seq: 10, seqs: [10, 11] }, { session: { id: sid } }),
-      /seqs cannot be combined with seq/,
-    );
-    assert.match(
+    // Merged seq + seqs deduplicates before batch execution
+    const mergedBatch = await runTool('history_read', archive, { compactionId: 'cmp-1', seq: 10, seqs: [10, 11] }, { session: { id: sid } });
+    assert.match(mergedBatch, /# batch read \(2\/2 seqs\)/);
+    assert.match(mergedBatch, /seq 10/);
+    assert.match(mergedBatch, /seq 11/);
+
+    // Single-element seqs promotes to single-seq path; multi-element seqs preserves mutual exclusions
+    const promotedRaw = JSON.parse(
       await runTool('history_read', archive, { compactionId: 'cmp-1', raw: true, seqs: [10] }, { session: { id: sid } }),
-      /seqs cannot be combined with raw=true/,
     );
+    assert.equal(promotedRaw.seq, 10);
     assert.match(
-      await runTool('history_read', archive, { compactionId: 'cmp-1', seqs: [10], pattern: 'foo' }, { session: { id: sid } }),
-      /seqs cannot be combined with lineStart\/lineEnd\/pattern/,
+      await runTool('history_read', archive, { compactionId: 'cmp-1', raw: true, seqs: [10, 11] }, { session: { id: sid } }),
+      /seqs cannot be combined with raw=true.*Example: history_read\(/,
+    );
+    const promotedPattern = await runTool('history_read', archive, { compactionId: 'cmp-1', seqs: [10], pattern: 'foo' }, { session: { id: sid } });
+    assert.match(promotedPattern, /pattern="foo"/);
+    assert.match(
+      await runTool('history_read', archive, { compactionId: 'cmp-1', seqs: [10, 11], pattern: 'foo' }, { session: { id: sid } }),
+      /seqs cannot be combined with lineStart\/lineEnd\/pattern.*Example: history_read\(/,
     );
     assert.match(
       await runTool('history_read', archive, { compactionId: 'cmp-1', seqs: [1, 2, 3, 4, 5, 6, 7, 8, 9] }, { session: { id: sid } }),
-      /at most 8 unique seqs/,
+      /at most 8 unique seqs.*Example: history_read\(/,
     );
     assert.match(
       await runTool('history_read', archive, { compactionId: 'cmp-1', seqs: [-1] }, { session: { id: sid } }),
-      /non-negative safe integers/,
+      /non-negative safe integers.*Example: history_read\(/,
     );
 
     const readDef = HISTORY_TOOLS.find((t) => t.name === 'history_read');
@@ -1026,6 +1034,495 @@ await test('recall-loop-guard-parallel-calls-increment-streak-atomically', async
     assert.match(r3, /needle_parallel/);
     const brakes = [r1, r2, r3];
     assert.equal(brakes.filter((out) => /\[Recall loop guard: 3 consecutive history lookups/.test(out)).length, 1);
+  } finally {
+    await rmWithRetry(root);
+  }
+});
+
+await test('strict-schema-full-fields-placeholder-zero-and-failure-loop-guard', async () => {
+  const root = await mkdtemp(join(baseRoot, 'weave-strict-full-fields-'));
+  try {
+    const archive = new CompactionArchive({ root: join(root, 'archive') });
+    const sid = 'sess-strict-full';
+    const longLines = Array.from({ length: 120 }, (_, i) => `Line ${i + 1}: payload_${i + 1} ${'z'.repeat(25)}`).join('\n');
+    const patternLines = Array.from(
+      { length: 60 },
+      (_, i) => `Row ${i + 1}: ${i % 10 === 4 ? `MATCH_NEEDLE_${i + 1} ${'p'.repeat(120)}` : `filler_${i + 1} ${'q'.repeat(60)}`}`,
+    ).join('\n');
+    const imgBytes = Buffer.from('fake-png-strict-payload', 'utf8');
+    const imgDigest = (await import('node:crypto')).createHash('sha256').update(imgBytes).digest('hex');
+    const { writeFile, mkdir } = await import('node:fs/promises');
+    const attDir = join(archive.dirFor(sid), 'attachments');
+    await mkdir(attDir, { recursive: true });
+    await writeFile(join(attDir, `${imgDigest}.blob`), imgBytes);
+    const imgRef = { attachmentId: `sha256:${imgDigest}`, mediaType: 'image/png', name: 'strict.png', bytes: imgBytes.length };
+
+    await archive.writeSpan({
+      sessionId: sid,
+      compactionId: 'cmp-s',
+      entries: [
+        { seq: 0, type: 'user/message', role: 'user', text: 'ROOT_SEQ_ZERO_FACT ALPHA_KEY=101' },
+        { seq: 11, type: 'assistant/message', role: 'assistant', text: 'ELEVEN_FACT BETA_KEY=202' },
+        { seq: 12, type: 'tool/result', role: 'tool', text: longLines },
+        { seq: 13, type: 'tool/result', role: 'tool', text: patternLines },
+        { seq: 14, type: 'user/message', role: 'user', text: 'img carrier', blocks: [{ type: 'image', attachment: imgRef }] },
+      ],
+      attachments: [imgRef],
+    });
+
+    const session = {
+      id: sid,
+      surface: { replaceGeneration: 1 },
+      events: [{ seq: 1, type: 'user/message', data: { text: 'strict test turn' } }],
+    };
+
+    // 1. All 16 history_read fields filled with seq: 0 alone -> still reads seq 0 in normal text mode
+    for (const defCharLimit of [0, 16000, 24000, 60000]) {
+      const seq0Out = await runTool(
+        'history_read',
+        archive,
+        {
+          compactionId: 'cmp-s',
+          attachmentId: '',
+          rawBase64: false,
+          byteOffset: 0,
+          byteLimit: 32768,
+          offset: 0,
+          limit: 40,
+          seq: 0,
+          seqs: [],
+          lineStart: 0,
+          lineEnd: 0,
+          pattern: '',
+          raw: false,
+          charOffset: 0,
+          charLimit: defCharLimit,
+          full: false,
+        },
+        { session },
+      );
+      assert.match(seq0Out, /# cmp-s seq 0 \(1 of 5 entries\)/);
+      assert.match(seq0Out, /ROOT_SEQ_ZERO_FACT/);
+      assert.equal(seq0Out.startsWith('{'), false);
+    }
+
+    // 2. All 16 fields filled: seq: 0 placeholder + seqs: [12] promotes to single-seq slice and caps body <= charLimit (400)
+    const promotedSlice = await runTool(
+      'history_read',
+      archive,
+      {
+        compactionId: 'cmp-s',
+        attachmentId: '',
+        rawBase64: false,
+        byteOffset: 0,
+        byteLimit: 32768,
+        offset: 0,
+        limit: 40,
+        seq: 0,
+        seqs: [12],
+        lineStart: 1,
+        lineEnd: 80,
+        pattern: '',
+        raw: false,
+        charOffset: 0,
+        charLimit: 400,
+        full: false,
+      },
+      { session },
+    );
+    const extractSliceBody = (out) => {
+      const parts = out.split('\n\n');
+      let end = parts.length;
+      while (end > 2 && (/^Next slice: /.test(parts[end - 1]) || /^\[Recall loop guard: /.test(parts[end - 1]))) {
+        end -= 1;
+      }
+      return parts.slice(2, end).join('\n\n');
+    };
+    assert.match(promotedSlice, /lines 1-\d+ of 120/);
+    assert.match(promotedSlice, /truncated=true/);
+    const promotedSliceBody = extractSliceBody(promotedSlice);
+    assert.ok(promotedSliceBody.length > 0 && promotedSliceBody.length <= 400, `slice body out of (0, 400]: ${promotedSliceBody.length}`);
+    assert.doesNotMatch(promotedSlice, /ROOT_SEQ_ZERO_FACT/);
+
+    // 3. All 16 fields filled: pattern + charLimit: 350 caps rendered hunk body <= 350 and preserves match
+    const patCapped = await runTool(
+      'history_read',
+      archive,
+      {
+        compactionId: 'cmp-s',
+        attachmentId: '',
+        rawBase64: false,
+        byteOffset: 0,
+        byteLimit: 32768,
+        offset: 0,
+        limit: 40,
+        seq: 13,
+        seqs: [13],
+        lineStart: 0,
+        lineEnd: 0,
+        pattern: 'MATCH_NEEDLE_',
+        raw: false,
+        charOffset: 0,
+        charLimit: 350,
+        full: false,
+      },
+      { session },
+    );
+    assert.match(patCapped, /pattern="MATCH_NEEDLE_"/);
+    const patCappedBody = extractSliceBody(patCapped);
+    assert.ok(patCappedBody.length > 0 && patCappedBody.length <= 350, `pattern body out of (0, 350]: ${patCappedBody.length}`);
+    assert.match(patCappedBody, /MATCH_NEEDLE_/);
+
+    // P1-1 regression: match near the end of a long single line stays preserved when clipped + marks truncated=true
+    const lateMatchStore = {
+      readSpan: () => ({ ok: true, entries: [{ seq: 12, type: 'tool/result', text: 'x'.repeat(500) + 'FAILED_TO_LOAD' }] }),
+    };
+    const latePatOut = await runTool(
+      'history_read',
+      lateMatchStore,
+      { compactionId: 'cmp', seq: 0, seqs: [12], pattern: 'FAILED_TO_LOAD', charLimit: 350 },
+      { session },
+    );
+    const latePatBody = extractSliceBody(latePatOut);
+    assert.match(latePatOut, /hits=1/);
+    assert.match(latePatOut, /truncated=true/);
+    assert.ok(latePatBody.length > 0 && latePatBody.length <= 350, `late pattern body out of (0, 350]: ${latePatBody.length}`);
+    assert.match(latePatBody, /FAILED_TO_LOAD/);
+
+    // P2-1 regression: emoji-heavy single preview stays UTF-16 bounded with zero overlap/duplication
+    const emojiStore = {
+      readSpan: () => ({ ok: true, entries: [{ seq: 1, type: 'user/message', text: '🚀'.repeat(110) + 'UNIQUE_MARKER' + '🚀'.repeat(130) }] }),
+    };
+    const emojiPreview = await runTool(
+      'history_read',
+      emojiStore,
+      { compactionId: 'cmp-emoji', seq: 1, charLimit: 400 },
+      { session },
+    );
+    assert.ok((emojiPreview.match(/UNIQUE_MARKER/g) ?? []).length <= 1, 'UNIQUE_MARKER must never be duplicated');
+    assert.doesNotMatch(emojiPreview, /\[\.\.\. 0 code points/);
+    const emojiPreviewBody = extractSliceBody(emojiPreview.replace(/\n\nUse history_read[\s\S]*$/, ''));
+    assert.ok(emojiPreviewBody.length <= 520, `expected bounded emoji preview body, got ${emojiPreviewBody.length}`);
+
+    // P2-2 regression: batch charLimit strictly bounds total size without duplicating short entries
+    const batchCapStore = {
+      readSpan: () => ({
+        ok: true,
+        entries: [
+          { seq: 1, type: 'tool/result', text: 'a'.repeat(3750) },
+          { seq: 2, type: 'user/message', text: 'EXACT_VALUE=101' },
+        ],
+      }),
+    };
+    const batchCapped = await runTool(
+      'history_read',
+      batchCapStore,
+      { compactionId: 'cmp-bcap', seqs: [1, 2], charLimit: 4000 },
+      { session },
+    );
+    assert.ok(batchCapped.length <= 4000, `batch exceeded charLimit 4000: ${batchCapped.length}`);
+    assert.ok((batchCapped.match(/EXACT_VALUE=101/g) ?? []).length <= 1, 'EXACT_VALUE=101 must not duplicate');
+
+    const batchEightStore = {
+      readSpan: () => ({
+        ok: true,
+        entries: Array.from({ length: 8 }, (_, idx) => ({ seq: idx + 1, type: 'tool/result', text: `E${idx + 1}: ` + 'b'.repeat(6000) })),
+      }),
+    };
+    const batchEightOut = await runTool(
+      'history_read',
+      batchEightStore,
+      { compactionId: 'cmp-b8', seqs: [1, 2, 3, 4, 5, 6, 7, 8], charLimit: 4000 },
+      { session },
+    );
+    assert.ok(batchEightOut.length <= 4000, `8-entry batch exceeded charLimit 4000: ${batchEightOut.length}`);
+
+    // 4. Non-raw standalone non-default charLimit (4000) stays readable text (NOT jsonChunk)
+    const nonRawCharLimit = await runTool(
+      'history_read',
+      archive,
+      { compactionId: 'cmp-s', seq: 11, raw: false, charOffset: 0, charLimit: 4000 },
+      { session },
+    );
+    assert.match(nonRawCharLimit, /ELEVEN_FACT/);
+    assert.equal(nonRawCharLimit.startsWith('{'), false);
+
+    // 5. All 16 fields filled: batch seqs with seq: 0 placeholder ignores 0 and tolerates non-default charLimit
+    const batchFull = await runTool(
+      'history_read',
+      archive,
+      {
+        compactionId: 'cmp-s',
+        attachmentId: '',
+        rawBase64: false,
+        byteOffset: 0,
+        byteLimit: 32768,
+        offset: 0,
+        limit: 40,
+        seq: 0,
+        seqs: [11, 12],
+        lineStart: 0,
+        lineEnd: 0,
+        pattern: '',
+        raw: false,
+        charOffset: 0,
+        charLimit: 4000,
+        full: false,
+      },
+      { session },
+    );
+    assert.match(batchFull, /# batch read \(2\/2 seqs\)/);
+    assert.match(batchFull, /ELEVEN_FACT/);
+    assert.doesNotMatch(batchFull, /ROOT_SEQ_ZERO_FACT/);
+
+    // 6. All 16 fields filled: attachment with seq: 0 placeholder ignores 0 and returns metadata
+    const attFull = await runTool(
+      'history_read',
+      archive,
+      {
+        compactionId: 'cmp-s',
+        attachmentId: imgRef.attachmentId,
+        rawBase64: false,
+        byteOffset: 0,
+        byteLimit: 32768,
+        offset: 0,
+        limit: 40,
+        seq: 0,
+        seqs: [],
+        lineStart: 0,
+        lineEnd: 0,
+        pattern: '',
+        raw: false,
+        charOffset: 0,
+        charLimit: 16000,
+        full: false,
+      },
+      { session },
+    );
+    assert.equal(JSON.parse(attFull).attachmentId, imgRef.attachmentId);
+
+    // 7. seq + seqs deduplication runs before 8-item cap
+    const dedupEight = await runTool(
+      'history_read',
+      archive,
+      { compactionId: 'cmp-s', seq: 11, seqs: [11, 12, 13, 14, 21, 22, 23, 24] },
+      { session },
+    );
+    assert.match(dedupEight, /# batch read \(\d+\/8 seqs\)/);
+    const dedupNine = await runTool(
+      'history_read',
+      archive,
+      { compactionId: 'cmp-s', seq: 99, seqs: [11, 12, 13, 14, 21, 22, 23, 24] },
+      { session },
+    );
+    assert.match(dedupNine, /at most 8 unique seqs.*Example: history_read\(/);
+
+    // 8. All 6 history_search fields filled (empty queries / empty query / merged dedup / 6-cap after dedup)
+    const hs1 = await runTool(
+      'history_search',
+      archive,
+      { query: 'ALPHA_KEY', queries: [], limit: 0, order: '', contextChars: 0, inlineShortEntries: true },
+      { session },
+    );
+    assert.match(hs1, /ALPHA_KEY=101/);
+    const hs2 = await runTool(
+      'history_search',
+      archive,
+      { query: '', queries: ['ALPHA_KEY', '  ', 'BETA_KEY'], limit: 0, order: '', contextChars: 0, inlineShortEntries: true },
+      { session },
+    );
+    assert.match(hs2, /ALPHA_KEY=101/);
+    assert.match(hs2, /BETA_KEY=202/);
+    const hs3 = await runTool(
+      'history_search',
+      archive,
+      { query: 'ALPHA_KEY', queries: ['alpha_key', 'BETA_KEY', '  '], limit: 0, order: '', contextChars: 0, inlineShortEntries: true },
+      { session },
+    );
+    assert.match(hs3, /Batch search \(2 queries\)/);
+    assert.match(hs3, /ALPHA_KEY=101/);
+    assert.match(hs3, /BETA_KEY=202/);
+    const hsCap6 = await runTool(
+      'history_search',
+      archive,
+      { query: 'q1', queries: ['Q1', 'q2', 'q3', 'q4', 'q5', 'q6'] },
+      { session },
+    );
+    assert.doesNotMatch(hsCap6, /at most 6 unique queries/);
+    const hsCap7 = await runTool(
+      'history_search',
+      archive,
+      { query: 'q1', queries: ['q2', 'q3', 'q4', 'q5', 'q6', 'q7'] },
+      { session },
+    );
+    assert.match(hsCap7, /at most 6 unique queries.*Example: history_search\(/);
+
+    // 9. Failure loop-guard: validation errors & execution errors count toward 3, never cache as duplicate, reset on success/tool/turn
+    const failTracker = createTurnRecallTracker();
+    const f1 = await runTool('history_read', archive, {}, { session, turn: 1 }, failTracker);
+    assert.match(f1, /requires a compactionId.*Example: history_read\(/);
+    assert.doesNotMatch(f1, /Already retrieved|Recall failure guard/);
+    const f2 = await runTool('history_read', archive, {}, { session, turn: 1 }, failTracker);
+    assert.doesNotMatch(f2, /Already retrieved|Recall failure guard/);
+    const f3 = await runTool('history_read', archive, {}, { session, turn: 1 }, failTracker);
+    assert.match(f3, /\[Recall failure guard: 3 consecutive failed history tool calls/);
+    assert.match(f3, /history_read\(\{ seq: 12 \}\)/);
+
+    // Valid call resets failure counter
+    const okReset = await runTool('history_read', archive, { compactionId: 'cmp-s', seq: 0 }, { session, turn: 1 }, failTracker);
+    assert.match(okReset, /ROOT_SEQ_ZERO_FACT/);
+    const fAfterOk = await runTool('history_read', archive, { seq: -1 }, { session, turn: 1 }, failTracker);
+    assert.doesNotMatch(fAfterOk, /Recall failure guard/);
+
+    // Non-history tool activity resets failure counter
+    const toolEvents = [{ seq: 1, type: 'user/message', data: { text: 'turn 1' } }];
+    const actSession = { id: sid, surface: { replaceGeneration: 1 }, events: toolEvents };
+    const actTracker = createTurnRecallTracker();
+    await runTool('history_search', archive, {}, { session: actSession, turn: 1 }, actTracker);
+    await runTool('history_search', archive, {}, { session: actSession, turn: 1 }, actTracker);
+    toolEvents.push({ seq: 2, type: 'tool/call', data: { name: 'read_file', callId: 'c1' } });
+    const afterNonRecall = await runTool('history_search', archive, {}, { session: actSession, turn: 1 }, actTracker);
+    assert.doesNotMatch(afterNonRecall, /Recall failure guard/);
+
+    // Turn switch resets failure counter
+    const turnTracker = createTurnRecallTracker();
+    await runTool('history_read', archive, {}, { session, turn: 1 }, turnTracker);
+    await runTool('history_read', archive, {}, { session, turn: 1 }, turnTracker);
+    const nextTurnFail = await runTool('history_read', archive, {}, { session, turn: 2 }, turnTracker);
+    assert.doesNotMatch(nextTurnFail, /Recall failure guard/);
+
+    // Execution failures (ok: false) also count toward 3-failure guard without caching as duplicate
+    const failingStore = { readSpan: async () => { throw new Error('disk io error'); } };
+    const execTracker = createTurnRecallTracker();
+    const e1 = await runTool('history_read', failingStore, { compactionId: 'cmp-err', seq: 1 }, { session, turn: 1 }, execTracker);
+    assert.match(e1, /Cannot read cmp-err/);
+    assert.doesNotMatch(e1, /Already retrieved|Recall failure guard/);
+    const e2 = await runTool('history_read', failingStore, { compactionId: 'cmp-err', seq: 1 }, { session, turn: 1 }, execTracker);
+    assert.doesNotMatch(e2, /Already retrieved|Recall failure guard/);
+    const e3 = await runTool('history_read', failingStore, { compactionId: 'cmp-err', seq: 1 }, { session, turn: 1 }, execTracker);
+    assert.match(e3, /\[Recall failure guard: 3 consecutive failed history tool calls/);
+
+    // P2-3 regression: adapter-thrown AbortError / TimeoutError while signal.aborted===false do NOT count as failures
+    for (const errName of ['AbortError', 'TimeoutError']) {
+      const abortStore = { readSpan: async () => { throw new DOMException('cancel', errName); } };
+      const abortTracker = createTurnRecallTracker();
+      const ctrl = new AbortController();
+      await assert.rejects(
+        runTool('history_read', abortStore, { compactionId: 'cmp-a', seq: 1 }, { session, turn: 1, signal: ctrl.signal }, abortTracker),
+        (err) => err?.name === errName,
+      );
+      const v1 = await runTool('history_read', abortStore, {}, { session, turn: 1 }, abortTracker);
+      const v2 = await runTool('history_read', abortStore, {}, { session, turn: 1 }, abortTracker);
+      assert.doesNotMatch(v1, /Recall failure guard/);
+      assert.doesNotMatch(v2, /Recall failure guard/);
+      const v3 = await runTool('history_read', abortStore, {}, { session, turn: 1 }, abortTracker);
+      assert.match(v3, /\[Recall failure guard: 3 consecutive failed history tool calls/);
+    }
+
+    // P2-4 regression: idle expiration (> 30s) resets consecutiveFailures even with explicit turn key
+    let fakeNow = 1000;
+    const idleTracker = createTurnRecallTracker({ now: () => fakeNow, idleResetMs: 30000 });
+    await runTool('history_read', archive, {}, { session, turn: 5 }, idleTracker);
+    await runTool('history_read', archive, {}, { session, turn: 5 }, idleTracker);
+    fakeNow += 31000;
+    const afterIdleFail = await runTool('history_read', archive, {}, { session, turn: 5 }, idleTracker);
+    assert.doesNotMatch(afterIdleFail, /Recall failure guard/);
+
+    // P2-4 regression: overlapping older snapshot completion must NOT regress lastEventSeq
+    const baseEvents = [{ seq: 1, type: 'user/message', data: { text: 'turn 1' } }];
+    const oldSnapSession = { id: sid, surface: { replaceGeneration: 1 }, events: [...baseEvents] };
+    const newSnapEvents = [...baseEvents, { seq: 2, type: 'tool/call', data: { name: 'read_file', callId: 'c2' } }];
+    const newSnapSession = { id: sid, surface: { replaceGeneration: 1 }, events: newSnapEvents };
+    const overlapTracker = createTurnRecallTracker();
+    let releaseOld;
+    const slowStore = {
+      readSpan: () => new Promise((_, reject) => { releaseOld = () => reject(new Error('old boom')); }),
+    };
+    const pendingOld = runTool('history_read', slowStore, { compactionId: 'cmp-o', seq: 1 }, { session: oldSnapSession, turn: 1 }, overlapTracker);
+    const postActivity1 = await runTool('history_read', archive, {}, { session: newSnapSession, turn: 1 }, overlapTracker);
+    assert.doesNotMatch(postActivity1, /Recall failure guard/);
+    releaseOld();
+    const oldFailOut = await pendingOld;
+    assert.doesNotMatch(oldFailOut, /Recall failure guard/);
+    const postActivity2 = await runTool('history_read', archive, {}, { session: newSnapSession, turn: 1 }, overlapTracker);
+    assert.match(postActivity2, /\[Recall failure guard: 3 consecutive failed history tool calls/);
+
+    // 10. Normalized signature equivalence vs distinct explicit values
+    const { normalizeRecallCallSignature } = toolsTest;
+    assert.equal(
+      normalizeRecallCallSignature('history_list', {}, 'v1'),
+      normalizeRecallCallSignature('history_list', { limit: 0 }, 'v1'),
+    );
+    assert.equal(
+      normalizeRecallCallSignature('history_search', { query: 'alpha' }, 'v1'),
+      normalizeRecallCallSignature('history_search', { query: 'alpha', queries: [], limit: 0, order: '', contextChars: 0, inlineShortEntries: true }, 'v1'),
+    );
+    assert.equal(
+      normalizeRecallCallSignature('history_read', { compactionId: 'cmp-s', seq: 12 }, 'v1'),
+      normalizeRecallCallSignature('history_read', {
+        compactionId: 'cmp-s',
+        attachmentId: '',
+        rawBase64: false,
+        byteOffset: 0,
+        byteLimit: 32768,
+        offset: 0,
+        limit: 40,
+        seq: 12,
+        seqs: [],
+        lineStart: 0,
+        lineEnd: 0,
+        pattern: '',
+        raw: false,
+        charOffset: 0,
+        charLimit: 16000,
+        full: false,
+      }, 'v1'),
+    );
+    assert.equal(
+      normalizeRecallCallSignature('history_read', { compactionId: 'cmp-s' }, 'v1'),
+      normalizeRecallCallSignature('history_read', { compactionId: 'cmp-s', offset: 0, limit: 40 }, 'v1'),
+    );
+    assert.equal(
+      normalizeRecallCallSignature('history_read', { compactionId: 'cmp-s', attachmentId: 'att-1' }, 'v1'),
+      normalizeRecallCallSignature('history_read', { compactionId: 'cmp-s', attachmentId: 'att-1', seq: 0, byteOffset: 0, byteLimit: 32768 }, 'v1'),
+    );
+    assert.notEqual(
+      normalizeRecallCallSignature('history_read', { compactionId: 'cmp-s', seq: 12, lineStart: 1, charLimit: 400 }, 'v1'),
+      normalizeRecallCallSignature('history_read', { compactionId: 'cmp-s', seq: 12, lineStart: 1, charLimit: 800 }, 'v1'),
+    );
+    assert.notEqual(
+      normalizeRecallCallSignature('history_read', { compactionId: 'cmp-s', attachmentId: 'att-1', byteOffset: 0, byteLimit: 4096 }, 'v1'),
+      normalizeRecallCallSignature('history_read', { compactionId: 'cmp-s', attachmentId: 'att-1', byteOffset: 4096, byteLimit: 4096 }, 'v1'),
+    );
+
+    // 11. Unrecoverable conflicts & invalid types always attach copyable minimal example
+    const invalidCases = [
+      ['history_read', {}],
+      ['history_read', { compactionId: 'cmp-s', seq: 12, lineStart: 1, raw: true }],
+      ['history_read', { compactionId: 'cmp-s', seq: 12, pattern: 'x', raw: true }],
+      ['history_read', { compactionId: 'cmp-s', seqs: [11, 12], raw: true }],
+      ['history_read', { compactionId: 'cmp-s', attachmentId: 'att-1', lineStart: 1 }],
+      ['history_read', { compactionId: 'cmp-s', attachmentId: 'att-1', pattern: 'x' }],
+      ['history_read', { compactionId: 'cmp-s', attachmentId: 'att-1', seqs: [11, 12] }],
+      ['history_read', { compactionId: 'cmp-s', seq: 12, lineStart: 10, lineEnd: 5 }],
+      ['history_read', { compactionId: 'cmp-s', seq: -1 }],
+      ['history_read', { compactionId: 'cmp-s', seq: 1.5 }],
+      ['history_read', { compactionId: 'cmp-s', seq: 12, lineStart: -1 }],
+      ['history_read', { compactionId: 'cmp-s', limit: -1 }],
+      ['history_read', { compactionId: 'cmp-s', seq: 12, charLimit: -1 }],
+      ['history_read', { compactionId: 'cmp-s', seqs: 'not-array' }],
+      ['history_read', { compactionId: 'cmp-s', attachmentId: 123 }],
+      ['history_read', { compactionId: 'cmp-s', seq: 12, pattern: 123 }],
+      ['history_search', { query: 123 }],
+      ['history_search', { queries: 'not-array' }],
+      ['history_search', { queries: ['ok', 42] }],
+      ['history_search', { query: 'ok', contextChars: -1 }],
+      ['history_search', { query: 'ok', limit: -1 }],
+    ];
+    for (const [tool, badArgs] of invalidCases) {
+      const msg = await runTool(tool, archive, badArgs, { session });
+      assert.match(msg, /Example: history_(?:read|search|list)\(/, `expected minimal example for ${tool} ${JSON.stringify(badArgs)}, got: ${msg}`);
+    }
   } finally {
     await rmWithRetry(root);
   }

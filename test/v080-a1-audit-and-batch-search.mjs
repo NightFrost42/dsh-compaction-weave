@@ -375,10 +375,16 @@ await test('group5-history-search-batch-queries-dedup-and-guidance', async () =>
   // Parameter validation
   assert.equal(normalizeSearchQueryArgs({}).ok, false);
   assert.equal(normalizeSearchQueryArgs({ query: '   ' }).ok, false);
-  assert.equal(normalizeSearchQueryArgs({ query: 'a', queries: ['b'] }).ok, false);
+  const mergedQ = normalizeSearchQueryArgs({ query: 'a', queries: ['b'] });
+  assert.equal(mergedQ.ok, true);
+  assert.deepEqual(mergedQ.queries, ['a', 'b']);
   assert.equal(normalizeSearchQueryArgs({ queries: [] }).ok, false);
   assert.equal(normalizeSearchQueryArgs({ queries: ['1', '2', '3', '4', '5', '6', '7'] }).ok, false);
-  assert.equal(normalizeSearchQueryArgs({ queries: ['ok', '  '] }).ok, false);
+  const filteredQ = normalizeSearchQueryArgs({ queries: ['ok', '  '] });
+  assert.equal(filteredQ.ok, true);
+  assert.deepEqual(filteredQ.queries, ['ok']);
+  assert.equal(normalizeSearchQueryArgs({ queries: ['  ', ''] }).ok, false);
+  assert.equal(normalizeSearchQueryArgs({ queries: ['ok', 123] }).ok, false);
 
   const root = await mkdtemp(join(TEST_BASE, 'weave-v080-a1-hs-'));
   try {
@@ -429,9 +435,12 @@ await test('group5-history-search-batch-queries-dedup-and-guidance', async () =>
     const singleVsArrDup = await runTool('history_search', archive, { queries: ['alpha_key'] }, { session }, t2);
     assert.match(singleVsArrDup, /Already retrieved in this turn \(call #1\)/);
 
-    // Invalid batch args fail cleanly via runTool
-    const combErr = await runTool('history_search', archive, { query: 'a', queries: ['b'] }, { session });
-    assert.match(combErr, /cannot combine query and queries/i);
+    // Combining query and queries merges & deduplicates; all-blank queries still fail with example
+    const mergedSearch = await runTool('history_search', archive, { query: 'alpha_key', queries: ['beta_key'] }, { session });
+    assert.match(mergedSearch, /ALPHA_KEY=101/);
+    assert.match(mergedSearch, /BETA_KEY=202/);
+    const blankSearchErr = await runTool('history_search', archive, { query: '', queries: ['   '] }, { session });
+    assert.match(blankSearchErr, /requires query or non-empty queries.*Example: history_search\(/i);
 
     // Round-Robin interleaving across queries + dynamic budget cap + compact Batch search header:
     // bulky q1 hits (many chunks) MUST NOT starve q2..q6 under the dynamic response cap.

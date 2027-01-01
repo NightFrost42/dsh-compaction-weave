@@ -249,7 +249,7 @@ await runCheck('archive / preflight uncompressed size and cancel without partial
 
 for (const [tool, method, args, invalid] of [
   ['history_read', 'findSpanBySeqScoped', { seqs: [1, 2] }, { seqs: [1, -1] }],
-  ['history_search', 'searchBatchScoped', { queries: ['left', 'right'] }, { query: 'left', queries: ['right'] }],
+  ['history_search', 'searchBatchScoped', { queries: ['left', 'right'] }, { query: '', queries: ['   '] }],
 ]) {
   await runCheck('archive / ' + tool + ' validates before I/O and propagates batch abort', async () => {
     const session = createSession();

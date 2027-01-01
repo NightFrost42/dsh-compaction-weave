@@ -270,10 +270,10 @@ await runCheck('unverified parent hides bodies and yields to a verified copy', a
 await runCheck('invalid modes never enter the tracker, verified budget previews do', async () => {
   const exec = { session: createSession(), turn: 1 };
   const invalid = { beforeCall: () => assert.fail('invalid input reached beforeCall') };
-  for (const args of [{ seqs: [1, -1] }, { seqs: [1], raw: true }, { seqs: [1], seq: 1 }, { seq: 1, lineStart: 0 }]) {
+  for (const args of [{ seqs: [1, -1] }, { seqs: [1, 2], raw: true }, { seqs: [1, 2], pattern: 'x' }, { seq: 1, lineStart: -1 }]) {
     assert.match(await tools.runTool('history_read', {}, args, exec, invalid), /history_read/);
   }
-  for (const args of [{ query: 'x', queries: ['x'] }, { queries: [' '] }, { query: 'x', order: 'bad' }]) {
+  for (const args of [{ query: 'x', queries: ['1', '2', '3', '4', '5', '6', '7'] }, { queries: [' '] }, { query: 'x', order: 'bad' }]) {
     assert.match(await tools.runTool('history_search', {}, args, exec, invalid), /history_search/);
   }
   const tracker = tools.createTurnRecallTracker();

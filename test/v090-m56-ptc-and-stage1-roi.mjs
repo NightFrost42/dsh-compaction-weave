@@ -67,7 +67,11 @@ await test('history runtime keeps sequence, line, pattern, byte and character li
     assert.match(await read({ seqs: [seq] }), /non-negative safe integers/);
   }
   assert.match(await read({ seqs: Array.from({ length: 9 }, (_, i) => i) }), /at most 8/);
-  for (const key of ['lineStart', 'lineEnd']) assert.match(await read({ seq: 0, [key]: 0 }), /positive safe integer/);
+  for (const key of ['lineStart', 'lineEnd']) {
+    assert.match(await read({ seq: 0, [key]: -1 }), /positive safe integer/);
+    assert.match(await read({ seq: 0, [key]: 0.5 }), /positive safe integer/);
+  }
+  assert.match(await read({ seq: 0, lineStart: 0, lineEnd: 0 }), /# span seq 0 \(1 of 1 entries/);
   assert.match(await read({ seq: 0, pattern: 'x'.repeat(201) }), /200 characters/);
   assert.match(await read({ seq: 0, pattern: 'x'.repeat(200) }), /hits=1/);
   for (const [charLimit, expected] of [[0, 1], [24001, 24000]]) {
@@ -88,7 +92,7 @@ await test('history query counts and numeric bounds remain enforced', async () =
     assert.equal(history.normalizeSearchQueryArgs({ queries }).ok, n === 1 || n === 6);
   }
   const spans = Array.from({ length: 105 }, (_, i) => ({ compactionId: 's' + i }));
-  for (const [limit, count, contextChars] of [[0, 1, 120], [1201, 100, 1200]]) {
+  for (const [limit, count, contextChars] of [[1, 1, 120], [1201, 100, 1200]]) {
     const list = await history.runTool('history_list', { listSpans: () => spans }, { limit }, exec);
     assert.equal(list.split('\n').length, count);
     let options;
@@ -97,6 +101,25 @@ await test('history query counts and numeric bounds remain enforced', async () =
     assert.equal(options.limit, count);
     assert.equal(options.contextChars, contextChars);
   }
+  const listDefault = await history.runTool('history_list', { listSpans: () => spans }, { limit: 0 }, exec);
+  assert.equal(listDefault.split('\n').length, 20);
+  let zeroOpts;
+  await history.runTool(
+    'history_search',
+    { searchBatch(_id, _queries, opts) { zeroOpts = opts; return []; } },
+    { query: 'x', limit: 0, contextChars: 0 },
+    exec,
+  );
+  assert.equal(zeroOpts.limit, 20);
+  assert.equal(zeroOpts.contextChars, undefined);
+  assert.match(
+    await history.runTool('history_list', { listSpans: () => spans }, { limit: -1 }, exec),
+    /positive safe integer.*Example: history_list\(/,
+  );
+  assert.match(
+    await history.runTool('history_search', { searchBatch: () => [] }, { query: 'x', contextChars: -1 }, exec),
+    /positive safe integer.*Example: history_search\(/,
+  );
 });
 
 const modules = process.env.DSH_TEST_NODE_MODULES;

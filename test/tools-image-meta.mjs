@@ -212,14 +212,14 @@ await test('image-attachment-defaults-to-verified-metadata-without-base64-or-hos
       { session: { id: sid } },
     );
     assert.equal(JSON.parse(strictAttachmentMeta).attachmentId, imgRef.attachmentId);
-    assert.equal(
+    assert.match(
       await runTool(
         'history_read',
         archive,
         { compactionId: 'cmp-1', attachmentId: imgRef.attachmentId, pattern: 'abc' },
         { session: { id: sid } },
       ),
-      'history_read lineStart/lineEnd/pattern cannot be combined with attachmentId.',
+      /^history_read lineStart\/lineEnd\/pattern cannot be combined with attachmentId\. Example: history_read\(/,
     );
 
     // Tampered .blob rejected cleanly (full SHA-256 verification)
@@ -318,15 +318,15 @@ await test('history-read-treats-null-and-blank-optional-args-as-omitted', async 
       { compactionId: null, seq: '', attachmentId: '' },
       { session: { id: sid } },
     );
-    assert.equal(missingTarget, 'history_read requires a compactionId (or a seq to locate its archived span; see history_list).');
+    assert.match(missingTarget, /^history_read requires a compactionId \(or a seq to locate its archived span; see history_list\)\. Example: history_read\(/);
 
-    assert.equal(
+    assert.match(
       await runTool('history_read', archive, { compactionId: 'cmp-1', seq: -1 }, { session: { id: sid } }),
-      'history_read seq must be a non-negative safe integer.',
+      /^history_read seq must be a non-negative safe integer\. Example: history_read\(/,
     );
-    assert.equal(
+    assert.match(
       await runTool('history_read', archive, { compactionId: 'cmp-1', seq: 'abc' }, { session: { id: sid } }),
-      'history_read seq must be a non-negative safe integer.',
+      /^history_read seq must be a non-negative safe integer\. Example: history_read\(/,
     );
     assert.match(
       await runTool('history_read', archive, { compactionId: 'cmp-1', attachmentId: 123 }, { session: { id: sid } }),
