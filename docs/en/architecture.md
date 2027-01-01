@@ -67,6 +67,8 @@ The transaction adapter checks both raw and comment/whitespace-normalized finger
 
 The browser entry `lib/client/entry.js` assembles `lib/client/*.js` into `lib/client.js` for `window.__ModuleLoader__`. Startup requires only React. Modals load React DOM on demand. The composer card polls with adaptive, chained `setTimeout` calls. `scripts/check.mjs` verifies all three entry headers, versions, source SHA-256 digests, absence of relative imports and byte-for-byte freshness. It also checks that the browser output has no top-level ESM statements. The source digest excludes all generated bundles.
 
+The dock counts bytes and legacy spans from file metadata without reading or decompressing archive contents. Polls for the same archive root share one background scan. Writes and deletions trigger a refresh on the next poll. The first poll after five minutes also checks for changes made by other processes or older engines. Setting `archiveWarnBytes` to `0` skips the warning scan. Settings and manual cleanup still verify archive ownership.
+
 Settings and the conversation dock both use `engineActive` to flag takeover conflicts. Settings keeps the model, three presets and compression sliders visible. Four collapsed groups cover window capacity, preheat and idle compaction, summary execution and retention, and archive storage and media limits. `settings-state.js` reuses the budget guard in `window.js`. `index-status.js` evaluates legacy lock trust before redacting the route. Balanced clears the minimum reduction override unless the slider is edited afterward. The large-window soft cap and non-human idle wakeup are independent live settings. The latter defaults to off, only triggers 0-LLM compaction and grants no message authority.
 
 `index.js` bridges the host RPC endpoint and `hookBus`. RPC admission uses a process-level `x-weave-rpc-token` injected through `webserver/index-inject`, `timingSafeEqual`, `hostPeer`, a same-origin check and a `403` response for non-owners.
@@ -87,7 +89,7 @@ The [port contract suite](../../test/v090-m5-port-contracts.mjs) uses local doub
 
 ## Code navigation
 
-Of the `493` release source files, the `128` files matching `lib/**/*.js` comprise `127` ESM source modules and the generated `lib/client.js`. `scripts/check.mjs` enforces a **zero-cycle DAG** across all source modules, including the `10` in `lib/client/`. The three runtime bundles are `bundle-index.mjs`, `bundle-engine.mjs` and `client.js`.
+Of the `497` release source files, the `128` files matching `lib/**/*.js` comprise `127` ESM source modules and the generated `lib/client.js`. `scripts/check.mjs` enforces a **zero-cycle DAG** across all source modules, including the `10` in `lib/client/`. The three runtime bundles are `bundle-index.mjs`, `bundle-engine.mjs` and `client.js`.
 
 The `55` modules in `scripts/core-candidates.json` include all `15` modules under `lib/core/` and `lib/file-reinject.js`. The core reads ordered visible rows and optional history ports. `workspaceRoots.initial` identifies the initial directory. The DSH adapter translates log-only PTC dispatches and interrupted batches on demand. With `historicalLog: false`, the snapshot exposes no history. A live history read that crosses a revision fails with `SNAPSHOT_VERSION_MISMATCH`.
 
@@ -123,4 +125,4 @@ The `55` modules in `scripts/core-candidates.json` include all `15` modules unde
 | `transaction*.js`, `journal.js`, `state.js`, `session-backup.js`, `bili-conflict.js` | Transactions, worker-safe locks, full backups, and `billion-context` migration |
 | `lib/failure-diagnostics.js`, `lib/audit-reject.js`, `lib/reconstruct.js` | Redacted failure records, structural rejection dumps and source reconstruction helpers |
 | `settings-schema.js`, `summary-config.js`, `locale.js`, `lib/client/*.js` (incl. `model-policies-editor.js`) → `lib/client.js` | Settings metadata, hot storage, localization, model-policy editor, and composer progress card |
-| `test/` | Offline regression suites (`152`; legacy prose regex specs archived in `test/archived-regex/`) and DSH host integration suites (`12`) |
+| `test/` | Offline regression suites (`153`; legacy prose regex specs archived in `test/archived-regex/`) and DSH host integration suites (`12`) |

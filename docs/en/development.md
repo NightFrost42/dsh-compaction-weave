@@ -4,7 +4,7 @@
 
 ## Environment
 
-Use Node.js 24.9+ and npm. The plugin declares DSH compatibility as `>=0.2.2-rc.1 <1.0.0-0` (`0.2.x–0.x`). Local integration tests run across 10 DSH host runtimes: `0.2.2-rc.5`, `0.2.3-alpha.4`, `0.3.0-alpha.1`, `0.3.0-rc.1`, `0.3.0-rc.2`, `0.3.0-rc.4`, `0.4.0-rc.1`, `0.4.0-rc.2`, `0.4.1-alpha.1`, and `0.4.1-alpha.2`. The plugin uses JavaScript ES modules (`496` release source files, `128` files matching `lib/**/*.js` including `127` ESM source modules and generated `lib/client.js`, zero external runtime dependencies), and builds self-contained single-file HMR entry bundles (`lib/bundle-index.mjs`, `lib/bundle-engine.mjs`, `lib/client.js`) via `scripts/build-bundles.mjs` to eliminate in-place Plugin Manager reload races.
+Use Node.js 24.9+ and npm. The plugin declares DSH compatibility as `>=0.2.2-rc.1 <1.0.0-0` (`0.2.x–0.x`). Local integration tests run across 10 DSH host runtimes: `0.2.2-rc.5`, `0.2.3-alpha.4`, `0.3.0-alpha.1`, `0.3.0-rc.1`, `0.3.0-rc.2`, `0.3.0-rc.4`, `0.4.0-rc.1`, `0.4.0-rc.2`, `0.4.1-alpha.1`, and `0.4.1-alpha.2`. The plugin uses JavaScript ES modules (`497` release source files, `128` files matching `lib/**/*.js` including `127` ESM source modules and generated `lib/client.js`, zero external runtime dependencies), and builds self-contained single-file HMR entry bundles (`lib/bundle-index.mjs`, `lib/bundle-engine.mjs`, `lib/client.js`) via `scripts/build-bundles.mjs` to eliminate in-place Plugin Manager reload races.
 
 ```bash
 git clone https://github.com/NightFrost42/dsh-compaction-weave.git
@@ -24,7 +24,7 @@ npm run pack:release
 
 The `55` modules in `scripts/core-candidates.json` include `lib/file-reinject.js` and all `15` checked modules in `lib/core/`. The core contains `types.js`, `plan.js`, `selection.js`, `meter.js`, `idle.js`, `provenance.js`, `history-source.js`, `reference-input.js`, `text-structure.js`, `memory-policy.js`, `continuation-wave.js`, `disk-liveness.js`, `persisted-output.js`, `microcompact.js` and `context-collapse.js`.
 
-The default runner discovers 152 offline suites. Each supported host runs 12 integration suites. `0.9.2` keeps historical prose judgments in `test/archived-regex/`. Use `node scripts/test.mjs` to isolate the test home.
+The default runner discovers 153 offline suites. Each supported host runs 12 integration suites. `0.9.2` keeps historical prose judgments in `test/archived-regex/`. Use `node scripts/test.mjs` to isolate the test home.
 
 Pass a `UniversalSnapshot` to the planners. Supply filesystem operations to `createDiskLiveness` and preview, density and cost functions to the relevant planners. The public wrappers bind these services and accept live sessions. `lib/dsh-snapshot.js` supplies `workspaceRoots` and translates PTC and turn boundaries. `lib/file-reinject.js` accepts `{ snapshot, shadowedSeqs }` or `{ session, shadowedSeqs }` via the workspace bridge. Keep archive and surface writes in `commitPersistedOutput` and `commitMicrocompact` outside the core.
 

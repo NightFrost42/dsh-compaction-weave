@@ -6,7 +6,7 @@
 
 - Node.js 24.9+ 与 npm。
 - 插件兼容声明为 DSH `>=0.2.2-rc.1 <1.0.0-0`（覆盖 `0.2.x–0.x`）；本地宿主集成测试覆盖 10 套 DSH 运行时：`0.2.2-rc.5`、`0.2.3-alpha.4`、`0.3.0-alpha.1`、`0.3.0-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.4`、`0.4.0-rc.1`、`0.4.0-rc.2`、`0.4.1-alpha.1` 与 `0.4.1-alpha.2`。
-- 源码使用 JavaScript ES modules（`493` 个发布源文件，`lib/**/*.js` 共 `128` 个文件，含 `127` 个 ESM 源模块和生成物 `lib/client.js`，零外部运行依赖），并提供基于 `scripts/build-bundles.mjs` 构建的**单文件自包含运行入口**（`lib/bundle-index.mjs`、`lib/bundle-engine.mjs`、`lib/client.js`）消除 DSH 插件管理器原地 HMR 升级冲突。
+- 源码使用 JavaScript ES modules（`497` 个发布源文件，`lib/**/*.js` 共 `128` 个文件，含 `127` 个 ESM 源模块和生成物 `lib/client.js`，零外部运行依赖），并提供基于 `scripts/build-bundles.mjs` 构建的**单文件自包含运行入口**（`lib/bundle-index.mjs`、`lib/bundle-engine.mjs`、`lib/client.js`）消除 DSH 插件管理器原地 HMR 升级冲突。
 
 ## 常用命令
 
@@ -28,7 +28,7 @@ npm run pack:release
 
 `scripts/core-candidates.json` 中的 `55` 个模块包括 `lib/file-reinject.js` 和 `lib/core/` 下全部 `15` 个类型检查模块。核心包含 `types.js`、`plan.js`、`selection.js`、`meter.js`、`idle.js`、`provenance.js`、`history-source.js`、`reference-input.js`、`text-structure.js`、`memory-policy.js`、`continuation-wave.js`、`disk-liveness.js`、`persisted-output.js`、`microcompact.js` 与 `context-collapse.js`。
 
-默认运行器发现 152 套离线测试，每个支持的宿主执行 12 套集成测试。`0.9.2` 将历史正文语义判定用例保存在 `test/archived-regex/`。使用 `node scripts/test.mjs` 隔离测试目录。
+默认运行器发现 153 套离线测试，每个支持的宿主执行 12 套集成测试。`0.9.2` 将历史正文语义判定用例保存在 `test/archived-regex/`。使用 `node scripts/test.mjs` 隔离测试目录。
 
 规划函数接收 `UniversalSnapshot`。向 `createDiskLiveness` 传入文件系统操作，按规划函数签名提供预览、密度与成本计算函数。外层接口负责绑定这些服务，兼容已有会话调用。`lib/dsh-snapshot.js` 提供 `workspaceRoots` 并解析 PTC 与轮次边界。`lib/file-reinject.js` 通过工作区适配接口接受 `{ snapshot, shadowedSeqs }` 或 `{ session, shadowedSeqs }`。归档和可见消息替换仍由核心之外的 `commitPersistedOutput` 和 `commitMicrocompact` 提交。
 
