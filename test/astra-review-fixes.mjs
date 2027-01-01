@@ -644,7 +644,16 @@ await test('unwrap-json-section-map-unwraps-single-key-markdown-wrapper-and-vali
     .filter((_, i) => i !== 3)
     .map((h) => `${h}\n(无)`)
     .join('\n\n');
-  assert.equal(validateSummaryStructure(unwrapJsonSectionMap(JSON.stringify({ handoff: missingSec6Md }), { language: 'zh' }), { language: 'zh' }).ok, false);
+  assert.equal(validateSummaryStructure(missingSec6Md, { language: 'zh' }).ok, false);
+  assert.equal(
+    validateSummaryStructure(unwrapJsonSectionMap(JSON.stringify({ handoff: missingSec6Md }), { language: 'zh' }), { language: 'zh', format: 'v2' }).ok,
+    true,
+  );
+  const twoSecMd = zhHeadings
+    .slice(0, 2)
+    .map((h) => `${h}\n(无)`)
+    .join('\n\n');
+  assert.equal(validateSummaryStructure(unwrapJsonSectionMap(JSON.stringify({ handoff: twoSecMd }), { language: 'zh' }), { language: 'zh' }).ok, false);
 
   // Also verify 4-section continuation unwrapping via single-key and 4-key fence-aware headings.
   const contMd = '## Goal\nKeep tests green.\n\n## State\nReady.\n\n## Next\nShip.\n\n## Uncertain\nNone.';

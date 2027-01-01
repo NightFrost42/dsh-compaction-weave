@@ -226,18 +226,22 @@ const continuityCopy = {
 function compareContinuity(language) {
   const copy = continuityCopy[language];
   const B1 = buildCompactionInstruction(language, { previousSummary: 'prior checkpoint' });
-  const guidance = B1.split('<weave_s3>\n')[1].split('\n</weave_s3>')[0];
+  const heading3 = language === 'zh' ? '## 3. 关键决策与下一步\n' : '## 3. Decisions, Open Issues and Next\n';
+  const rulesMarker = language === 'zh' ? '\n\n规则：' : '\n\nRules:';
+  const afterHeading3 = B1.split(heading3)[1];
+  const guidance = afterHeading3.split(rulesMarker)[0];
   const baseline = B1.replace(guidance, copy.baseline);
   const arms = { baseline, B1, A: baseline + '\n' + copy.A, C: B1.replace(guidance, copy.C) };
-  const rules = B1.slice(B1.indexOf('</weave_s3>'));
+  const rules = B1.slice(B1.indexOf(rulesMarker));
   const rows = {};
   for (const [arm, prompt] of Object.entries(arms)) {
-    const slots = prompt.match(/^<\/?weave_s\d+>$/gm);
-    assert.deepEqual(slots, ['<weave_s1>', '</weave_s1>', '<weave_s2>', '</weave_s2>', '<weave_s3>', '</weave_s3>']);
+    const headings = prompt.match(/^## [1-3]\. .+$/gm);
+    assert.equal(headings.length, 3);
+    assert.ok(!/<\/?weave_s[1-3]>/i.test(prompt));
     assert.ok(prompt.includes(rules));
     assert.doesNotMatch(prompt, /four v2 sections/);
-    rows[arm] = { bytes: Buffer.byteLength(prompt), slotCount: slots.length / 2, unchangedRules: true,
-      guidance: prompt.split('<weave_s3>\n')[1].split('\n</weave_s3>')[0], supplement: arm === 'A' ? copy.A : '' };
+    rows[arm] = { bytes: Buffer.byteLength(prompt), sectionCount: headings.length, unchangedRules: true,
+      guidance: prompt.split(heading3)[1].split(rulesMarker)[0], supplement: arm === 'A' ? copy.A : '' };
   }
   const required = language === 'en'
     ? ['open questions', 'referents', 'explicit consensus', 'discussion', 'execution', 'never invent approvals']

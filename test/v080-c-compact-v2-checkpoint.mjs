@@ -318,12 +318,16 @@ await test('group1-v2-contracts-and-en-zh-compact-section4-quotas', async () => 
 
   const enInstr = buildCompactionInstruction('en');
   const zhInstr = buildCompactionInstruction('zh');
-  for (let i = 1; i <= 3; i += 1) {
-    assert.ok(enInstr.includes(`<weave_s${i}>`) && enInstr.includes(`</weave_s${i}>`));
-    assert.ok(zhInstr.includes(`<weave_s${i}>`) && zhInstr.includes(`</weave_s${i}>`));
-  }
-  assert.equal((enInstr.match(/^## [1-9]\./gm) || []).length, 0);
-  assert.equal((zhInstr.match(/^## [1-9]\./gm) || []).length, 0);
+  assert.ok(enInstr.includes('## 1. Active Constraints and Parameters'));
+  assert.ok(enInstr.includes('## 2. Verified State and Artifacts'));
+  assert.ok(enInstr.includes('## 3. Decisions, Open Issues and Next'));
+  assert.ok(zhInstr.includes('## 1. 活跃约束与参数'));
+  assert.ok(zhInstr.includes('## 2. 已核实状态与产物'));
+  assert.ok(zhInstr.includes('## 3. 关键决策与下一步'));
+  assert.ok(!/<\/?weave_s[1-3]>/i.test(enInstr));
+  assert.ok(!/<\/?weave_s[1-3]>/i.test(zhInstr));
+  assert.equal((enInstr.match(/^## [1-9]\./gm) || []).length, 3);
+  assert.equal((zhInstr.match(/^## [1-9]\./gm) || []).length, 3);
   assert.ok(zhInstr.includes('不要用生成额度抄写原话'));
 
   for (const lang of ['en', 'zh']) {

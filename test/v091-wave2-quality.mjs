@@ -137,7 +137,8 @@ await test('w2-2-summary-instructions-strictly-13-rules-and-continuation-guidanc
   assert.match(en, /never repeat rejected approval\/authorization wording/i);
   assert.match(en, /historical \(as of the turn\), never as verified current disk state/i);
   assert.match(en, /relative dates.*\[YYYY-MM-DD\]/i);
-  assert.match(en, /<weave_s1>[\s\S]*<weave_s2>[\s\S]*<weave_s3>/);
+  assert.match(en, /## 1\. Active Constraints and Parameters[\s\S]*## 2\. Verified State and Artifacts[\s\S]*## 3\. Decisions, Open Issues and Next/);
+  assert.ok(!/<\/?weave_s[1-3]>/i.test(en));
 
   const zh = buildCompactionInstruction('zh');
   const zhRules = extractRuleLines(zh, '\n规则：\n');
@@ -842,19 +843,17 @@ await test('w2-7-slot-line-boundary-fallback-fail-closed-and-repair-feedback', a
     assert.equal(v.code, 'SUMMARY_STRUCTURE_INVALID', `${label}: expected SUMMARY_STRUCTURE_INVALID`);
   }
 
-  // 3. enInstruction lists all 6 backticked open/close tags, keeps strictly 13 rules, and warns not to record format rules in <weave_s1>
+  // 3. enInstruction lists 3 plain Markdown `## ` headings, zero <weave_s*> tags, keeps strictly 13 rules
   const enInstr = buildCompactionInstruction('en');
-  assert.ok(enInstr.includes('; never omit closing tags:'));
-  for (const tag of [
-    '`<weave_s1>`',
-    '`</weave_s1>`',
-    '`<weave_s2>`',
-    '`</weave_s2>`',
-    '`<weave_s3>`',
-    '`</weave_s3>`',
+  assert.ok(enInstr.includes('Output ONLY these 3 plain Markdown `## ` sections in exact order'));
+  for (const heading of [
+    '## 1. Active Constraints and Parameters',
+    '## 2. Verified State and Artifacts',
+    '## 3. Decisions, Open Issues and Next',
   ]) {
-    assert.ok(enInstr.includes(tag), `enInstruction missing backticked ${tag}`);
+    assert.ok(enInstr.includes(heading), `enInstruction missing ${heading}`);
   }
+  assert.equal(/<\/?weave_s[1-3]>/i.test(enInstr), false);
   const rulesIdx = enInstr.indexOf('\nRules:\n');
   assert.ok(rulesIdx >= 0);
   const enRules = enInstr
@@ -863,10 +862,10 @@ await test('w2-7-slot-line-boundary-fallback-fail-closed-and-repair-feedback', a
     .map((l) => l.trim())
     .filter((l) => l.startsWith('- '));
   assert.equal(enRules.length, 13, `enInstruction must keep strictly 13 rules (got ${enRules.length})`);
-  assert.ok(enInstr.includes('No-tools and slot-tag format rules apply to summarizing only—do not record them in `<weave_s1>`.'));
-  assert.ok(enInstr.includes('Output only the three `<weave_s1>`..`</weave_s3>` slot blocks'));
+  assert.ok(enInstr.includes('No-tools and heading-format rules apply to summarizing only—do not record them in Section 1.'));
+  assert.ok(enInstr.includes('Output only the 3 top-level `## ` sections'));
 
-  // 4. renderRepairFeedback: SUMMARY_STRUCTURE_INVALID header, strict detectedSlots allowlist, cap 12, and strict maxBytes fallback
+  // 4. renderRepairFeedback: SUMMARY_STRUCTURE_INVALID header, strict detectedMarkers allowlist, cap 12, and strict maxBytes fallback
   const noisyHeadings = [
     'slot <weave_s1>',
     '## 1. SECRET USER TEXT MUST NOT LEAK',
@@ -891,9 +890,9 @@ await test('w2-7-slot-line-boundary-fallback-fail-closed-and-repair-feedback', a
     detectedHeadings: noisyHeadings,
     issues: [],
   });
-  assert.ok(rendered.includes('`<weave_s1>`'));
-  assert.ok(rendered.includes('Close `<weave_s2>` with `</weave_s2>` before opening `<weave_s3>`'));
-  assert.ok(rendered.includes('Do NOT record slot-tag format rules in `<weave_s1>`'));
+  assert.ok(rendered.includes('3 plain Markdown `## ` sections'));
+  assert.ok(rendered.includes('Do NOT record heading-format rules in Section 1'));
+  assert.equal(/<\/?weave_s/i.test(rendered), false);
   assert.equal(rendered.includes('SECRET USER TEXT'), false);
   assert.equal(rendered.includes('weave_s4'), false);
   assert.equal(rendered.includes('extra payload'), false);
@@ -901,19 +900,28 @@ await test('w2-7-slot-line-boundary-fallback-fail-closed-and-repair-feedback', a
   const parsed = JSON.parse(rendered.slice(jsonStart));
   assert.equal(parsed.code, 'SUMMARY_STRUCTURE_INVALID');
   assert.deepEqual(parsed.issues, []);
-  assert.equal(parsed.detectedSlots.length, 12, 'detectedSlots must cap at 12 entries');
-  assert.ok(parsed.detectedSlots.every((s) => /^slot <\/?weave_s[1-3]>$/i.test(s)));
+  assert.equal(parsed.detectedMarkers.length, 12, 'detectedMarkers must cap at 12 entries');
+  assert.ok(parsed.detectedMarkers.every((s) => /^(?:slot-[1-3]-(?:open|close)|section-[1-9]|heading-h2)$/.test(s)));
+  assert.ok(parsed.detectedMarkers.includes('section-1'));
+  assert.ok(parsed.detectedMarkers.includes('slot-3-close'));
 
-  // Non-SUMMARY_STRUCTURE_INVALID codes must never emit detectedSlots
+  // Actual validator output emits bare numbered headings like "1. Constraints" (without "## ").
+  const realVerdict = validateSummaryStructure('## 1. Constraints\nKeep.\n## 2. Progress\nDone.', { language: 'en', format: 'v2' });
+  assert.equal(realVerdict.ok, false);
+  const realRendered = renderRepairFeedback({ code: realVerdict.code, detectedHeadings: realVerdict.detectedHeadings, issues: [] });
+  const realJson = JSON.parse(realRendered.slice(realRendered.lastIndexOf('{')));
+  assert.deepEqual(realJson.detectedMarkers, ['section-1', 'section-2']);
+
+  // Non-SUMMARY_STRUCTURE_INVALID codes must never emit detectedMarkers
   const nonStruct = renderRepairFeedback({
     code: 'CONSTRAINT_LOST',
     detectedHeadings: ['slot <weave_s1>', 'slot </weave_s3>'],
     issues: [],
   });
   const nonStructJson = JSON.parse(nonStruct.slice(nonStruct.lastIndexOf('{')));
-  assert.equal('detectedSlots' in nonStructJson, false);
+  assert.equal('detectedMarkers' in nonStructJson, false);
 
-  // Strict maxBytes: when adding detectedSlots would exceed maxBytes, omit detectedSlots and fall back to { code, issues: [] }
+  // Strict maxBytes: when adding detectedMarkers would exceed maxBytes, omit detectedMarkers and fall back to { code, issues: [] }
   const headerOnlyBytes = Buffer.byteLength(
     rendered.slice(0, jsonStart) + JSON.stringify({ code: 'SUMMARY_STRUCTURE_INVALID', issues: [] }),
     'utf8',
@@ -928,7 +936,7 @@ await test('w2-7-slot-line-boundary-fallback-fail-closed-and-repair-feedback', a
   const tightJson = JSON.parse(renderedTight.slice(renderedTight.lastIndexOf('{')));
   assert.deepEqual(tightJson, { code: 'SUMMARY_STRUCTURE_INVALID', issues: [] });
 
-  // 5. End-to-end summarizeWithChain forwards detectedHeadings into retry repairFeedback (detectedSlots)
+  // 5. End-to-end summarizeWithChain forwards detectedHeadings into retry repairFeedback (detectedMarkers)
   const seenPrompts = [];
   let attemptCount = 0;
   const chainRes = await summarizeWithChain({
@@ -945,7 +953,7 @@ await test('w2-7-slot-line-boundary-fallback-fail-closed-and-repair-feedback', a
           } else {
             yield {
               type: 'text-delta',
-              text: '<weave_s1>\nKeep port=8443.\n</weave_s1>\n<weave_s2>\nChecked ok.\n</weave_s2>\n<weave_s3>\nNext.\n</weave_s3>',
+              text: '## 活跃约束\nKeep port=8443.\n## 已核实状态\nChecked ok.\n## 下一步\nNext.',
             };
           }
           yield { type: 'finish', kind: 'stop', usage: { inputTokens: 80, outputTokens: 40 } };
@@ -966,8 +974,9 @@ await test('w2-7-slot-line-boundary-fallback-fail-closed-and-repair-feedback', a
   });
   assert.equal(attemptCount, 2);
   assert.equal(validateSummaryStructure(chainRes.rawText, { language: 'en', format: 'v2' }).ok, true);
-  assert.ok(seenPrompts[1].includes('detectedSlots'), 'retry prompt must include detectedSlots from verdict.detectedHeadings');
-  assert.ok(seenPrompts[1].includes('slot </weave_s3>'), 'retry prompt must include mismatched closing slot diagnostic');
+  assert.ok(seenPrompts[1].includes('detectedMarkers'), 'retry prompt must include detectedMarkers from verdict.detectedHeadings');
+  assert.ok(seenPrompts[1].includes('slot-3-close'), 'retry prompt must include sanitized closing slot marker');
+  assert.equal(/<\/?weave_s/i.test(seenPrompts[1]), false, 'retry prompt must not emit <weave_s*> tags');
 
   // Also verify error?.detectedHeadings passthrough on thrown SUMMARY_STRUCTURE_INVALID
   const errPrompts = [];
@@ -986,7 +995,7 @@ await test('w2-7-slot-line-boundary-fallback-fail-closed-and-repair-feedback', a
           }
           yield {
             type: 'text-delta',
-            text: '<weave_s1>\nKeep port=8443.\n</weave_s1>\n<weave_s2>\nChecked ok.\n</weave_s2>\n<weave_s3>\nNext.\n</weave_s3>',
+            text: '## 活跃约束\nKeep port=8443.\n## 已核实状态\nChecked ok.\n## 下一步\nNext.',
           };
           yield { type: 'finish', kind: 'stop', usage: { inputTokens: 80, outputTokens: 40 } };
         },
@@ -1006,8 +1015,9 @@ await test('w2-7-slot-line-boundary-fallback-fail-closed-and-repair-feedback', a
   });
   assert.equal(errAttempts, 2);
   assert.equal(validateSummaryStructure(errChainRes.rawText, { language: 'en', format: 'v2' }).ok, true);
-  assert.ok(errPrompts[1].includes('detectedSlots'), 'retry prompt must include detectedSlots from error.detectedHeadings');
-  assert.ok(errPrompts[1].includes('slot </weave_s3>'), 'retry prompt must forward error.detectedHeadings slot tags');
+  assert.ok(errPrompts[1].includes('detectedMarkers'), 'retry prompt must include detectedMarkers from error.detectedHeadings');
+  assert.ok(errPrompts[1].includes('slot-3-close'), 'retry prompt must forward sanitized error.detectedHeadings marker');
+  assert.equal(/<\/?weave_s/i.test(errPrompts[1]), false, 'error retry prompt must not emit <weave_s*> tags');
 });
 
 const failed = results.filter((r) => !r.pass);

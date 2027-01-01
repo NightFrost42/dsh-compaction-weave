@@ -398,21 +398,23 @@ test('approxTokens 对中文与英文给出同一量级', () => {
 
 // ───────────────────────────────────────────────────────── 6. L4 摘要模板
 
-test('英文模板包含三个ASCII槽位标签且不含第4节', () => {
+test('英文模板包含三个Markdown小节标题且不含第4节与weave_s标签', () => {
   const text = buildCompactionInstruction('en');
-  for (let i = 1; i <= 3; i += 1) {
-    assert.ok(text.includes(`<weave_s${i}>`) && text.includes(`</weave_s${i}>`), `缺少第 ${i} 槽位`);
-  }
-  assert.ok(!/^## [1-4]\./m.test(text), '模板不应出现裸标题行');
+  assert.ok(text.includes('## 1. Active Constraints and Parameters'));
+  assert.ok(text.includes('## 2. Verified State and Artifacts'));
+  assert.ok(text.includes('## 3. Decisions, Open Issues and Next'));
+  assert.ok(!/^## 4\./m.test(text), '模板不应出现第 4 节标题行');
+  assert.ok(!/<\/?weave_s[1-3]>/i.test(text), '模板不应包含 <weave_s*> 标签');
   assert.ok(/engine automatically appends Section 4/i.test(text), '应注明由引擎自动追加第 4 节');
 });
 
-test('中文模板同样是三槽位标签', () => {
+test('中文模板同样是三节Markdown标题且不含weave_s标签', () => {
   const text = buildCompactionInstruction('zh');
-  for (let i = 1; i <= 3; i += 1) {
-    assert.ok(text.includes(`<weave_s${i}>`) && text.includes(`</weave_s${i}>`), `缺少第 ${i} 槽位`);
-  }
-  assert.ok(!/^## [1-4]\./m.test(text), '模板不应出现裸标题行');
+  assert.ok(text.includes('## 1. 活跃约束与参数'));
+  assert.ok(text.includes('## 2. 已核实状态与产物'));
+  assert.ok(text.includes('## 3. 关键决策与下一步'));
+  assert.ok(!/^## 4\./m.test(text), '模板不应出现第 4 节标题行');
+  assert.ok(!/<\/?weave_s[1-3]>/i.test(text), '模板不应包含 <weave_s*> 标签');
 });
 
 test('有旧摘要时模板要求合并而不是照抄', () => {
@@ -1782,15 +1784,21 @@ await atest('C04: 模型只回 Done. 时必须判结构不合格，不能提交'
   assert.equal(log.filter((event) => event.type === 'compaction/summary').length, 0, '不得写出摘要事件');
 });
 
-await atest('C04: 四节齐全但缺第 4 节时也要判不合格', async () => {
+await atest('C04: 校验器拒绝缺第 4 节摘要，引擎拒绝缺第 3/4 节的 2 节摘要', async () => {
   const partial = VALID_SUMMARY.replace('## 4. Verbatim User Anchors\nSee <preserved-user-messages> for the verbatim list.', '');
-  const engine = makeLiveEngine({ archiveEnabled: false }, { llm: { stream: scriptedStream(null, partial) } });
+  const directCheck = validateSummaryStructure(partial, { format: 'v2' });
+  assert.equal(directCheck.ok, false, '直接调用校验器时缺第 4 节必须失败');
+  assert.equal(directCheck.code, 'SUMMARY_STRUCTURE_INVALID', `期望 SUMMARY_STRUCTURE_INVALID，实际 ${directCheck.code}`);
+  assert.match(directCheck.message, /Verbatim User Anchors/, '错误信息要点名缺的是哪一节');
+
+  const twoSection = partial.replace(/## 3\. Decisions, Open Issues and Next[\s\S]*$/, '');
+  const engine = makeLiveEngine({ archiveEnabled: false }, { llm: { stream: scriptedStream(null, twoSection) } });
   const { session } = fakeLiveSession(liveEvents());
   const error = await engine
     ._compactSpan(1, 3, { session }, undefined, { manual: true, turn: null }, 0)
     .then(() => null, (e) => e);
   assert.equal(error?.code, 'SUMMARY_STRUCTURE_INVALID', `期望 SUMMARY_STRUCTURE_INVALID，实际 ${error?.code}`);
-  assert.match(error.message, /Verbatim User Anchors/, '错误信息要点名缺的是哪一节');
+  assert.match(error.message, /Decisions, Open Issues and Next|Verbatim User Anchors/, '错误信息要点名缺少的小节');
 });
 
 await atest('C04: 校验器同时接受中英文白名单九节标题并拒绝任意非白名单标题', async () => {

@@ -567,7 +567,7 @@ await test('m3-retry-places-repair-feedback-in-trailing-content-block', () => {
   assert.equal(tail3.content[0].text, tail1.content[0].text, 'Attempt 3 content[0] must be byte-identical to Attempt 1');
   assert.match(tail2.content[1].text, /previous attempt/i);
   assert.match(tail3.content[1].text, /SIZE BUDGET CONSTRAINT/);
-  assert.match(tail3.content[1].text, /Keep all three slot blocks in order\. Omit Section 4/);
+  assert.match(tail3.content[1].text, /Keep only the three top-level ## sections in order\. Omit Section 4/);
 
   // Direct buildCompactionInstruction default compatibility preserved
   const inlineDirect = buildCompactionInstruction('en', {

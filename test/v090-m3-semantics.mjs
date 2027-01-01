@@ -388,8 +388,8 @@ await runCheck('continuation wave and cache selection reserve only the included 
 await runCheck('three prompt slots and render-only report inheritance', () => {
   for (const language of ['en', 'zh']) {
     const prompt = buildCompactionInstruction(language, { previousSummary: 'prior' });
-    assert.doesNotMatch(prompt, /four v2 sections|<weave_s4>/);
-    assert.match(prompt, language === 'en' ? /three slots/ : /三个槽位/);
+    assert.doesNotMatch(prompt, /four v2 sections|<\/?weave_s/i);
+    assert.match(prompt, language === 'en' ? /3 plain Markdown `## ` sections/ : /3 个顶层 `## ` 小节/);
   }
   const session = createSession([buildMessage('assistant', 'Build passed. Tests completed successfully.')]);
   const report = collectWorkReport(session, [0]);

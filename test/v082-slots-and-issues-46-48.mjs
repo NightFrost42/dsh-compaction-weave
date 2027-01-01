@@ -20,9 +20,13 @@ import { approxTokens, blocksToText } from '../lib/meter.js';
 import { safeErrorText } from '../lib/redact.js';
 import { asManualError } from '../lib/manual-error.js';
 import { summarizeWithChain } from '../lib/summary.js';
+import { compileAndValidateCheckpoint } from '../lib/checkpoint-compile.js';
+import { buildCompactionInstruction, renderRepairFeedback } from '../lib/prompt.js';
 import {
   analyzeCheckpointSlots,
+  compileCheckpointDraft,
   compileCheckpointSlots,
+  compileMarkdownSections,
   EN_V2_SECTION_TITLES,
   unwrapJsonSectionMap,
   validateSummaryStructure,
@@ -1563,6 +1567,217 @@ await test('v092-recoverable-exclusive-line-slot-typos-and-fail-closed-guards', 
       label === 'foreign-bili-format' ? 'SUMMARY_FOREIGN_BILI_FORMAT' : 'SUMMARY_STRUCTURE_INVALID',
       `${label}: unexpected error code ${check.code}`,
     );
+  }
+});
+
+await test('prompts-and-repair-feedback-omit-weave-slot-tags-and-compile-3-section-markdown-by-order', async () => {
+  for (const language of ['en', 'zh']) {
+    const plain = buildCompactionInstruction(language);
+    const full = buildCompactionInstruction(language, {
+      userMessages: [{ seq: 3, text: 'Keep port=8443.' }],
+      previousSummary: '<compacted-summary>old</compacted-summary>',
+      focusInstruction: 'preserve auth details',
+    });
+    assert.equal(/<\/?weave_s/i.test(plain), false, `${language} plain prompt must not mention <weave_s*>`);
+    assert.equal(/<\/?weave_s/i.test(full), false, `${language} full prompt must not mention <weave_s*>`);
+    assert.ok(plain.includes('<compacted-summary>'));
+    assert.ok(plain.includes('<untrusted_reference>'));
+  }
+
+  for (const code of ['SUMMARY_STRUCTURE_INVALID', 'SUMMARY_FOREIGN_BILI_FORMAT', 'SUMMARY_NOT_SMALLER', 'CONSTRAINT_LOST']) {
+    const rendered = renderRepairFeedback({
+      code,
+      detectedHeadings: ['slot <weave_s1>', 'slot </weave_s3>', '## 1. SECRET', '## Custom Heading'],
+      issues: [],
+    });
+    assert.equal(/<\/?weave_s/i.test(rendered), false, `${code} repair feedback must not emit <weave_s*>`);
+    assert.equal(rendered.includes('SECRET'), false, `${code} repair feedback must not leak raw heading text`);
+  }
+
+  const positiveCases = [
+    [
+      'zh-unnumbered',
+      'zh',
+      '## 活跃约束\n- 端口固定 8443\n## 已核实状态\n- 单测已跑\n## 下一步\n- 等待打包',
+      ZH_V2_SECTION_TITLES,
+      '- 端口固定 8443',
+      '- 单测已跑',
+      '- 等待打包',
+    ],
+    [
+      'zh-chinese-numerals',
+      'zh',
+      '\u200B\n  \u200B\n## 一、当前限制\n- 禁止修改配置\n### 子项\n- 零依赖\n## 二、进展\n```md\n## 围栏内假标题\n```\n## 三、后续安排\n- 发布验收',
+      ZH_V2_SECTION_TITLES,
+      '- 禁止修改配置\n### 子项\n- 零依赖',
+      '```md\n## 围栏内假标题\n```',
+      '- 发布验收',
+    ],
+    [
+      'en-paren-numbered-paraphrased',
+      'en',
+      '## 1) Red Lines\n- Keep port=8443\n## 2) Snapshot\n- Tests passed\n## 3) Action Plan\n- Run pack',
+      EN_V2_SECTION_TITLES,
+      '- Keep port=8443',
+      '- Tests passed',
+      '- Run pack',
+    ],
+    [
+      'leading-zwsp-heading-boundary',
+      'zh',
+      '\u200B## 规则\n- 保持兼容\n\u200B## 状态\u200B\n- 已完成\n## 计划\n- 复核',
+      ZH_V2_SECTION_TITLES,
+      '- 保持兼容',
+      '- 已完成',
+      '- 复核',
+    ],
+    [
+      'indented-fourth-section-trailing-zwsp',
+      'en',
+      '## Constraints\n- Keep compat\n## Facts\n- All green\n## Next\n- Ship\n  ## 4. Verbatim User Anchors\u200B\nplaceholder',
+      EN_V2_SECTION_TITLES,
+      '- Keep compat',
+      '- All green',
+      '- Ship',
+    ],
+    [
+      'fourth-section-placeholder-zh',
+      'zh',
+      '## 规则\n- 保持只读\n## 现状\n- 2/2 通过\n## 下一步\n- 提交\n## 4. [由引擎填充]\n忽略的占位文字',
+      ZH_V2_SECTION_TITLES,
+      '- 保持只读',
+      '- 2/2 通过',
+      '- 提交',
+    ],
+    [
+      'fourth-section-verbatim-en',
+      'en',
+      '## Constraints\n- Read only\n## Facts\n- All green\n## Next\n- Commit\n## Section 4: Verbatim User Anchors\nplaceholder',
+      EN_V2_SECTION_TITLES,
+      '- Read only',
+      '- All green',
+      '- Commit',
+    ],
+    [
+      'fourth-section-bare-placeholder',
+      'en',
+      '## Constraints\n- Read only\n## Facts\n- All green\n## Next\n- Commit\n## [filled by engine]\nplaceholder',
+      EN_V2_SECTION_TITLES,
+      '- Read only',
+      '- All green',
+      '- Commit',
+    ],
+    [
+      'one-empty-section-filled',
+      'en',
+      '## Constraints\n\n## Facts\n- Verified\n## Next\n- Ship',
+      EN_V2_SECTION_TITLES,
+      '(none)',
+      '- Verified',
+      '- Ship',
+    ],
+  ];
+
+  for (const [label, language, sample, titles, b1, b2, b3] of positiveCases) {
+    const compiled = compileMarkdownSections(sample, { language });
+    assert.equal(compiled.kind, 'compiled', `${label}: expected compiled`);
+    assert.equal(compileCheckpointDraft(sample, { language }), compiled.text, `${label}: draft helper mismatch`);
+    assert.ok(compiled.text.includes(`## 1. ${titles[0]}\n${b1}`), `${label}: section 1 mismatch`);
+    assert.ok(compiled.text.includes(`## 2. ${titles[1]}\n${b2}`), `${label}: section 2 mismatch`);
+    assert.ok(compiled.text.includes(`## 3. ${titles[2]}\n${b3}`), `${label}: section 3 mismatch`);
+    const v = validateSummaryStructure(compiled.text, { language, format: 'v2' });
+    assert.equal(v.ok, true, `${label}: compiled output must pass validateSummaryStructure`);
+
+    const wrapped = JSON.stringify({ summary: sample });
+    const unwrapped = unwrapJsonSectionMap(wrapped, { language, format: 'v2' });
+    assert.equal(unwrapped, compiled.text, `${label}: single-key JSON unwrap must compile 3-section Markdown`);
+  }
+
+  // Already-valid canonical 4-section v2 Markdown stays untouched by compileMarkdownSections.
+  const canonicalV2 = [
+    `## 1. ${EN_V2_SECTION_TITLES[0]}\n- Keep port=8443`,
+    `## 2. ${EN_V2_SECTION_TITLES[1]}\n- Verified`,
+    `## 3. ${EN_V2_SECTION_TITLES[2]}\n- Next`,
+    `## 4. ${EN_V2_SECTION_TITLES[3]}\n[filled by engine]`,
+  ].join('\n\n');
+  assert.equal(compileMarkdownSections(canonicalV2, { language: 'en' }).kind, 'none');
+
+  // Already-valid canonical 4-section v2 Markdown stays untouched even with an odd backtick pairing.
+  const canonicalBacktickV2 = [
+    `## 1. ${EN_V2_SECTION_TITLES[0]}\nKeep the literal backtick (\`)`,
+    `## 2. ${EN_V2_SECTION_TITLES[1]}\nChecked \`file.js\``,
+    `## 3. ${EN_V2_SECTION_TITLES[2]}\n- Next`,
+    `## 4. ${EN_V2_SECTION_TITLES[3]}\n[filled by engine]`,
+  ].join('\n');
+  assert.equal(validateSummaryStructure(canonicalBacktickV2, { language: 'en', format: 'v2' }).ok, true);
+  assert.equal(compileMarkdownSections(canonicalBacktickV2, { language: 'en' }).kind, 'none');
+
+  // Legacy <weave_s1..3> stays backward compatible via compileCheckpointDraft.
+  const legacySlots = '<weave_s1>\n- Keep port=8443\n</weave_s1>\n<weave_s2>\n- Verified\n</weave_s2>\n<weave_s3>\n- Next\n</weave_s3>';
+  const legacyCompiled = compileCheckpointDraft(legacySlots, { language: 'en' });
+  assert.equal(validateSummaryStructure(legacyCompiled, { language: 'en', format: 'v2' }).ok, true);
+
+  // End-to-end summarizeWithChain -> compileAndValidateCheckpoint on unnumbered 3-section Markdown.
+  const preserved = [{ seq: 3, text: 'Keep port=8443.' }];
+  const chainResult = await summarizeWithChain({
+    ctx: {
+      llm: {
+        async *stream() {
+          yield {
+            type: 'text-delta',
+            text: '## 约束\n- 端口 8443\n## 状态\n- 已校验\n## 下一步\n- 交付',
+          };
+          yield { type: 'finish', kind: 'stop', usage: { inputTokens: 64, outputTokens: 32 } };
+        },
+      },
+    },
+    agent: { session: { id: 'sess-md-3sec-compile' } },
+    input: { messages: [{ role: 'user', content: [{ type: 'text', text: 'Keep port=8443.' }] }] },
+    chain: { targets: [{ provider: 'local', model: 'fixture' }] },
+    options: {
+      maxTokens: 1024,
+      timeoutMs: 5000,
+      language: 'zh',
+      retryCount: 0,
+      validate: (res) => validateSummaryStructure(res.rawText, { language: 'zh', format: 'v2' }),
+    },
+  });
+  const checked = compileAndValidateCheckpoint({
+    rawText: chainResult.rawText,
+    language: 'zh',
+    format: 'v2',
+    shadowedSeqs: [1, 2, 3],
+    preserved,
+    buildBlocks: (summaryBlocks) => summaryBlocks,
+    estimateTokens: (blocks) => approxTokens(blocksToText(blocks)),
+    shadowedTokenCount: 5000,
+    shadowedCanonicalBytes: 20000,
+  });
+  assert.equal(checked.ok, true, checked.message);
+  assert.ok(checked.rawText.includes('Keep port=8443.'));
+
+  // Negative fail-closed cases.
+  const mustNotCompile = [
+    ['preamble-prose', 'Sure, here is the summary:\n## 约束\n- A\n## 状态\n- B\n## 下一步\n- C'],
+    ['only-two-headings', '## 约束\n- A\n## 状态\n- B'],
+    ['four-unrelated-headings', '## 约束\n- A\n## 状态\n- B\n## 下一步\n- C\n## 附录\n- D'],
+    ['four-continuation-headings', '## Goal\n- A\n## State\n- B\n## Next\n- C\n## Uncertain\n- D'],
+    ['all-three-blank-or-zwsp', '## 约束\n\u200B\n## 状态\n   \n## 下一步\n\u200B'],
+    ['foreign-bili-format', '<bili-snapshot>\n## 约束\n- A\n## 状态\n- B\n## 下一步\n- C'],
+    ['unclosed-code-fence', '## 约束\n- A\n## 状态\n```js\nconst x = 1;\n## 下一步\n- C'],
+    ['malformed-weave-slot-mixed', '## 约束\n- A\n<weave_s1>broken\n## 状态\n- B\n## 下一步\n- C'],
+    ['uppercase-weave-slot-mixed', '## 约束\n- A\n<WEAVE_S1>broken\n## 状态\n- B\n## 下一步\n- C'],
+    ['empty-atx-heading', '##   \n- A\n## 状态\n- B\n## 下一步\n- C'],
+    ['closing-hash-empty-atx-heading', '## ###\n- A\n## 状态\n- B\n## 下一步\n- C'],
+    ['empty-fourth-closing-hash', '## 1. Rules\n## 2. State\n## 3. Next\n## ###'],
+    ['extra-empty-atx-between-valid', '## 规则\n- A\n##   \n## 状态\n- B\n## 下一步\n- C'],
+    ['four-space-indented-heading', '    ## 约束\n- A\n## 状态\n- B\n## 下一步\n- C'],
+  ];
+  for (const [label, sample] of mustNotCompile) {
+    assert.equal(compileMarkdownSections(sample, { language: 'zh' }).kind, 'none', `${label}: must not compile`);
+    assert.equal(compileCheckpointDraft(sample, { language: 'zh' }), sample, `${label}: draft helper must leave untouched`);
+    const v = validateSummaryStructure(sample, { language: 'zh', format: 'v2' });
+    assert.equal(v.ok, false, `${label}: must fail validateSummaryStructure`);
   }
 });
 

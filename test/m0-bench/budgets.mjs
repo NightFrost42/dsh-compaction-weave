@@ -43,11 +43,11 @@ export async function runRoute(input, root) {
 }
 
 const payload = 'evidence '.repeat(1500);
-// 该输入的完整请求另有 795 token 固定开销。执行时以生产测量复核，漂移直接报错。
+// 该输入的完整请求另有 789 token 固定开销。执行时以生产测量复核，漂移直接报错。
 const tokenEvents = [buildMessage('assistant', payload), buildMessage('assistant', payload)];
 export const waveCases = [
   ...[159999, 160000, 160001].map(tokens => ({
-    id: 'S6.75.tokens' + tokens, events: tokenEvents, tokens, price: tokens - 795,
+    id: 'S6.75.tokens' + tokens, events: tokenEvents, tokens, price: tokens - 789,
   })),
   ...[47, 48, 49].map(count => ({
     id: 'S6.75.messages' + count, events: Array.from({ length: count }, (_, i) =>

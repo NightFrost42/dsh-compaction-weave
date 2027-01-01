@@ -252,22 +252,26 @@ await test('sanitizeFocusInstruction, buildCompactionInstruction, and buildSumma
   assert.equal(sanitizeFocusInstruction('  keep\r\n\tSQL\x00   migrations\x1fexact  '), 'keep SQL migrationsexact');
   assert.equal(sanitizeFocusInstruction('x'.repeat(600)).length, 500);
 
-  // Preserve v0.8.2 ASCII slot prompt instructions and byte-for-byte invariance when focus is omitted.
+  // Preserve 3-section plain Markdown prompt instructions (no <weave_s*> tags) and byte-for-byte invariance when focus is omitted.
   const baseEn = buildCompactionInstruction('en');
-  assert.ok(baseEn.includes('<weave_s1>') && baseEn.includes('</weave_s1>'));
-  assert.ok(baseEn.includes('<weave_s2>') && baseEn.includes('</weave_s2>'));
-  assert.ok(baseEn.includes('<weave_s3>') && baseEn.includes('</weave_s3>'));
+  assert.ok(baseEn.includes('## 1. Active Constraints and Parameters'));
+  assert.ok(baseEn.includes('## 2. Verified State and Artifacts'));
+  assert.ok(baseEn.includes('## 3. Decisions, Open Issues and Next'));
+  assert.ok(!/<\/?weave_s[1-3]>/i.test(baseEn));
   assert.ok(baseEn.includes('engine inserts recent verbatim anchors'));
-  assert.equal((baseEn.match(/^## [1-9]\./gm) || []).length, 0);
+  assert.equal((baseEn.match(/^## [1-9]\./gm) || []).length, 3);
   assert.equal(buildCompactionInstruction('en', {}), baseEn);
   assert.equal(buildCompactionInstruction('en', { focusInstruction: '' }), baseEn);
   assert.equal(buildCompactionInstruction('en', { focusInstruction: null }), baseEn);
   assert.equal(buildCompactionInstruction('en', { focusInstruction: ' \n\t\x00 ' }), baseEn);
 
   const baseZh = buildCompactionInstruction('zh');
-  assert.ok(baseZh.includes('<weave_s1>') && baseZh.includes('</weave_s1>'));
+  assert.ok(baseZh.includes('## 1. 活跃约束与参数'));
+  assert.ok(baseZh.includes('## 2. 已核实状态与产物'));
+  assert.ok(baseZh.includes('## 3. 关键决策与下一步'));
+  assert.ok(!/<\/?weave_s[1-3]>/i.test(baseZh));
   assert.ok(baseZh.includes('引擎会确定性追加近期关键原话'));
-  assert.equal((baseZh.match(/^## [1-9]\./gm) || []).length, 0);
+  assert.equal((baseZh.match(/^## [1-9]\./gm) || []).length, 3);
   assert.equal(buildCompactionInstruction('zh', { focusInstruction: '   ' }), baseZh);
 
   const basePrev = buildCompactionInstruction('en', { previousSummary: 'PRIOR' });

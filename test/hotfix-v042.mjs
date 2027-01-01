@@ -206,18 +206,20 @@ function makeEngine({ root, extraConfig = {}, streamHandler, resolveModelInfo } 
 
 await test('pr3-followup-prompt-en-and-zh-instructions-preserve-9-headings', () => {
   const en = buildCompactionInstruction('en');
-  assert.ok(en.includes('<weave_s1>') && en.includes('</weave_s1>'));
-  assert.ok(en.includes('<weave_s2>') && en.includes('</weave_s2>'));
-  assert.ok(en.includes('<weave_s3>') && en.includes('</weave_s3>'));
+  assert.ok(en.includes('## 1. Active Constraints and Parameters'));
+  assert.ok(en.includes('## 2. Verified State and Artifacts'));
+  assert.ok(en.includes('## 3. Decisions, Open Issues and Next'));
+  assert.ok(!/<\/?weave_s[1-3]>/i.test(en));
   assert.ok(en.includes('engine inserts recent verbatim anchors'));
-  assert.equal((en.match(/^## [1-9]\./gm) || []).length, 0);
+  assert.equal((en.match(/^## [1-9]\./gm) || []).length, 3);
 
   const zh = buildCompactionInstruction('zh');
-  assert.ok(zh.includes('<weave_s1>') && zh.includes('</weave_s1>'));
-  assert.ok(zh.includes('<weave_s2>') && zh.includes('</weave_s2>'));
-  assert.ok(zh.includes('<weave_s3>') && zh.includes('</weave_s3>'));
+  assert.ok(zh.includes('## 1. 活跃约束与参数'));
+  assert.ok(zh.includes('## 2. 已核实状态与产物'));
+  assert.ok(zh.includes('## 3. 关键决策与下一步'));
+  assert.ok(!/<\/?weave_s[1-3]>/i.test(zh));
   assert.ok(zh.includes('引擎会确定性追加近期关键原话'));
-  assert.equal((zh.match(/^## [1-9]\./gm) || []).length, 0);
+  assert.equal((zh.match(/^## [1-9]\./gm) || []).length, 3);
 });
 
 await test('pr3-followup-placeholder-titles-and-cjk-preservation-without-clobbering', () => {

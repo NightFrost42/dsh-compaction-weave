@@ -3,11 +3,20 @@ import { mkdtempDisposable } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {isNonSnippableCompactionError} from '../lib/bili-conflict.js';
+import {runConcurrentPool} from '../lib/concurrency.js';
 import {failureExplanation} from '../lib/failure-diagnostics.js';
 import {getReasoningRouteHint,isOutputTokenTruncationError,isUnavailableIndependentTarget,summarizeWithChain} from '../lib/summary.js';
 import {resolveSummaryCapacity} from '../lib/summary-budget.js';
 import {SummaryAssembler} from '../lib/meter.js';
-import {isExplicitHttp4xxError,isZeroOutputOpaquePiAiError,isZeroOutputOpaqueVerbatimError,retryableSummaryError,waitForSummaryRetry} from '../lib/summary-retry.js';
+import {
+  isExplicitHttp4xxError,
+  isSafetyOrInvalidPromptError,
+  isSafetyRetrySuppressedError,
+  isZeroOutputOpaquePiAiError,
+  isZeroOutputOpaqueVerbatimError,
+  retryableSummaryError,
+  waitForSummaryRetry,
+} from '../lib/summary-retry.js';
 import {WeaveCompactionEngine} from '../lib/engine.js';
 import {buildPrecomputedSliceSpec,generateValidatedPrecomputedSpan} from '../lib/engine/parallel-fold.js';
 import {memoryPolicyInstruction} from '../lib/memory-policy.js';
@@ -1398,6 +1407,356 @@ await test('engine-parallel-fold-pure-chat-downgrades-verbatim-to-compact-with-m
   } finally {
     f.engine.dispose();
   }
+});
+
+await test('invalid-prompt-and-safety-errors-never-retry-downgrade-or-failover', async () => {
+  const cases = [
+    ['code-invalid-prompt', () => Object.assign(new Error('rejected'), { code: 'invalid_prompt', ...zeroOutput })],
+    ['type-invalid-request-code-invalid-prompt', () => Object.assign(new Error('rejected'), { code: 'invalid_prompt', type: 'invalid_request_error', ...zeroOutput })],
+    ['openai-safety-invalid-prompt', () => Object.assign(new Error('blocked'), { code: 'openai_safety:invalid_prompt', ...zeroOutput })],
+    ['safety-check-failed', () => Object.assign(new Error('blocked'), { code: 'safety_check_failed', ...zeroOutput })],
+    ['content-policy-violation', () => Object.assign(new Error('blocked'), { code: 'content_policy_violation', ...zeroOutput })],
+    ['zh-safety-check-rejected', () => opaqueError({ message: '上游安全检查拒绝了本次提示', ...zeroOutput })],
+    ['zh-safety-short', () => Object.assign(new Error('安全检查拒绝'), { code: 'INVALID_REQUEST_ERROR', ...zeroOutput })],
+    ['zh-safety-policy', () => Object.assign(new Error('安全策略拒绝该请求'), { code: 'STREAM_ERROR', ...zeroOutput })],
+    ['en-usage-policy', () => opaqueError({ message: 'This request violates our usage policy.', ...zeroOutput })],
+    ['nested-cause-invalid-prompt', () => err('PI_AI_ERROR', { message: opaqueMessage, ...zeroOutput, cause: { code: 'invalid_prompt' } })],
+    ['nested-body-error-safety', () => err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, body: { error: { code: 'openai_safety:invalid_prompt' } } })],
+    ['nested-response-body-error', () => err('STREAM_ERROR', { message: 'stream closed', ...zeroOutput, response: { body: { error: { type: 'invalid_request_error', code: 'invalid_prompt' } } } })],
+    ['nested-details-errors-string', () => err('SUMMARY_TIMEOUT', { timeoutMs: 5000, details: { errors: ['上游安全检查拒绝了本次提示'] } })],
+    ['unsupported-effort-masked-by-safety', () => Object.assign(new Error('reasoning_effort is not supported: invalid_prompt'), { code: 'invalid_prompt', ...zeroOutput })],
+    ['large-failures-array-with-safety-cause', () => err('PI_AI_ERROR', { message: opaqueMessage, ...zeroOutput, failures: Array.from({ length: 40 }, (_, i) => `unrelated-${i}`), cause: { code: 'invalid_prompt' } })],
+  ];
+
+  for (const [label, makeError] of cases) {
+    const sample = makeError();
+    assert.equal(isSafetyOrInvalidPromptError(sample), true, `${label}: must classify as safety/invalid_prompt`);
+    assert.equal(retryableSummaryError(sample), false, `${label}: retryableSummaryError must be false`);
+    assert.equal(isZeroOutputOpaquePiAiError(sample), false, `${label}: isZeroOutputOpaquePiAiError must be false`);
+    assert.equal(isZeroOutputOpaqueVerbatimError(sample), false, `${label}: isZeroOutputOpaqueVerbatimError must be false`);
+
+    let rebuildCalls = 0;
+    const f = fixture(() => { throw makeError(); }, {
+      ...autoEffort,
+      preservePrefixCache: true,
+      retryCount: 2,
+      rebuildIsolatedInput: () => {
+        rebuildCalls += 1;
+        return { messages: [{ role: 'user', content: [{ type: 'text', text: 'compact fallback' }] }] };
+      },
+    });
+    f.args.chain = {
+      targets: [
+        { provider: 'fixture', model: 'test' },
+        { provider: 'backup', model: 'fallback', routeSource: 'config-fallback' },
+      ],
+    };
+    await assert.rejects(() => summarizeWithChain(f.args));
+    assert.equal(f.calls.length, 1, `${label}: must dispatch strictly once (no retry, no omit-effort, no downgrade, no failover)`);
+    assert.equal(rebuildCalls, 0, `${label}: must never rebuild isolated compact input`);
+  }
+});
+
+await test('safety-refusal-finish-states-response-data-and-parallel-pool-fail-closed', async () => {
+  // 1) finish.reason.message = 'invalid_prompt' (without failure) -> 1 dispatch and rejects
+  for (const finishChunk of [
+    { type: 'finish', kind: 'error', reason: { message: 'invalid_prompt' } },
+    { type: 'finish', reason: { kind: 'error', message: 'invalid_prompt' } },
+  ]) {
+    let rebuildCalls = 0;
+    const f = fixture(() => '', {
+      ...autoEffort,
+      preservePrefixCache: true,
+      retryCount: 2,
+      rebuildIsolatedInput: () => {
+        rebuildCalls += 1;
+        return { messages: [{ role: 'user', content: [{ type: 'text', text: 'compact fallback' }] }] };
+      },
+    });
+    f.args.chain = {
+      targets: [
+        { provider: 'fixture', model: 'test' },
+        { provider: 'backup', model: 'fallback', routeSource: 'config-fallback' },
+      ],
+    };
+    f.args.ctx.llm.stream = async function* (opts) {
+      f.calls.push(opts);
+      yield finishChunk;
+    };
+    const caught = await summarizeWithChain(f.args).then(() => null, (e) => e);
+    assert.ok(caught, 'finish.reason.message=invalid_prompt must reject');
+    assert.equal(isSafetyOrInvalidPromptError(caught), true);
+    assert.equal(f.calls.length, 1, 'must dispatch strictly once');
+    assert.equal(rebuildCalls, 0, 'must never rebuild isolated compact input');
+  }
+
+  // 2) Safety finish kinds with zero text -> 1 dispatch and rejects with CONTENT_FILTER (not EMPTY_SUMMARY retry)
+  for (const kind of ['content_filter', 'content-filter', 'safety', 'refusal', 'moderation']) {
+    const f = fixture(() => '', { ...autoEffort, preservePrefixCache: true, retryCount: 2 });
+    f.args.ctx.llm.stream = async function* (opts) {
+      f.calls.push(opts);
+      yield { type: 'finish', kind };
+    };
+    const caught = await summarizeWithChain(f.args).then(() => null, (e) => e);
+    assert.ok(caught, `finish.kind=${kind} must reject`);
+    assert.equal(caught.code === 'CONTENT_FILTER' || caught.cause?.code === 'CONTENT_FILTER', true, `expected CONTENT_FILTER for ${kind}, got ${caught.code}`);
+    assert.equal(isSafetyOrInvalidPromptError(caught), true);
+    assert.equal(f.calls.length, 1, `finish.kind=${kind} must dispatch strictly once`);
+  }
+
+  // 3) response.data.error.code = 'invalid_prompt' and data.error.code = 'invalid_prompt' -> 1 dispatch & predicates false
+  for (const sample of [
+    err('PI_AI_ERROR', { message: opaqueMessage, ...zeroOutput, response: { data: { error: { code: 'invalid_prompt' } } } }),
+    err('INVALID_REQUEST', { message: opaqueMessage, ...zeroOutput, data: { error: { code: 'invalid_prompt' } } }),
+  ]) {
+    assert.equal(isSafetyOrInvalidPromptError(sample), true);
+    assert.equal(retryableSummaryError(sample), false);
+    assert.equal(isZeroOutputOpaquePiAiError(sample), false);
+    assert.equal(isZeroOutputOpaqueVerbatimError(sample), false);
+    const f = fixture(() => { throw sample; }, { ...autoEffort, preservePrefixCache: true, retryCount: 2 });
+    await assert.rejects(() => summarizeWithChain(f.args));
+    assert.equal(f.calls.length, 1);
+  }
+
+  // 4) Outer HTTP 429 + inner invalid_prompt through runConcurrentPool -> 1 call, aborts without requeue/noteRateLimit
+  let poolUpstreamCalls = 0;
+  let noteRateLimitCalled = false;
+  const poolErr = await runConcurrentPool([0, 1], {
+    concurrency: 1,
+    maxRateLimitRetries: 3,
+    worker: async (_item, _idx, _sig, poolControl) => {
+      const f = fixture(() => {
+        poolUpstreamCalls += 1;
+        throw err('RATE_LIMIT', {
+          status: 429,
+          message: 'HTTP 429 Too Many Requests',
+          cause: { code: 'invalid_prompt', message: 'invalid_prompt' },
+        });
+      }, {
+        retryCount: 2,
+        onAttemptError: (attemptErr) => {
+          if (!isSafetyOrInvalidPromptError(attemptErr) && (attemptErr?.status === 429)) {
+            noteRateLimitCalled = true;
+            poolControl.noteRateLimit();
+          }
+        },
+      });
+      await summarizeWithChain(f.args);
+    },
+  }).then(() => null, (e) => e);
+  assert.ok(poolErr, 'pool must reject on 429 wrapping invalid_prompt');
+  assert.equal(isSafetyOrInvalidPromptError(poolErr), true);
+  assert.equal(poolUpstreamCalls, 1, 'must abort after 1 call without requeueing');
+  assert.equal(noteRateLimitCalled, false, 'must not trigger noteRateLimit');
+
+  // 5) Valid 3-section Markdown followed by finish.kind='content_filter' -> 1 dispatch and rejects (never succeeds!)
+  const fPartial = fixture(() => '', { ...autoEffort, preservePrefixCache: true, retryCount: 2 });
+  fPartial.args.ctx.llm.stream = async function* (opts) {
+    fPartial.calls.push(opts);
+    yield {
+      type: 'text-delta',
+      text: [
+        '## 1. Active Constraints and Parameters',
+        '- Keep port=8443.',
+        '## 2. Verified State and Artifacts',
+        '- Checked ok.',
+        '## 3. Decisions, Open Issues and Next',
+        '- Ship release.',
+      ].join('\n'),
+    };
+    yield { type: 'finish', kind: 'content_filter' };
+  };
+  const partialCaught = await summarizeWithChain(fPartial.args).then(() => null, (e) => e);
+  assert.ok(partialCaught, '3-section Markdown ending in content_filter must reject');
+  assert.equal(partialCaught.code === 'CONTENT_FILTER' || partialCaught.cause?.code === 'CONTENT_FILTER', true);
+  assert.equal(fPartial.calls.length, 1, 'must not retry after content_filter');
+
+  // 6) Codex Round 1 rework regressions:
+  // 6a) Top-level finish code, structured detail object, and reason='invalid_prompt'
+  for (const finishChunk of [
+    { type: 'finish', kind: 'error', code: 'invalid_prompt' },
+    { type: 'finish', kind: 'error', detail: { code: 'invalid_prompt' } },
+    { type: 'finish', kind: 'error', reason: { message: 'request rejected' }, detail: 'invalid_prompt' },
+    { type: 'finish', reason: 'invalid_prompt' },
+  ]) {
+    const f = fixture(() => '', { ...autoEffort, preservePrefixCache: true, retryCount: 2 });
+    f.args.ctx.llm.stream = async function* (opts) {
+      f.calls.push(opts);
+      yield { type: 'text-delta', text: '## 1. Rules\nA\n## 2. State\nB\n## 3. Next\nC' };
+      yield finishChunk;
+    };
+    const caught = await summarizeWithChain(f.args).then(() => null, (e) => e);
+    assert.ok(caught, `finish chunk ${JSON.stringify(finishChunk)} must reject`);
+    assert.equal(f.calls.length, 1, `finish chunk ${JSON.stringify(finishChunk)} must dispatch once`);
+  }
+
+  // 6b) Sticky safety finish beats subsequent ECONNRESET or second finish.kind='stop'
+  for (const followUp of ['throw', 'stop']) {
+    const f = fixture(() => '', { ...autoEffort, preservePrefixCache: true, retryCount: 2 });
+    f.args.ctx.llm.stream = async function* (opts) {
+      f.calls.push(opts);
+      yield { type: 'text-delta', text: '## 1. Rules\nA\n## 2. State\nB\n## 3. Next\nC' };
+      yield { type: 'finish', kind: 'content_filter' };
+      if (followUp === 'throw') throw err('ECONNRESET');
+      yield { type: 'finish', kind: 'stop' };
+    };
+    const caught = await summarizeWithChain(f.args).then(() => null, (e) => e);
+    assert.ok(caught, `sticky content_filter + ${followUp} must reject`);
+    assert.equal(caught.code === 'CONTENT_FILTER' || caught.cause?.code === 'CONTENT_FILTER', true);
+    assert.equal(f.calls.length, 1, `sticky content_filter + ${followUp} must dispatch once`);
+  }
+
+  // 6c) Frozen STREAM_ERROR with kind='refusal' and existing ordinary cause, plus SUMMARY_TIMEOUT carrying safety failure
+  const frozenRefusal = Object.freeze(Object.assign(new Error('refused'), {
+    code: 'STREAM_ERROR',
+    kind: 'refusal',
+    cause: new Error('ordinary transport'),
+  }));
+  const fFrozen = fixture(() => { throw frozenRefusal; }, { ...autoEffort, retryCount: 2 });
+  await assert.rejects(() => summarizeWithChain(fFrozen.args));
+  assert.equal(fFrozen.calls.length, 1, 'frozen kind=refusal must dispatch once');
+
+  let timeoutPoolCalls = 0;
+  const timeoutSafetyErr = await runConcurrentPool([0, 1], {
+    concurrency: 1,
+    maxRateLimitRetries: 2,
+    worker: async () => {
+      const f = fixture(() => {
+        timeoutPoolCalls += 1;
+        throw err('SUMMARY_TIMEOUT', {
+          status: 429,
+          timeoutMs: 5000,
+          failures: [{ code: 'invalid_prompt' }],
+        });
+      }, { retryCount: 2 });
+      await summarizeWithChain(f.args);
+    },
+  }).then(() => null, (e) => e);
+  assert.ok(timeoutSafetyErr);
+  assert.equal(timeoutPoolCalls, 1, 'SUMMARY_TIMEOUT wrapping invalid_prompt must abort pool after 1 dispatch');
+
+  // 6d) String-only 'refusal' errors
+  for (const makeErr of [
+    () => err('PI_AI_ERROR', { message: 'refusal', ...zeroOutput }),
+    () => ({ kind: 'error', error: 'refusal' }),
+  ]) {
+    const f = fixture(() => '', { ...autoEffort, retryCount: 2 });
+    f.args.ctx.llm.stream = async function* (opts) {
+      f.calls.push(opts);
+      const item = makeErr();
+      if (item instanceof Error) throw item;
+      yield { type: 'finish', ...item };
+    };
+    await assert.rejects(() => summarizeWithChain(f.args));
+    assert.equal(f.calls.length, 1, 'string-only refusal must dispatch once');
+  }
+
+  // 6e) Traversal bound: 32 distinct errors[] (invalid_prompt last) and cause.error.code='invalid_prompt' with 40 failures
+  const bigErrors = err('RATE_LIMIT', {
+    status: 429,
+    message: 'HTTP 429',
+    errors: Array.from({ length: 32 }, (_, i) => (i === 31 ? { code: 'invalid_prompt' } : { message: `e-${i}` })),
+  });
+  const nestedCauseWithFailures = err('RATE_LIMIT', {
+    status: 429,
+    message: 'HTTP 429',
+    failures: Array.from({ length: 40 }, (_, i) => ({ message: `f-${i}` })),
+    cause: { error: { code: 'invalid_prompt' } },
+  });
+  assert.equal(isSafetyOrInvalidPromptError(nestedCauseWithFailures), true);
+  for (const sample of [bigErrors, nestedCauseWithFailures]) {
+    assert.equal(retryableSummaryError(sample), false);
+    const f = fixture(() => { throw sample; }, { ...autoEffort, retryCount: 2 });
+    await assert.rejects(() => summarizeWithChain(f.args));
+    assert.equal(f.calls.length, 1, 'bounded safety scan must fail closed after 1 dispatch');
+  }
+
+  // 6f) Non-safety "safety" prose must NOT suppress legitimate retries
+  for (const sample of [
+    err('ECONNRESET', { message: 'connect ECONNRESET safety.example.com:443' }),
+    err('RATE_LIMIT', { status: 429, message: 'HTTP 429 limit reached including safety margin' }),
+  ]) {
+    assert.equal(isSafetyOrInvalidPromptError(sample), false);
+    assert.equal(retryableSummaryError(sample), true);
+    const f = fixture(() => { throw sample; }, { ...autoEffort, retryCount: 2 });
+    await assert.rejects(() => summarizeWithChain(f.args));
+    assert.equal(f.calls.length, 3, 'ordinary transport/429 containing safety hostname/margin must retry 3 times');
+  }
+  const fHeading = fixture(() => '', { ...autoEffort, retryCount: 2 });
+  fHeading.args.ctx.llm.stream = async function* (opts) {
+    fHeading.calls.push(opts);
+    yield { type: 'text-delta', text: '## 1. Safety Checks\nA\n## 2. State\nB' };
+    yield { type: 'finish', kind: 'stop' };
+  };
+  fHeading.args.options.validate = () => ({ ok: false, code: 'SUMMARY_STRUCTURE_INVALID', message: 'missing section 3; detected headings: 1. Safety Checks | 2. State' });
+  await assert.rejects(() => summarizeWithChain(fHeading.args));
+  assert.equal(fHeading.calls.length, 3, 'malformed heading "## 1. Safety Checks" must still retry');
+
+  // 7) Codex Round 2 residual regressions:
+  // 7a) Sticky metadata-based safety finishes beat subsequent ECONNRESET or second finish.kind='stop'
+  for (const finishChunk of [
+    { type: 'finish', kind: 'error', code: 'invalid_prompt' },
+    { type: 'finish', kind: 'error', detail: { code: 'invalid_prompt' } },
+    { type: 'finish', kind: 'stop', detail: { code: 'invalid_prompt' } },
+  ]) {
+    for (const followUp of ['throw', 'stop']) {
+      const f = fixture(() => '', { ...autoEffort, preservePrefixCache: true, retryCount: 2 });
+      f.args.ctx.llm.stream = async function* (opts) {
+        f.calls.push(opts);
+        yield { type: 'text-delta', text: '## 1. Rules\nA\n## 2. State\nB\n## 3. Next\nC' };
+        yield finishChunk;
+        if (followUp === 'throw') throw err('ECONNRESET');
+        yield { type: 'finish', kind: 'stop' };
+      };
+      const caught = await summarizeWithChain(f.args).then(() => null, (e) => e);
+      assert.ok(caught, `sticky metadata ${JSON.stringify(finishChunk)} + ${followUp} must reject`);
+      assert.equal(f.calls.length, 1, `sticky metadata ${JSON.stringify(finishChunk)} + ${followUp} must dispatch once`);
+    }
+  }
+
+  // 7b) Truncated 32-entry safety inspection stays suppressed across timeout aggregation, pool, and recoverable flag
+  let truncTimeoutCalls = 0;
+  const truncTimeoutErr = await runConcurrentPool([0, 1], {
+    concurrency: 1,
+    maxRateLimitRetries: 2,
+    worker: async () => {
+      const f = fixture(() => {
+        truncTimeoutCalls += 1;
+        throw err('SUMMARY_TIMEOUT', {
+          status: 429,
+          timeoutMs: 5000,
+          failures: Array.from({ length: 32 }, (_, i) => (i === 31 ? { code: 'invalid_prompt' } : { message: `f-${i}` })),
+        });
+      }, { retryCount: 2 });
+      await summarizeWithChain(f.args);
+    },
+  }).then(() => null, (e) => e);
+  assert.ok(truncTimeoutErr);
+  assert.equal(truncTimeoutErr.safetyBlocked, true, 'truncated timeout must preserve safetyBlocked=true');
+  assert.equal(isSafetyRetrySuppressedError(truncTimeoutErr), true);
+  assert.equal(truncTimeoutCalls, 1, 'truncated 32-failure timeout must dispatch strictly once in pool');
+
+  const truncImageErr = err('UNSUPPORTED_CONTENT', {
+    status: 400,
+    errors: Array.from({ length: 32 }, (_, i) => (i === 31 ? { code: 'invalid_prompt' } : { message: `e-${i}` })),
+  });
+  assert.equal(isSafetyRetrySuppressedError(truncImageErr), true);
+  const fTruncImg = fixture(() => { throw truncImageErr; }, { ...autoEffort, retryCount: 2 });
+  const truncImgCaught = await summarizeWithChain(fTruncImg.args).then(() => null, (e) => e);
+  assert.ok(truncImgCaught);
+  assert.equal(truncImgCaught.recoverable, false, 'truncated safety UNSUPPORTED_CONTENT must not be recoverable');
+  assert.equal(fTruncImg.calls.length, 1);
+
+  // 7c) Nested safety code under CONTENT_RETRY_CODES (EMPTY_SUMMARY) still blocks retries
+  const fNestedEmpty = fixture(() => '', { ...autoEffort, retryCount: 2 });
+  fNestedEmpty.args.ctx.llm.stream = async function* (opts) {
+    fNestedEmpty.calls.push(opts);
+    yield { type: 'finish', kind: 'error', code: 'EMPTY_SUMMARY', error: { code: 'invalid_prompt' } };
+  };
+  const nestedEmptyCaught = await summarizeWithChain(fNestedEmpty.args).then(() => null, (e) => e);
+  assert.ok(nestedEmptyCaught, 'EMPTY_SUMMARY wrapping invalid_prompt must reject');
+  assert.equal(isSafetyRetrySuppressedError(nestedEmptyCaught), true);
+  assert.equal(fNestedEmpty.calls.length, 1, 'EMPTY_SUMMARY wrapping invalid_prompt must dispatch strictly once');
 });
 
 console.log(JSON.stringify({passed:results.filter(x=>x.pass).length,failed:results.filter(x=>!x.pass).length,results},null,2));if(results.some(x=>!x.pass))process.exitCode=1;
