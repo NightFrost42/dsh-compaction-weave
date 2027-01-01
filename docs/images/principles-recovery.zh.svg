@@ -45,8 +45,8 @@
   <rect x="876" y="74" width="248" height="56" rx="10" fill="#FFFFFF" stroke="#FECDD3" stroke-width="1.2"/>
 </g>
 
-<text x="160" y="98" text-anchor="middle" class="step-h">① 生成与安检中</text>
-<text x="160" y="116" text-anchor="middle" class="step-sub">生成候选摘要 · 确定性校验</text>
+<text x="160" y="98" text-anchor="middle" class="step-h">① 生成与校验中</text>
+<text x="160" y="116" text-anchor="middle" class="step-sub">生成候选摘要 · 结构与体积校验</text>
 <line x1="284" y1="102" x2="296" y2="102" stroke="#64748B" stroke-width="1.6" marker-end="url(#arr-slate)"/>
 
 <text x="424" y="98" text-anchor="middle" class="step-h">② 分页 / 多块推进中</text>
@@ -85,19 +85,19 @@
 <!-- Scenario A -->
 <rect x="52" y="204" width="114" height="22" rx="11" fill="#ECFDF5" stroke="#A7F3D0"/>
 <text x="109" y="219" text-anchor="middle" class="badge-green">原对话零改动</text>
-<text x="52" y="252" class="card-h">A. 单次生成或安检未过</text>
+<text x="52" y="252" class="card-h">A. 单次生成或校验未过</text>
 
 <text x="52" y="284" class="row-lbl">发生了什么</text>
-<text x="52" y="303" class="row-txt">模型超时、中止、写归档报错，</text>
-<text x="52" y="321" class="row-txt">或安检发现硬参数与极性篡改。</text>
+<text x="52" y="303" class="row-txt">模型超时、安全拒绝、写归档报错，</text>
+<text x="52" y="321" class="row-txt">或结构、原话与体积校验未通过。</text>
 
 <text x="52" y="355" class="row-lbl">聊天记录会怎样</text>
 <text x="52" y="374" class="row-txt">本次候选被直接丢弃，或从</text>
 <text x="52" y="392" class="row-txt">自动备份恢复，主对话纹丝不动。</text>
 
 <text x="52" y="426" class="row-lbl">怎么恢复</text>
-<text x="52" y="445" class="row-txt" style="fill:#047857;font-weight:600">轻微漏词直接贴原话兜底；</text>
-<text x="52" y="463" class="row-txt" style="fill:#047857;font-weight:600">其余情况保留原文并记入诊断。</text>
+<text x="52" y="445" class="row-txt" style="fill:#047857;font-weight:600">保留原始对话并记入诊断日志；</text>
+<text x="52" y="463" class="row-txt" style="fill:#047857;font-weight:600">安全拒绝立即停止，绝不重发。</text>
 
 <!-- Scenario B -->
 <rect x="316" y="204" width="124" height="22" rx="11" fill="#FFFBEB" stroke="#FDE68A"/>

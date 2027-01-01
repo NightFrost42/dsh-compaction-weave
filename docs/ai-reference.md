@@ -14,18 +14,17 @@
 
 ## 一、给 AI 的三步排障决策树
 
-当用户遇到 `CONSTRAINT_LOST`、`CONSTRAINT_POLARITY_LOST` 或 `reason=provenance`（`untrusted-source` / `revoked`）且怀疑由第三方记忆或消息桥接插件触发时，按以下 3 步严格执行：
+当前 `0.9.2` 中，本流程主要用于排查**第三方记忆或消息桥接插件注入内容混入第 4 节近期原话锚点**时的来源通道隔离（旧版本留下的 `CONSTRAINT_LOST`、`CONSTRAINT_POLARITY_LOST` 或 `reason=provenance` 记录仅作为兼容排查参考）：
 
-### Step 1：先读 `audit-reject/` 现场，禁止盲配
+### Step 1：先核对注入事件现场，禁止盲配
 
-- 到 `<DSH_HOME>/storages/dsh-compaction-weave/audit-reject/` 打开报错诊断指向的 JSON 文件。
-- 核对被标出的条目（`audit.lost[]` 对应的源 `seq`）两项关键事实：
+- 核对注入内容所属的原始事件（如有旧版诊断留下的 `<DSH_HOME>/storages/dsh-compaction-weave/audit-reject/` JSON 文件，也可对照其中 `audit.lost[]` 对应的源 `seq`）两项关键事实：
   1. 原始事件的 `source.kind`（如 `"memory-surface"`、`"plugin:memory"`，或空/`"user"`）；
   2. 该段注入文字在原始事件 `data.content[]` 中是**独占一个文本块**，还是与用户提问**混拼在同一个文本块**内。
 
 ### Step 2：严格二选一（或拒绝前缀并要求隔离）
 
-| `audit-reject` 现场特征 | 正确处置 | 严禁动作 |
+| 事件现场特征 | 正确处置 | 严禁动作 |
 | --- | --- | --- |
 | **有第三方 `source.kind`**（非 `'user'` / `'compact-checkpoint'`） | 配置 `extraReferenceSourceKinds` | **不要**在其中加入 `'user'` 或 `'compact-checkpoint'` |
 | **`source.kind` 为空/`'user'`，且记忆内容独占一整个 `content[i]` text block**，具有稳定独特开头（建议 `>= 6` 字符，强制 `2–200` 字符） | 配置 `extraReferencePrefixes` | **不要**填 `"- "`、`"【"`、`"["` 等短前缀或通配/正则（底层为大小写敏感的 `trimmed.startsWith`） |
@@ -56,7 +55,7 @@
   - `【记忆导引】`、`【长期记忆】`、`【记忆召回】`、`【记忆注入】`、`【相关记忆】`（标题后可带最多 40 字符同栏说明）；
   - `=== 长期记忆 ===` / `会话记忆` / `记忆召回` / `记忆上下文` / `相关记忆` / `历史记忆` / `Long-Term Memory` / `Memory Context`（前后各至少 3 个 `=`，不区分英文大小写）。
 - **内置 5 组 IM 桥接 `source.kind`**：`wechat`、`qq`、`wechat-bridge`、`qq-bridge`、`im-bridge`（另有 DSH 第一方通道 `runtime-context`、`session-reference`、`skill-catalog`、`agent-instructions`、`schedule`、`webhook` 等）。
-- **红线警示**：普通主对话用户**绝对不要**为了跳过审核而填入 `'user'`、常见动词开头或 `< 6` 字符的短前缀。若只是模型摘要漏写了要求，从 `0.9.0` 起审核只提醒，不会拦下压缩；想减少这类提醒，可以换一个摘要模型，或调整 [配置指南](configuration.md) 中的 `auditCoverageScope`。
+- **红线警示**：普通主对话用户**绝对不要**为了隔离注入内容而填入 `'user'`、常见动词开头或 `< 6` 字符的短前缀，否则会把真实用户指令一并排除出第 4 节近期原话锚点。`0.9.2` 已停用对摘要正文的语义正则检查与对应提醒。
 
 ---
 

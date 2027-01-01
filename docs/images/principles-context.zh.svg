@@ -101,9 +101,9 @@
   <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
   <path d="m9 12 2 2 4-4"/>
 </svg>
-<text x="476" y="278" class="box-title">四节浓缩整理 + 机器级安检</text>
-<text x="476" y="297" class="box-desc">只留四节关键账本，近期原话直填</text>
-<text x="476" y="315" class="box-desc">严查参数、开关与极性，绝不编造</text>
+<text x="476" y="278" class="box-title">三节编译整理 + 结构校验</text>
+<text x="476" y="297" class="box-desc">编译规范四节，第 4 节原话直填</text>
+<text x="476" y="315" class="box-desc">隔离来源通道，核验结构与体积收缩</text>
 
 <!-- Funnel down to Bottom Checkpoint -->
 <path d="M 572 338 C 572 362, 412 358, 412 388" fill="none" stroke="#1D4ED8" stroke-width="2" marker-end="url(#arr-blue)"/>

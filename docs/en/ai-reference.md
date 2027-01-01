@@ -14,18 +14,17 @@ For `COMPACTION_INVALID_BUDGET` or `COMPACTION_REQUEST_BUDGET_EXCEEDED`, check [
 
 ## 1. Three-step triage decision tree for AI assistants
 
-When a user hits `CONSTRAINT_LOST`, `CONSTRAINT_POLARITY_LOST`, or `reason=provenance` (`untrusted-source` / `revoked`) and suspects a memory or IM-bridge plugin triggered it:
+In `0.9.2`, use this flow to isolate **third-party memory or IM-bridge plugin injections that leak into Section 4 recent verbatim user anchors** (legacy `CONSTRAINT_LOST`, `CONSTRAINT_POLARITY_LOST`, or `reason=provenance` records from earlier versions are kept only as compatibility references):
 
-### Step 1: Inspect the `audit-reject/` snapshot first
+### Step 1: Inspect the source event first
 
-- Open the `audit-reject/` JSON file referenced in the diagnostic receipt under `<DSH_HOME>/storages/dsh-compaction-weave/audit-reject/`.
-- Check two facts on the flagged source `seq`:
+- Check two facts on the injected source event (for legacy snapshots, you can also open the `<DSH_HOME>/storages/dsh-compaction-weave/audit-reject/` JSON file referenced in older diagnostics):
   1. The durable event's `source.kind` (e.g. `"memory-surface"`, `"plugin:memory"`, or empty / `"user"`).
   2. Whether injected text occupies its own **standalone `content[i]` text block**, or is **concatenated with real user prose inside the same text block**.
 
 ### Step 2: Strict branch selection (never guess)
 
-| What `audit-reject` shows | Required action | Forbidden action |
+| What the source event shows | Required action | Forbidden action |
 | --- | --- | --- |
 | **Dedicated third-party `source.kind`** (not `'user'` / `'compact-checkpoint'`) | Add it to `extraReferenceSourceKinds` | **Never** add `'user'` or `'compact-checkpoint'` |
 | **Empty/`'user'` `source.kind` AND memory occupies a standalone `content[i]` text block** with a unique literal start (recommend `>= 6` chars, enforced `2–200` chars) | Add the literal prefix to `extraReferencePrefixes` | **Never** use short tokens (`"- "`, `"["`, `"【"`) or regex/globs (matches via case-sensitive `trimmed.startsWith`) |
@@ -56,7 +55,7 @@ Neither `extraReferenceSourceKinds` nor `extraReferencePrefixes` appears in the 
   - 5 bracketed headers: `【记忆导引】`, `【长期记忆】`, `【记忆召回】`, `【记忆注入】`, `【相关记忆】` (plus optional `<= 40`-char subtitle before newline);
   - `=== ... ===` headers (`>= 3` `=` each side, case-insensitive): `Long-Term Memory`, `Memory Context`, `长期记忆`, `会话记忆`, `记忆召回`, `记忆上下文`, `相关记忆`, `历史记忆`.
 - **Built-in 5 IM bridge `source.kind` values**: `wechat`, `qq`, `wechat-bridge`, `qq-bridge`, `im-bridge` (in addition to first-party DSH V4 channels such as `runtime-context`, `session-reference`, `skill-catalog`, `agent-instructions`, `schedule`, `webhook`, etc.).
-- **Safety guard**: Normal main-chat users must **never** add `'user'`, common conversational openers, or short prefixes to bypass auditing. If the model simply left a requirement out of the summary, the audit only warns since `0.9.0` and does not block compaction. To see fewer of these warnings, try another summary model or adjust `auditCoverageScope` in [Configuration](configuration.md).
+- **Safety guard**: Normal main-chat users must **never** add `'user'`, common conversational openers, or `< 6`-char prefixes to the allowlist, or genuine user instructions will be dropped from Section 4 verbatim anchors. `0.9.2` retired semantic regex checks and their warnings on summary prose.
 
 ---
 

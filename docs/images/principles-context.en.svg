@@ -95,9 +95,9 @@
   <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
   <path d="m9 12 2 2 4-4"/>
 </svg>
-<text x="476" y="278" class="box-title">4-Section Compile + Safety Audit</text>
-<text x="476" y="297" class="box-desc">4 compact sections; engine fills quotes</text>
-<text x="476" y="315" class="box-desc">Verifies values, flags &amp; provenance</text>
+<text x="476" y="278" class="box-title">3-Section Compile + Guard Checks</text>
+<text x="476" y="297" class="box-desc">Compiles to 4 sections; fills quotes</text>
+<text x="476" y="315" class="box-desc">Checks structure, channels &amp; shrink</text>
 
 <path d="M 572 338 C 572 362, 412 358, 412 388" fill="none" stroke="#1D4ED8" stroke-width="2" marker-end="url(#arr-blue)"/>
 <path d="M 988 176 C 988 300, 880 356, 622 388" fill="none" stroke="#64748B" stroke-width="1.6" stroke-dasharray="4 4" marker-end="url(#arr-slate)"/>

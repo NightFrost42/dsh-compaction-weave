@@ -33,7 +33,7 @@
 <rect x="1" y="1" width="1158" height="638" rx="14" fill="url(#dots)"/>
 
 <text x="32" y="34" class="h1">Progressive Compaction Ladder: Solve Cheaply First, Call Summary Model Only When Needed</text>
-<text x="32" y="54" class="sub">Cost &amp; effort scale step by step: free trimming first, quiet background pre-warm next, strict 4-section audit &amp; atomic disk commit last</text>
+<text x="32" y="54" class="sub">Cost &amp; effort scale step by step: free trimming first, quiet background pre-warm next, 3-section compile, structure checks &amp; atomic commit last</text>
 
 <line x1="102" y1="184" x2="102" y2="200" stroke="#94A3B8" stroke-width="1.6" marker-end="url(#arr-slate)"/>
 <line x1="102" y1="314" x2="102" y2="330" stroke="#94A3B8" stroke-width="1.6" marker-end="url(#arr-slate)"/>
@@ -106,30 +106,30 @@
 </g>
 <text x="102" y="374" text-anchor="middle" class="tier-num-blue">Tier 3 · Guard</text>
 <text x="102" y="395" text-anchor="middle" class="tier-cost">On-Demand LLM</text>
-<text x="102" y="413" text-anchor="middle" class="tier-cost">Strict Audit Gate</text>
+<text x="102" y="413" text-anchor="middle" class="tier-cost">Structure &amp; Shrink</text>
 
 <rect x="208" y="348" width="28" height="28" rx="7" fill="#EFF6FF" stroke="#BFDBFE"/>
 <svg x="212" y="352" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#1D4ED8" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
   <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
   <path d="m9 12 2 2 4-4"/>
 </svg>
-<text x="246" y="367" class="card-h">Compact 4-Section Summary &amp; Deterministic Safety Audit</text>
+<text x="246" y="367" class="card-h">3-Section Compile &amp; Deterministic Structure Checks</text>
 
 <rect x="208" y="384" width="218" height="46" rx="7" fill="#F8FAFC" stroke="#E2E8F0"/>
 <text x="220" y="403" class="subcard-h">Route-Safe Window Lock</text>
 <text x="220" y="420" class="subcard-p">Wildcard map &amp; min safety cap</text>
 
 <rect x="438" y="384" width="218" height="46" rx="7" fill="#F8FAFC" stroke="#E2E8F0"/>
-<text x="450" y="403" class="subcard-h">4-Section Generation</text>
+<text x="450" y="403" class="subcard-h">3-to-4 Compile</text>
 <text x="450" y="420" class="subcard-p">Engine fills recent quotes directly</text>
 
 <rect x="668" y="384" width="218" height="46" rx="7" fill="#F8FAFC" stroke="#E2E8F0"/>
-<text x="680" y="403" class="subcard-h">Machine-Level Redlines</text>
-<text x="680" y="420" class="subcard-p">Verifies flags, numbers &amp; flips</text>
+<text x="680" y="403" class="subcard-h">Channel Isolation</text>
+<text x="680" y="420" class="subcard-p">Separates user vs. reference input</text>
 
 <rect x="898" y="384" width="212" height="46" rx="7" fill="#FFFBEB" stroke="#FDE68A"/>
-<text x="910" y="403" class="subcard-h" style="fill:#B45309">Smart Verbatim Pin</text>
-<text x="910" y="420" class="subcard-p">Pins minor gaps · blocks flips</text>
+<text x="910" y="403" class="subcard-h" style="fill:#B45309">Structure &amp; Shrink</text>
+<text x="910" y="420" class="subcard-p">Checks sections, quotes &amp; size drop</text>
 
 <!-- TIER 4 -->
 <g filter="url(#card-shadow)">
