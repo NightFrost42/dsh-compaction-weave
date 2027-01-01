@@ -447,15 +447,17 @@ if (!supports040) {
         await ctx.use(ToolsService).await();
         await ctx.use(AgentRegistry).await();
         await ctx.use(LlmRuntime).await();
-        const gateFiber = await ctx.use(gatePlugin, {
+        const gateFiber = ctx.use(gatePlugin, {
           mode: 'replace',
           engine: {},
           storageDir: path.join(workDir, 'weave-state'),
         });
-        const engineFiber = await ctx.use(enginePlugin, {
+        await gateFiber.await();
+        const engineFiber = ctx.use(enginePlugin, {
           storageDir: path.join(workDir, 'weave-state'),
           auto: true,
         });
+        await engineFiber.await();
         assert.equal(gateFiber.isLive, true);
         assert.equal(gateFiber.isReady, true);
         assert.equal(gateFiber.isDisposed, false);
@@ -549,6 +551,153 @@ if (!supports040) {
         rt?.dispose();
         if (cmdCtx) await cmdCtx.fiber.dispose();
         if (hookCtx) await hookCtx.fiber.dispose();
+        if (ctx) await ctx.fiber.dispose();
+        if (prevHome === undefined) delete process.env.DSH_HOME;
+        else process.env.DSH_HOME = prevHome;
+        fs.rmSync(workDir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  const hasAdmitAppend = await (async () => {
+    try {
+      const storeMod = await load('@deepseek-ai/dsh-session-store/lib/index.js');
+      return typeof storeMod.Session?.prototype?.admitAppend === 'function';
+    } catch {
+      return false;
+    }
+  })();
+
+  if (!hasAdmitAppend) {
+    await test('dsh041a2-session-before-append-skipped-on-pre-alpha2-host', async () => {
+      assert.equal(hasAdmitAppend, false);
+    });
+  } else {
+    await test('dsh041a2-session-before-append-admission-and-atomic-commit-guard', async () => {
+      const baseTmp = process.env.WEAVE_TEST_ROOT ?? os.tmpdir();
+      const workDir = fs.mkdtempSync(path.join(baseTmp, 'weave-dsh041a2-admit-'));
+      const prevHome = process.env.DSH_HOME;
+      process.env.DSH_HOME = path.join(workDir, 'dsh-home');
+      let ctx = null;
+      let txAdapter = null;
+      try {
+        class AdmitAdapter extends LlmAdapter {
+          async resolveModel(provider, model) {
+            return { provider, id: model, name: model, context: { contextWindow: 64000 }, defaultMaxTokens: 4096 };
+          }
+          async *stream(req) {
+            const lastText = JSON.stringify(req.messages?.at(-1)?.content ?? '');
+            if (lastText.includes('Active Constraints and Parameters') || lastText.includes('<weave_s1>')) {
+              yield* emitFinishStream(summaryPayload('admit-check'));
+              return;
+            }
+            yield* emitFinishStream('Admission reply. '.repeat(200));
+          }
+        }
+
+        ctx = await bootDsh04Runtime({
+          workDir,
+          adapter: new AdmitAdapter(),
+          mountNativeRegistry: true,
+          engineConfig: { manualRetainTokens: 0 },
+        });
+        txAdapter = new StockTransactionAdapter(ctx.sessionPersistence, ctx.sessions, ctx.logger);
+        txAdapter.register(
+          ctx.compaction.journal,
+          ctx.compaction.sessionState,
+          ctx.compaction.config.failureThreshold,
+          ctx.compaction.backupStore,
+        );
+        ctx.compaction.transactionAdapter = txAdapter;
+        ctx.compaction.requireTransactionAdapter = true;
+
+        // (a) Verify session/before-append sees each staged atomic commit event exactly once.
+        const handleOk = await ctx.agents.create({
+          sessionId: 'dsh041a2-admit-ok-' + randomUUID(),
+          agentOptions: { provider: 'p', model: 'm' },
+        });
+        for (let i = 1; i <= 2; i += 1) {
+          handleOk.agent.followup(createUserMessage({
+            content: [{ type: 'text', text: `Admit ok turn ${i}: keep port=8443. ` + 'detail_line '.repeat(220) }],
+            source: { kind: 'user' },
+          }));
+          await handleOk.agent.whenIdle();
+        }
+        const okSession = handleOk.agent.session;
+        await ctx.sessions.flush(okSession);
+        const seen = [];
+        const offCount = ctx.on('session/before-append', (sess, event) => {
+          if (sess === okSession) seen.push({ seq: event.seq, type: event.type, sourceKind: event.data?.source?.kind ?? null });
+        });
+        const okRes = await ctx.compaction.compactNow(handleOk.agent, new AbortController().signal);
+        offCount();
+        assert.ok(okRes?.compactionId, 'compactNow must commit cleanly when session/before-append admits all events');
+        assert.equal(Object.prototype.hasOwnProperty.call(okSession, 'admitAppend'), false);
+        const bySeq = new Map();
+        for (const item of seen) bySeq.set(item.seq, (bySeq.get(item.seq) ?? 0) + 1);
+        for (const [seq, count] of bySeq.entries()) {
+          assert.equal(count, 1, `session/before-append must fire exactly once for seq ${seq}`);
+        }
+        assert.equal(seen.filter((item) => item.type === 'compaction/summary').length, 1);
+        assert.equal(seen.filter((item) => item.type === 'user/message' && item.sourceKind === 'compact-checkpoint').length, 1);
+        assert.equal(seen.filter((item) => item.type === 'compaction/end').length, 1);
+
+        // (b) Rejecting the compact-checkpoint must abort before disk write without quarantine.
+        const handleReject = await ctx.agents.create({
+          sessionId: 'dsh041a2-admit-reject-' + randomUUID(),
+          agentOptions: { provider: 'p', model: 'm' },
+        });
+        for (let i = 1; i <= 2; i += 1) {
+          handleReject.agent.followup(createUserMessage({
+            content: [{ type: 'text', text: `Admit reject turn ${i}: keep port=8443. ` + 'detail_line '.repeat(220) }],
+            source: { kind: 'user' },
+          }));
+          await handleReject.agent.whenIdle();
+        }
+        const rejectSession = handleReject.agent.session;
+        await ctx.sessions.flush(rejectSession);
+        const nodesBefore = [...rejectSession.surface.nodes];
+        const offReject = ctx.on('session/before-append', (sess, event) => {
+          if (sess === rejectSession && event.type === 'user/message' && event.data?.source?.kind === 'compact-checkpoint') {
+            return new Error('policy blocked compact-checkpoint');
+          }
+          return undefined;
+        });
+        let rejectErr = null;
+        try {
+          await ctx.compaction.compactNow(handleReject.agent, new AbortController().signal);
+        } catch (err) {
+          rejectErr = err;
+        } finally {
+          offReject();
+        }
+        assert.ok(rejectErr, 'compactNow must fail when session/before-append rejects compact-checkpoint');
+        assert.match(String(rejectErr.message ?? ''), /policy blocked compact-checkpoint/);
+        assert.notEqual(rejectErr.code, 'RECOVERY_REQUIRED');
+        assert.equal(txAdapter.blocked.has(rejectSession.id), false);
+        assert.equal(Object.prototype.hasOwnProperty.call(rejectSession, 'admitAppend'), false);
+        assert.deepEqual([...rejectSession.surface.nodes], nodesBefore);
+        assert.equal(rejectSession.snapshotEvents().some((e) => e.type === 'compaction/summary'), false);
+        assert.equal(rejectSession.snapshotEvents().some((e) => e.type === 'user/message' && e.data?.source?.kind === 'compact-checkpoint'), false);
+        const storedAfterReject = await ctx.sessionPersistence.readStoredLog(
+          ctx.sessionPersistence.locate(rejectSession.header).path,
+          rejectSession.id,
+        );
+        assert.equal(storedAfterReject.events.some((e) => e.type === 'compaction/summary'), false);
+        assert.equal(storedAfterReject.events.some((e) => e.type === 'user/message' && e.data?.source?.kind === 'compact-checkpoint'), false);
+
+        // Removing the rejecting listener lets the same live session compact cleanly.
+        const retryRes = await ctx.compaction.compactNow(handleReject.agent, new AbortController().signal);
+        assert.ok(retryRes?.compactionId, 'same live session must compact cleanly once rejection listener is removed');
+        assert.equal(txAdapter.blocked.has(rejectSession.id), false);
+        await ctx.sessions.flush(rejectSession);
+        const storedAfterRetry = await ctx.sessionPersistence.readStoredLog(
+          ctx.sessionPersistence.locate(rejectSession.header).path,
+          rejectSession.id,
+        );
+        assert.deepEqual(storedAfterRetry.events, rejectSession.snapshotEvents());
+      } finally {
+        txAdapter?.dispose();
         if (ctx) await ctx.fiber.dispose();
         if (prevHome === undefined) delete process.env.DSH_HOME;
         else process.env.DSH_HOME = prevHome;

@@ -5,7 +5,7 @@
 ## 环境
 
 - Node.js 24.9+ 与 npm。
-- 插件兼容声明为 DSH `>=0.2.2-rc.1 <1.0.0-0`（覆盖 `0.2.x–0.x`）；本地宿主集成测试覆盖 9 套 DSH 运行时：`0.2.2-rc.5`、`0.2.3-alpha.4`、`0.3.0-alpha.1`、`0.3.0-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.4`、`0.4.0-rc.1`、`0.4.0-rc.2` 与 `0.4.1-alpha.1`。
+- 插件兼容声明为 DSH `>=0.2.2-rc.1 <1.0.0-0`（覆盖 `0.2.x–0.x`）；本地宿主集成测试覆盖 10 套 DSH 运行时：`0.2.2-rc.5`、`0.2.3-alpha.4`、`0.3.0-alpha.1`、`0.3.0-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.4`、`0.4.0-rc.1`、`0.4.0-rc.2`、`0.4.1-alpha.1` 与 `0.4.1-alpha.2`。
 - 源码使用 JavaScript ES modules（`493` 个发布源文件，`lib/**/*.js` 共 `128` 个文件，含 `127` 个 ESM 源模块和生成物 `lib/client.js`，零外部运行依赖），并提供基于 `scripts/build-bundles.mjs` 构建的**单文件自包含运行入口**（`lib/bundle-index.mjs`、`lib/bundle-engine.mjs`、`lib/client.js`）消除 DSH 插件管理器原地 HMR 升级冲突。
 
 ## 常用命令
@@ -73,7 +73,7 @@ cordis.patch.yml         DSH 插件组合包入口
 
 `.local/`、`dist/` 与 `benchmarks/.cache/`（运行时拉取的外部公共数据集原件）均已加入 `.gitignore`，`benchmarks/` 本身不进入 `npm run pack:release` 源码或安装压缩包。完整 **`v0.8.1` 双工况（极限小窗 15 题库 7 臂 `full` + 100K 长程串联 12 题库 8 臂 `long-100k`）** 独立公开复现框架见由同一作者 `NightFrost42` 从本仓库早期 `benchmarks/` 脚手架拆出并维护的 MIT 开源评测库 [**https://github.com/NightFrost42/agent-compaction-bench**](https://github.com/NightFrost42/agent-compaction-bench)（运行时原样拉取 13 项 HuggingFace / GitHub 官方数据集 + 2 项内置合成校准器），各上游数据集来源、开源许可及汇总指标见 [测试记录](testing.md)。
 
-GitHub Actions 在 Windows 与 Linux 上使用 Node.js 24 运行离线测试、项目检查、发布打包和 DSH `0.2.2-rc.1`、`0.2.2-rc.3`、`0.3.0-rc.4`、`0.4.0-rc.2`、`0.4.1-alpha.1` 隔离宿主测试。推送到 `main` 触发 CI。推送与包版本一致的 `v<version>` 标签还会触发 Release，验证通过后自动发布到 npm、创建 GitHub Release 并同步到 GitHub Packages。
+GitHub Actions 在 Windows 与 Linux 上使用 Node.js 24 运行离线测试、项目检查、发布打包和 DSH `0.2.2-rc.1`、`0.2.2-rc.3`、`0.3.0-rc.4`、`0.4.0-rc.2`、`0.4.1-alpha.2` 隔离宿主测试。推送到 `main` 触发 CI。推送与包版本一致的 `v<version>` 标签还会触发 Release，验证通过后自动发布到 npm、创建 GitHub Release 并同步到 GitHub Packages。
 
 ## 构建交付物
 

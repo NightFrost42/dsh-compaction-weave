@@ -38,6 +38,10 @@ import { StockTransactionAdapter } from '../lib/transaction.js';
 import {
   HOST_FINGERPRINTS,
   HOST_NORMALIZED_FINGERPRINTS,
+  HOST_OPTIONAL_FINGERPRINTS,
+  HOST_OPTIONAL_NORMALIZED_FINGERPRINTS,
+  SESSION_COMMIT_WITH_ADMIT_NORM,
+  SESSION_COMMIT_WITH_ADMIT_RAW,
   normalizeHostMethodSource,
 } from '../lib/transaction-host.js';
 import { PLUGIN_VERSION } from '../lib/version.js';
@@ -480,6 +484,25 @@ await test('dsh-0.2.3-alpha4-session-commit-fingerprints-admit-rc-and-alpha4', (
 
   const tampered = createHash('sha256').update(normalizeHostMethodSource('commit(e) { this.log.push(e); }')).digest('hex');
   assert.equal(HOST_NORMALIZED_FINGERPRINTS.session.commit.includes(tampered), false);
+});
+
+await test('dsh-0.4.1-alpha2-session-commit-and-admitAppend-fingerprints', () => {
+  const alpha2CommitRaw = '901cfadcd829fde9e305db1b7459fa918d8f0aa1bd93efe7d88fab6949035d8c';
+  const alpha2CommitNorm = '4496b825614b7fdb6cf6540a80df6aaee47e37605590c34419805c213a288140';
+  const admitRaw = 'ab07e411a3751ff00e5965c29e18bd20f8aa56f45b2e98e4edcc35b05f3e11a4';
+  const admitNorm = '4c60502a165c950828fd8dbdc0fee73f8060f1d35b006616e7416e182a2ac050';
+
+  assert.equal(SESSION_COMMIT_WITH_ADMIT_RAW, alpha2CommitRaw);
+  assert.equal(SESSION_COMMIT_WITH_ADMIT_NORM, alpha2CommitNorm);
+  assert.ok(HOST_FINGERPRINTS.session.commit.includes(alpha2CommitRaw));
+  assert.ok(HOST_NORMALIZED_FINGERPRINTS.session.commit.includes(alpha2CommitNorm));
+  assert.equal(HOST_OPTIONAL_FINGERPRINTS.session.admitAppend, admitRaw);
+  assert.equal(HOST_OPTIONAL_NORMALIZED_FINGERPRINTS.session.admitAppend, admitNorm);
+
+  const tamperedAdmit = createHash('sha256')
+    .update(normalizeHostMethodSource('admitAppend() { return undefined; }'))
+    .digest('hex');
+  assert.notEqual(HOST_OPTIONAL_NORMALIZED_FINGERPRINTS.session.admitAppend, tamperedAdmit);
 });
 
 await test('dsh-0.2.3-alpha4-stock-transaction-adapter-fromData-and-real-host', async () => {

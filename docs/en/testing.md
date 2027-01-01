@@ -13,11 +13,11 @@ Results from 2027-01-02 on Windows with Node.js `v24.19.0`. Everything passed:
 | Scope | Result |
 | --- | --- |
 | Static checks | 496 release source files, 127 ESM modules, no circular dependencies, 55-module core-candidates allowlist passed, 0 `tsconfig.core.json` errors, 3 single-file bundles verified |
-| Offline tests | 152 suites, 2,888 checks |
-| Full run on DSH `0.4.0-rc.2` (includes offline tests) | 164 suites, 3,036 checks; see the [machine-readable report](../test-results.json) |
-| Host tests on 8 other DSH versions | `0.2.2-rc.5` (350), `0.2.3-alpha.4` (350), `0.3.0-alpha.1` (351), `0.3.0-rc.1` (351), `0.3.0-rc.2` (351), `0.3.0-rc.4` (352), `0.4.0-rc.1` (355), and `0.4.1-alpha.1` (355): 20 suites each, 0 failures (180 suites / 3,170 checks total across all 9 hosts including `0.4.0-rc.2`) |
+| Offline tests | 152 suites, 2,890 checks |
+| Full run on DSH `0.4.0-rc.2` (includes offline tests) | 164 suites, 3,039 checks; see the [machine-readable report](../test-results.json) |
+| Host tests on 9 other DSH versions | `0.2.2-rc.5` (351), `0.2.3-alpha.4` (351), `0.3.0-alpha.1` (352), `0.3.0-rc.1` (352), `0.3.0-rc.2` (352), `0.3.0-rc.4` (353), `0.4.0-rc.1` (357), `0.4.1-alpha.1` (357), and `0.4.1-alpha.2` (357): 20 suites each, 0 failures (200 suites / 3,539 checks total across all 10 hosts including `0.4.0-rc.2`) |
 
-Linux and DSH `0.2.2-rc.1` / `0.2.2-rc.3` / `0.3.0-rc.4` / `0.4.0-rc.2` / `0.4.1-alpha.1` are checked by GitHub Actions before publishing; a failure stops the release.
+Linux and DSH `0.2.2-rc.1` / `0.2.2-rc.3` / `0.3.0-rc.4` / `0.4.0-rc.2` / `0.4.1-alpha.2` are checked by GitHub Actions before publishing; a failure stops the release.
 
 ### `v0.9.1`
 

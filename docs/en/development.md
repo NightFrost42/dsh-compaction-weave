@@ -4,7 +4,7 @@
 
 ## Environment
 
-Use Node.js 24.9+ and npm. The plugin declares DSH compatibility as `>=0.2.2-rc.1 <1.0.0-0` (`0.2.x–0.x`). Local integration tests run across 9 DSH host runtimes: `0.2.2-rc.5`, `0.2.3-alpha.4`, `0.3.0-alpha.1`, `0.3.0-rc.1`, `0.3.0-rc.2`, `0.3.0-rc.4`, `0.4.0-rc.1`, `0.4.0-rc.2`, and `0.4.1-alpha.1`. The plugin uses JavaScript ES modules (`496` release source files, `128` files matching `lib/**/*.js` including `127` ESM source modules and generated `lib/client.js`, zero external runtime dependencies), and builds self-contained single-file HMR entry bundles (`lib/bundle-index.mjs`, `lib/bundle-engine.mjs`, `lib/client.js`) via `scripts/build-bundles.mjs` to eliminate in-place Plugin Manager reload races.
+Use Node.js 24.9+ and npm. The plugin declares DSH compatibility as `>=0.2.2-rc.1 <1.0.0-0` (`0.2.x–0.x`). Local integration tests run across 10 DSH host runtimes: `0.2.2-rc.5`, `0.2.3-alpha.4`, `0.3.0-alpha.1`, `0.3.0-rc.1`, `0.3.0-rc.2`, `0.3.0-rc.4`, `0.4.0-rc.1`, `0.4.0-rc.2`, `0.4.1-alpha.1`, and `0.4.1-alpha.2`. The plugin uses JavaScript ES modules (`496` release source files, `128` files matching `lib/**/*.js` including `127` ESM source modules and generated `lib/client.js`, zero external runtime dependencies), and builds self-contained single-file HMR entry bundles (`lib/bundle-index.mjs`, `lib/bundle-engine.mjs`, `lib/client.js`) via `scripts/build-bundles.mjs` to eliminate in-place Plugin Manager reload races.
 
 ```bash
 git clone https://github.com/NightFrost42/dsh-compaction-weave.git
@@ -70,7 +70,7 @@ cordis.patch.yml         DSH plugin bundle entry
 
 `.local/`, `dist/`, and `benchmarks/.cache/` (runtime-downloaded upstream datasets) are ignored by Git, and `benchmarks/` is excluded from `npm run pack:release` archives. See the standalone MIT open-source benchmark repository [**https://github.com/NightFrost42/agent-compaction-bench**](https://github.com/NightFrost42/agent-compaction-bench) (spun out from this repo's early `benchmarks/` scaffold and maintained by the same author `NightFrost42`, fetching 13 official HuggingFace/GitHub datasets verbatim + 2 built-in calibrators) and [Testing](testing.md) for full **`v0.8.1` dual-regime (`full` 15-suite 7-arm + `long-100k` 12-suite 8-arm)** results, upstream dataset sources, licenses, and Metrics v2 invariants.
 
-GitHub Actions runs checks, offline tests, packaging and isolated DSH `0.2.2-rc.1`, `0.2.2-rc.3`, `0.3.0-rc.4`, `0.4.0-rc.2`, and `0.4.1-alpha.1` tests on Windows and Linux under Node.js 24. A push to `main` runs CI. Pushing the matching `v<version>` tag also starts Release, which publishes to npm, creates a GitHub Release and mirrors the package to GitHub Packages after verification.
+GitHub Actions runs checks, offline tests, packaging and isolated DSH `0.2.2-rc.1`, `0.2.2-rc.3`, `0.3.0-rc.4`, `0.4.0-rc.2`, and `0.4.1-alpha.2` tests on Windows and Linux under Node.js 24. A push to `main` runs CI. Pushing the matching `v<version>` tag also starts Release, which publishes to npm, creates a GitHub Release and mirrors the package to GitHub Packages after verification.
 
 ## Artifacts
 

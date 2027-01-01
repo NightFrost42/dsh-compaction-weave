@@ -44,7 +44,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        dsh: ['0.2.2-rc.1', '0.2.2-rc.3', '0.3.0-rc.4', '0.4.0-rc.2', '0.4.1-alpha.1']
+        dsh: ['0.2.2-rc.1', '0.2.2-rc.3', '0.3.0-rc.4', '0.4.0-rc.2', '0.4.1-alpha.2']
         include:
           - dsh: '0.3.0-rc.4'
             extra_packages: >-
@@ -66,16 +66,16 @@ jobs:
               @deepseek-ai/dsh-agent-instructions@0.4.0-rc.2
               @deepseek-ai/dsh-tool-registry-native@0.4.0-rc.2
               @deepseek-ai/dsh-attachment@0.4.0-rc.2
-          - dsh: '0.4.1-alpha.1'
+          - dsh: '0.4.1-alpha.2'
             extra_packages: >-
-              @deepseek-ai/dsh-session-store@0.4.1-alpha.1
-              @deepseek-ai/dsh-session-data@0.4.1-alpha.1
-              @deepseek-ai/dsh-session-data-persisted@0.4.1-alpha.1
-              @deepseek-ai/dsh-session-persistence-sqlite@0.4.1-alpha.1
-              @deepseek-ai/dsh-session-checkpoint-policy@0.4.1-alpha.1
-              @deepseek-ai/dsh-agent-instructions@0.4.1-alpha.1
-              @deepseek-ai/dsh-tool-registry-native@0.4.1-alpha.1
-              @deepseek-ai/dsh-attachment@0.4.1-alpha.1
+              @deepseek-ai/dsh-session-store@0.4.1-alpha.2
+              @deepseek-ai/dsh-session-data@0.4.1-alpha.2
+              @deepseek-ai/dsh-session-data-persisted@0.4.1-alpha.2
+              @deepseek-ai/dsh-session-persistence-sqlite@0.4.1-alpha.2
+              @deepseek-ai/dsh-session-checkpoint-policy@0.4.1-alpha.2
+              @deepseek-ai/dsh-agent-instructions@0.4.1-alpha.2
+              @deepseek-ai/dsh-tool-registry-native@0.4.1-alpha.2
+              @deepseek-ai/dsh-attachment@0.4.1-alpha.2
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7

@@ -830,7 +830,7 @@ async function createCordisHost(cleanup) {
     const fiber = ctx.plugin(plugin, config);
     cleanup.defer(() => fiber.dispose());
     await fiber.await();
-    return fiber;
+    return { fiber };
   }
   return { ctx, mount };
 }
@@ -839,7 +839,7 @@ async function assertFiberDisposal(gate, enginePlugin) {
   await using cleanup = new AsyncDisposableStack();
   const { ctx, mount } = await createCordisHost(cleanup);
   let registered = 0, removed = 0;
-  const services = await mount({ name: 'weave-lifecycle-services', apply(host) {
+  const { fiber: services } = await mount({ name: 'weave-lifecycle-services', apply(host) {
     host.provide('llm', {});
     host.provide('tokenMeter', {});
     host.provide('sessions', new Map());
@@ -848,8 +848,8 @@ async function assertFiberDisposal(gate, enginePlugin) {
   const events = ['connection/request', 'webserver/index-inject', 'session/event', 'session/disposed', 'internal/config'];
   const counts = () => events.map(name => ctx.events.dispatch('emit', [name]).length);
   const baseline = counts();
-  const gateFiber = await mount(gate);
-  const engineFiber = await mount(enginePlugin, { auto: false });
+  const { fiber: gateFiber } = await mount(gate);
+  const { fiber: engineFiber } = await mount(enginePlugin, { auto: false });
   await new Promise(resolve => setImmediate(resolve));
   const runtime = ctx.get('compactionWeaveRuntime');
   const engine = ctx.get('compaction');
@@ -905,7 +905,7 @@ if (process.env.DSH_TEST_NODE_MODULES) {
         return () => commands.delete(command.name);
       } });
     } });
-    const gate = await mount(bundle.default);
+    const { fiber: gate } = await mount(bundle.default);
     await mount(compactPlugin);
     const [request] = ctx.events.dispatch('waterfall', ['connection/request']);
     await assertHeartbeatCleanup(request, commands.get('compact').handler, () => gate.dispose(), hold);
